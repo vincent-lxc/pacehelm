@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   AutoRouteDecisionSchema,
+  DEFAULT_HARNESS_POLICY,
+  DEFAULT_LIFECYCLE_THRESHOLDS,
   ExecutionTraceSummarySchema,
   HarnessTelemetryEventSchema,
   MAX_ROUTE_QUOTA_WINDOWS,
@@ -898,6 +900,28 @@ describe("execution trace sanitization and read-only retry eligibility", () => {
     expect(shouldShowExecutionTraceTag({ managedRoutingEnabled: false, selectionSource: "user" })).toBe(false);
     expect(shouldShowExecutionTraceTag({ managedRoutingEnabled: true, selectionSource: "user" })).toBe(true);
     expect(shouldShowExecutionTraceTag({ managedRoutingEnabled: false, failoverOccurred: true })).toBe(true);
+    expect(shouldShowExecutionTraceTag({ managedRoutingEnabled: false, selectionSource: "user", model: "model-manual" })).toBe(true);
+    expect(shouldShowExecutionTraceTag({ model: "model-manual" })).toBe(true);
+    expect(shouldShowExecutionTraceTag({ managedRoutingEnabled: true, model: "   " })).toBe(false);
+    expect(shouldShowExecutionTraceTag({ managedRoutingEnabled: true, model: null })).toBe(false);
+    expect(
+      shouldShowExecutionTraceTag({
+        managedRoutingEnabled: false,
+        selectionSource: "user",
+        model: "model-manual",
+        onlyWhenManaged: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowExecutionTraceTag({
+        managedRoutingEnabled: false,
+        selectionSource: "failover",
+        model: "model-backup",
+        onlyWhenManaged: true,
+      }),
+    ).toBe(true);
+    expect(DEFAULT_LIFECYCLE_THRESHOLDS.topicShiftMinConfidence).toBe(0.78);
+    expect(DEFAULT_HARNESS_POLICY.thresholds.topicShiftMinConfidence).toBe(0.78);
   });
 
   it("enforces fail-closed read-only retry eligibility across tool and side-effect flags", () => {

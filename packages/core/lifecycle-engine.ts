@@ -1301,11 +1301,13 @@ export class SessionLifecycleEngine {
       summary: summary.slice(0, 400),
       updatedAt: now,
     };
+    const nextTurns = baseTurns + (postNotice ? 1 : 0);
     this.deps.store.patchThread(mainThreadId, {
       phase: "direct",
       clarifyingRounds: 0,
       isolatedTask: completedCard,
-      turnsSinceFreshOrCompact: baseTurns + (postNotice ? 1 : 0),
+      turnsSinceFreshOrCompact: nextTurns,
+      ...(nextTurns >= 1 ? { awaitingFirstTurnAfterFresh: false } : {}),
       planAnchor: null,
       abandonedTriggerTexts: [],
     });
@@ -1485,11 +1487,13 @@ export class SessionLifecycleEngine {
         verificationTier: "full_signoff",
         action: "audit_degraded",
       };
+      const nextTurns = currentSnap.turnsSinceFreshOrCompact + (postNoticeOnPass ? 1 : 0);
       this.deps.store.patchThread(mainThreadId, {
         phase: "awaiting_acceptance",
         clarifyingRounds: 0,
         isolatedTask: degradedCard,
-        turnsSinceFreshOrCompact: currentSnap.turnsSinceFreshOrCompact + (postNoticeOnPass ? 1 : 0),
+        turnsSinceFreshOrCompact: nextTurns,
+        ...(nextTurns >= 1 ? { awaitingFirstTurnAfterFresh: false } : {}),
         lastDecision: degradedDecision,
       });
       this.deps.store.recordMetric("verifyAuditDegradedCount", 1);
@@ -1545,11 +1549,13 @@ export class SessionLifecycleEngine {
       verificationTier: "full_signoff",
       action: "await_acceptance",
     };
+    const nextTurns = currentSnap.turnsSinceFreshOrCompact + (postNoticeOnPass ? 1 : 0);
     this.deps.store.patchThread(mainThreadId, {
       phase: "awaiting_acceptance",
       clarifyingRounds: 0,
       isolatedTask: awaitingCard,
-      turnsSinceFreshOrCompact: currentSnap.turnsSinceFreshOrCompact + (postNoticeOnPass ? 1 : 0),
+      turnsSinceFreshOrCompact: nextTurns,
+      ...(nextTurns >= 1 ? { awaitingFirstTurnAfterFresh: false } : {}),
       lastDecision: awaitDecision,
     });
     this.deps.store.recordMetric("verifyFullSignoffPassCount", 1);
@@ -2711,7 +2717,12 @@ export class SessionLifecycleEngine {
     if (!ctx.toggles.autoFresh) return false;
     const inAbandonableClarify = ctx.snap.phase === "clarifying" && !isPlanConfirmed;
     if (ctx.snap.phase !== "direct" && !inAbandonableClarify) return false;
-    if (ctx.snap.turnsSinceFreshOrCompact < 1 || ctx.recentExchanges.length < 2) return false;
+    if (ctx.recentExchanges.length < 2) return false;
+    const blockedByFreshDebounce =
+      ctx.snap.turnsSinceFreshOrCompact < 1 &&
+      (ctx.snap.awaitingFirstTurnAfterFresh === true ||
+        (ctx.snap.autoFresh != null && !ctx.snap.autoFresh.undone));
+    if (blockedByFreshDebounce) return false;
     if (ctx.isShortAnaphora || isConfirmingRecentPlanAnchor(ctx.snap, ctx.text)) return false;
     return ctx.judged.topicShiftP >= ctx.thresholds.topicShiftMinConfidence;
   }
@@ -2832,6 +2843,7 @@ export class SessionLifecycleEngine {
       phase: "direct",
       clarifyingRounds: 0,
       turnsSinceFreshOrCompact: 0,
+      awaitingFirstTurnAfterFresh: true,
       autoFresh: banner,
       lastDecision: decision,
       lastTurnPolicy: freshPolicy,
@@ -3157,6 +3169,7 @@ export class SessionLifecycleEngine {
     this.deps.store.patchThread(mainThreadId, {
       phase: "awaiting_fix",
       turnsSinceFreshOrCompact: parentSnap.turnsSinceFreshOrCompact + 1,
+      awaitingFirstTurnAfterFresh: false,
       isolatedTask: {
         ...card,
         status: "awaiting_fix",
@@ -3363,6 +3376,7 @@ export class SessionLifecycleEngine {
       const acceptanceCriteria = extractAcceptanceCriteria(trimmedReply, userRequirements);
       this.deps.store.patchThread(input.threadId, {
         turnsSinceFreshOrCompact: nextTurns,
+        awaitingFirstTurnAfterFresh: false,
         planAnchor: {
           userRequirements,
           planText: trimmedReply,
@@ -3374,10 +3388,14 @@ export class SessionLifecycleEngine {
     } else if (snap.planAnchor && nextTurns - snap.planAnchor.savedAtTurn > 3 && snap.phase !== "awaiting_acceptance" && snap.phase !== "executing_isolated") {
       this.deps.store.patchThread(input.threadId, {
         turnsSinceFreshOrCompact: nextTurns,
+        awaitingFirstTurnAfterFresh: false,
         planAnchor: null,
       });
     } else {
-      this.deps.store.patchThread(input.threadId, { turnsSinceFreshOrCompact: nextTurns });
+      this.deps.store.patchThread(input.threadId, {
+        turnsSinceFreshOrCompact: nextTurns,
+        awaitingFirstTurnAfterFresh: false,
+      });
     }
     if (snap.phase !== "clarifying" && snap.phase !== "awaiting_acceptance" && snap.phase !== "verifying" && snap.phase !== "executing_isolated") {
       await this.maybeScheduleWarmCompact(input.botId, input.threadId, false);
@@ -3686,6 +3704,7 @@ export class SessionLifecycleEngine {
       phase: "direct",
       clarifyingRounds: 0,
       turnsSinceFreshOrCompact: 0,
+      awaitingFirstTurnAfterFresh: true,
       isolatedTask: null,
       autoFresh: null,
       planAnchor: null,
@@ -3744,7 +3763,10 @@ export class SessionLifecycleEngine {
       return { ok: false, snapshot: snap };
     }
     this.deps.store.recordMetric("autoFreshUndoneCount", 1);
-    this.deps.store.setAutoFresh(threadId, { ...banner, undone: true });
+    this.deps.store.patchThread(threadId, {
+      autoFresh: { ...banner, undone: true },
+      awaitingFirstTurnAfterFresh: false,
+    });
     this.emitState(threadId);
     const combinedPrompt = banner.priorSummary
       ? `[Prior context restored by user]\n${banner.priorSummary}\n\n[Request]\n${banner.originalUserText}`

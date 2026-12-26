@@ -136,10 +136,12 @@ export interface LifecycleThresholds {
   difficultyMinConfidence: number;
 }
 
+export const MAX_AUTO_FRESH_HISTORY = 5;
+
 export const DEFAULT_LIFECYCLE_THRESHOLDS: LifecycleThresholds = {
   clarifyMinConfidence: 0.65,
   planConfirmMinConfidence: 0.65,
-  topicShiftMinConfidence: 0.85,
+  topicShiftMinConfidence: 0.78,
   warmCompactMinPct: 35,
   warmCompactMinTurns: 6,
   isolatedMinClarifyingRounds: 2,
@@ -299,6 +301,8 @@ export interface ThreadLifecycleSnapshot {
   lastDecision?: SessionLifecycleDecision;
   isolatedTask?: IsolatedTaskCardState | null;
   autoFresh?: AutoFreshBannerMeta | null;
+  autoFreshHistory?: AutoFreshBannerMeta[];
+  awaitingFirstTurnAfterFresh?: boolean;
   planAnchor?: ClarifyingPlanAnchor | null;
   abandonedTriggerTexts?: string[];
   lastTurnPolicy?: TurnExecutionPolicy;

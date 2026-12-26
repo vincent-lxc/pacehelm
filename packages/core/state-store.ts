@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import {
   DEFAULT_LIFECYCLE_TOGGLES,
   EMPTY_LIFECYCLE_METRICS,
+  MAX_AUTO_FRESH_HISTORY,
   ROUTING_STRATEGIES,
   type AutoFreshBannerMeta,
   type IsolatedTaskCardState,
@@ -46,7 +47,64 @@ function threadRecencyMs(snap: ThreadLifecycleSnapshot): number {
     snap.isolatedTask?.updatedAt ?? 0,
     snap.planAnchor?.updatedAt ?? 0,
     snap.autoFresh?.createdAt ?? 0,
+    snap.autoFreshHistory?.at(-1)?.createdAt ?? 0,
   );
+}
+
+function isValidAutoFreshBanner(raw: unknown): raw is AutoFreshBannerMeta {
+  if (!raw || typeof raw !== "object") return false;
+  const item = raw as Partial<AutoFreshBannerMeta>;
+  return (
+    typeof item.threadId === "string" &&
+    item.threadId.length > 0 &&
+    typeof item.dividerMessageId === "string" &&
+    item.dividerMessageId.length > 0 &&
+    typeof item.originalUserText === "string" &&
+    typeof item.priorSummary === "string" &&
+    typeof item.createdAt === "number" &&
+    Number.isFinite(item.createdAt) &&
+    (item.undone === undefined || typeof item.undone === "boolean")
+  );
+}
+
+function clampAutoFreshHistory(raw: unknown): AutoFreshBannerMeta[] {
+  if (!Array.isArray(raw)) return [];
+  const valid = raw.filter(isValidAutoFreshBanner);
+  return valid.slice(-MAX_AUTO_FRESH_HISTORY);
+}
+
+function upsertAutoFreshHistory(
+  existing: readonly AutoFreshBannerMeta[] | undefined,
+  prevLatest: AutoFreshBannerMeta | null | undefined,
+  nextBanner: AutoFreshBannerMeta,
+): AutoFreshBannerMeta[] {
+  const base =
+    existing && existing.length > 0 ? [...existing] : prevLatest ? [prevLatest] : [];
+  const idx = base.findIndex((item) => item.dividerMessageId === nextBanner.dividerMessageId);
+  if (idx >= 0) {
+    base[idx] = nextBanner;
+  } else {
+    base.push(nextBanner);
+  }
+  return base.slice(-MAX_AUTO_FRESH_HISTORY);
+}
+
+function sanitizeLoadedThreads(raw: unknown): Record<string, ThreadLifecycleSnapshot> {
+  if (!raw || typeof raw !== "object") return {};
+  const out: Record<string, ThreadLifecycleSnapshot> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!value || typeof value !== "object") continue;
+    const snap = value as ThreadLifecycleSnapshot;
+    if (snap.autoFreshHistory !== undefined) {
+      out[key] = {
+        ...snap,
+        autoFreshHistory: clampAutoFreshHistory(snap.autoFreshHistory),
+      };
+    } else {
+      out[key] = snap;
+    }
+  }
+  return out;
 }
 
 function defaultThread(threadId: string): ThreadLifecycleSnapshot {
@@ -142,7 +200,7 @@ export class SessionLifecycleStore {
           botEnabled: parseBotEnabledMap(parsed.botEnabled),
           botStrategies: parseBotStrategiesMap(parsed.botStrategies),
           metrics: { ...EMPTY_LIFECYCLE_METRICS, ...parsed.metrics },
-          threads: parsed.threads && typeof parsed.threads === "object" ? parsed.threads : {},
+          threads: sanitizeLoadedThreads(parsed.threads),
         };
       }
     } catch {}
@@ -401,9 +459,21 @@ export class SessionLifecycleStore {
     threadId: string,
     patch: Partial<Omit<ThreadLifecycleSnapshot, "threadId">>,
   ): ThreadLifecycleSnapshot {
+    const prev = this.getThread(threadId);
+    let nextHistory: AutoFreshBannerMeta[] | undefined = prev.autoFreshHistory;
+    if (patch.autoFreshHistory !== undefined) {
+      nextHistory = clampAutoFreshHistory(patch.autoFreshHistory);
+    } else if ("autoFresh" in patch) {
+      if (patch.autoFresh != null) {
+        nextHistory = upsertAutoFreshHistory(prev.autoFreshHistory, prev.autoFresh, patch.autoFresh);
+      } else if ((!prev.autoFreshHistory || prev.autoFreshHistory.length === 0) && prev.autoFresh != null) {
+        nextHistory = [prev.autoFresh].slice(-MAX_AUTO_FRESH_HISTORY);
+      }
+    }
     const next: ThreadLifecycleSnapshot = {
-      ...this.getThread(threadId),
+      ...prev,
       ...patch,
+      ...(nextHistory !== undefined ? { autoFreshHistory: nextHistory } : {}),
       threadId,
     };
     this.data.threads[threadId] = next;

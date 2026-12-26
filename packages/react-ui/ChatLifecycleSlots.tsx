@@ -3,6 +3,7 @@ import { ClarifyingBadge } from "./ClarifyingBadge";
 import { FeatureEvalModalHost } from "./FeatureEvalModal";
 import { FeatureEvalTrigger } from "./FeatureEvalTrigger";
 import { IsolatedTaskCard } from "./IsolatedTaskCard";
+import { useBotLifecycleEnabled } from "./state";
 
 export function LifecycleCompactionExtras({
   botId,
@@ -15,9 +16,14 @@ export function LifecycleCompactionExtras({
   messageId: string;
   fresh?: boolean;
 }) {
-  return fresh ? (
-    <AutoFreshActions botId={botId} threadId={threadId} messageId={messageId} />
-  ) : (
+  const { enabled } = useBotLifecycleEnabled(botId, threadId, { hydrate: !fresh });
+  if (fresh) {
+    return <AutoFreshActions botId={botId} threadId={threadId} messageId={messageId} />;
+  }
+  if (!enabled) {
+    return null;
+  }
+  return (
     <div className="mt-1 flex justify-start">
       <FeatureEvalTrigger featureKey="session-lifecycle" targetKind="warm_compact" botId={botId} threadId={threadId} />
     </div>

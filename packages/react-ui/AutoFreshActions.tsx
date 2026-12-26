@@ -18,11 +18,17 @@ export function AutoFreshActions({
   const snapshot = useThreadLifecycle(threadId);
   const [busy, setBusy] = useState(false);
 
-  const meta = snapshot?.autoFresh;
-  if (!meta || meta.dividerMessageId !== messageId) return null;
+  const latest = snapshot?.autoFresh ?? null;
+  const meta =
+    latest?.dividerMessageId === messageId
+      ? latest
+      : (snapshot?.autoFreshHistory?.find((item) => item.dividerMessageId === messageId) ?? null);
+  if (!meta) return null;
+
+  const canUndo = latest?.dividerMessageId === messageId && !meta.undone;
 
   const handleUndo = async () => {
-    if (busy || meta.undone) return;
+    if (busy || !canUndo) return;
     setBusy(true);
     try {
       const res = await undoAutoFresh(botId, threadId);
@@ -42,16 +48,18 @@ export function AutoFreshActions({
       ) : (
         <>
           <span>{tLifecycle("autoFresh.banner")}</span>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={handleUndo}
-            data-testid="auto-fresh-undo-btn"
-            className="inline-flex items-center gap-1 font-medium text-accent hover:underline disabled:opacity-50"
-          >
-            <RotateCcw size={11} />
-            <span>{tLifecycle("autoFresh.undo")}</span>
-          </button>
+          {canUndo && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleUndo}
+              data-testid="auto-fresh-undo-btn"
+              className="inline-flex items-center gap-1 font-medium text-accent hover:underline disabled:opacity-50"
+            >
+              <RotateCcw size={11} />
+              <span>{tLifecycle("autoFresh.undo")}</span>
+            </button>
+          )}
         </>
       )}
       <FeatureEvalTrigger

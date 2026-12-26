@@ -355,20 +355,37 @@ export function buildExecutionTraceSummary(input: BuildExecutionTraceSummaryInpu
   };
 }
 
-/** Shows the subtle execution trace footer only when managed routing, auto-routing, or failover applied. */
+/**
+ * Shows the execution trace footer by default whenever a non-empty `model` is provided.
+ * Set `onlyWhenManaged: true` (or omit `model` for legacy callers) to restrict visibility
+ * to managed routing, auto-routing, or failover turns.
+ */
 export function shouldShowExecutionTraceTag(input: {
-  managedRoutingEnabled: boolean;
+  managedRoutingEnabled?: boolean;
   selectionSource?: RouteSelectionSource;
   autoRouted?: boolean;
   failoverOccurred?: boolean;
+  model?: string | null;
+  onlyWhenManaged?: boolean;
 }): boolean {
-  return (
-    input.managedRoutingEnabled ||
+  const hasModelProp = "model" in input && input.model !== undefined;
+  const hasValidModel = typeof input.model === "string" && input.model.trim().length > 0;
+  if (hasModelProp && !hasValidModel) {
+    return false;
+  }
+  const managedOrRouted =
+    input.managedRoutingEnabled === true ||
     input.autoRouted === true ||
     input.failoverOccurred === true ||
     input.selectionSource === "harness" ||
-    input.selectionSource === "failover"
-  );
+    input.selectionSource === "failover";
+  if (input.onlyWhenManaged === true) {
+    return managedOrRouted;
+  }
+  if (hasValidModel) {
+    return true;
+  }
+  return managedOrRouted;
 }
 
 /** Formats the reply execution pill label, appending sanitized channel only when duplicate model channels exist. */
