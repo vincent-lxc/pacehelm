@@ -758,7 +758,7 @@ describe("pacehelm react-ui", () => {
     await act(async () => manualToggle?.click());
     expect(container.querySelector('[data-testid="reply-execution-source"]')?.textContent).toBe("Manual");
 
-    // 1b. Blank/whitespace model never renders; onlyWhenManaged restricts unmanaged manual turns
+    // 1b. Blank/whitespace/undefined model never renders; onlyWhenManaged restricts unmanaged manual turns
     await act(async () => {
       root.render(
         createElement(ReplyExecutionBadge, {
@@ -768,6 +768,18 @@ describe("pacehelm react-ui", () => {
       );
     });
     expect(container.querySelector('[data-testid="reply-execution-badge"]')).toBeNull();
+
+    await act(async () => {
+      root.render(
+        createElement(ReplyExecutionBadge, {
+          execution: { selectionSource: "harness" } as unknown as ExecutionTraceSummary,
+          managedRoutingEnabled: true,
+        }),
+      );
+    });
+    expect(container.querySelector('[data-testid="reply-execution-badge"]')).toBeNull();
+    expect(container.querySelector("button")).toBeNull();
+    expect(container.textContent).toBe("");
 
     await act(async () => {
       root.render(
@@ -1404,16 +1416,41 @@ describe("pacehelm react-ui", () => {
 
     await act(async () => {
       root.render(
-        createElement(LifecycleCompactionExtras, {
-          botId: "bot-off",
-          threadId: "t-hist-ui",
-          messageId: "div-1",
-          fresh: true,
-        }),
+        createElement(
+          "div",
+          null,
+          createElement(LifecycleCompactionExtras, {
+            botId: "bot-off",
+            threadId: "t-hist-ui",
+            messageId: "div-1",
+            fresh: true,
+          }),
+          createElement(FeatureEvalModalHost),
+        ),
       );
     });
     expect(container.querySelector('[data-testid="auto-fresh-undone"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="auto-fresh-undo-btn"]')).toBeNull();
+
+    // Clicking historical divider eval button must forward its own messageId (P2-2).
+    apiFixture.calls = [];
+    const histEvalTrigger = container.querySelector(
+      '[data-testid="feature-eval-trigger-session-lifecycle-auto_fresh"]',
+    ) as HTMLButtonElement | null;
+    expect(histEvalTrigger).not.toBeNull();
+    await act(async () => {
+      histEvalTrigger?.click();
+    });
+    await act(async () => {
+      (document.body.querySelector('[data-testid="eval-preview-toggle"]') as HTMLButtonElement | null)?.click();
+    });
+    const histPreviewCall = apiFixture.calls.find(
+      (call) => call.path === "/api/ext/feature-eval/feedback?threadId=t-hist-ui",
+    );
+    expect(histPreviewCall?.body?.previewOnly).toBe(true);
+    expect(histPreviewCall?.body?.targetKind).toBe("auto_fresh");
+    expect(histPreviewCall?.body?.messageId).toBe("div-1");
+    resetFeatureEvalModalForTest();
 
     await act(async () => {
       root.render(

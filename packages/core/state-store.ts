@@ -69,8 +69,16 @@ function isValidAutoFreshBanner(raw: unknown): raw is AutoFreshBannerMeta {
 
 function clampAutoFreshHistory(raw: unknown): AutoFreshBannerMeta[] {
   if (!Array.isArray(raw)) return [];
-  const valid = raw.filter(isValidAutoFreshBanner);
-  return valid.slice(-MAX_AUTO_FRESH_HISTORY);
+  const deduped: AutoFreshBannerMeta[] = [];
+  for (const item of raw) {
+    if (!isValidAutoFreshBanner(item)) continue;
+    const idx = deduped.findIndex((existing) => existing.dividerMessageId === item.dividerMessageId);
+    if (idx >= 0) {
+      deduped.splice(idx, 1);
+    }
+    deduped.push(item);
+  }
+  return deduped.slice(-MAX_AUTO_FRESH_HISTORY);
 }
 
 function upsertAutoFreshHistory(
@@ -78,8 +86,13 @@ function upsertAutoFreshHistory(
   prevLatest: AutoFreshBannerMeta | null | undefined,
   nextBanner: AutoFreshBannerMeta,
 ): AutoFreshBannerMeta[] {
+  const validExisting = existing ? clampAutoFreshHistory(existing) : [];
   const base =
-    existing && existing.length > 0 ? [...existing] : prevLatest ? [prevLatest] : [];
+    validExisting.length > 0
+      ? validExisting
+      : isValidAutoFreshBanner(prevLatest)
+        ? [prevLatest]
+        : [];
   const idx = base.findIndex((item) => item.dividerMessageId === nextBanner.dividerMessageId);
   if (idx >= 0) {
     base[idx] = nextBanner;
@@ -464,9 +477,13 @@ export class SessionLifecycleStore {
     if (patch.autoFreshHistory !== undefined) {
       nextHistory = clampAutoFreshHistory(patch.autoFreshHistory);
     } else if ("autoFresh" in patch) {
-      if (patch.autoFresh != null) {
+      if (patch.autoFresh != null && isValidAutoFreshBanner(patch.autoFresh)) {
         nextHistory = upsertAutoFreshHistory(prev.autoFreshHistory, prev.autoFresh, patch.autoFresh);
-      } else if ((!prev.autoFreshHistory || prev.autoFreshHistory.length === 0) && prev.autoFresh != null) {
+      } else if (
+        patch.autoFresh == null &&
+        (!prev.autoFreshHistory || prev.autoFreshHistory.length === 0) &&
+        isValidAutoFreshBanner(prev.autoFresh)
+      ) {
         nextHistory = [prev.autoFresh].slice(-MAX_AUTO_FRESH_HISTORY);
       }
     }

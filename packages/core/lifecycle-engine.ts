@@ -64,6 +64,8 @@ import {
   type WorkspaceBaseline,
 } from "./verification-engine.ts";
 
+const RESTORED_PRIOR_CONTEXT_PREFIX = "[Prior context restored by user]\n";
+
 export interface BeforeTurnOutcome {
   kind: "proceed" | "handled_by_worker";
   planReadOnly: boolean;
@@ -310,6 +312,7 @@ interface BeforeTurnContext {
   runtime?: HarnessThreadRuntimeContext;
   requiresMainThreadContext?: boolean;
   skipClarifyOnce?: boolean;
+  skipAutoFreshOnce?: boolean;
 }
 
 function resolveDifficultyConfidence(
@@ -434,6 +437,7 @@ export class SessionLifecycleEngine {
   private readonly beforeTurnLocks = new Map<string, Promise<void>>();
   private readonly skipClarifyInFlight = new Set<string>();
   private readonly skipClarifyOnceTokens = new Map<string, symbol>();
+  private readonly skipAutoFreshOnceTokens = new Map<string, symbol>();
 
   constructor(deps: LifecycleEngineDeps) {
     this.deps = deps;
@@ -2298,6 +2302,7 @@ export class SessionLifecycleEngine {
     }
 
     const skipClarifyOnce = this.skipClarifyOnceTokens.delete(input.threadId);
+    const skipAutoFreshOnce = this.skipAutoFreshOnceTokens.delete(input.threadId);
     const toggles = this.deps.store.getToggles();
     const { snap, justAbandoned } = this.reconcileBeforeTurnSnapshot(input.botId, input.threadId);
     const ctx: BeforeTurnContext = {
@@ -2310,6 +2315,7 @@ export class SessionLifecycleEngine {
       runtime: this.deps.getThreadRuntime?.(input.botId, input.threadId),
       ...(input.requiresMainThreadContext ? { requiresMainThreadContext: true } : {}),
       ...(skipClarifyOnce ? { skipClarifyOnce: true } : {}),
+      ...(skipAutoFreshOnce ? { skipAutoFreshOnce: true } : {}),
     };
 
     const executingGuard = this.guardActiveExecutingIsolated(ctx.threadId, ctx.runtime);
@@ -2715,13 +2721,16 @@ export class SessionLifecycleEngine {
 
   private shouldTriggerAutoFresh(ctx: JudgedBeforeTurnContext, isPlanConfirmed: boolean): boolean {
     if (!ctx.toggles.autoFresh) return false;
+    if (ctx.skipAutoFreshOnce || ctx.trimmed.startsWith(RESTORED_PRIOR_CONTEXT_PREFIX)) return false;
     const inAbandonableClarify = ctx.snap.phase === "clarifying" && !isPlanConfirmed;
     if (ctx.snap.phase !== "direct" && !inAbandonableClarify) return false;
     if (ctx.recentExchanges.length < 2) return false;
     const blockedByFreshDebounce =
       ctx.snap.turnsSinceFreshOrCompact < 1 &&
       (ctx.snap.awaitingFirstTurnAfterFresh === true ||
-        (ctx.snap.autoFresh != null && !ctx.snap.autoFresh.undone));
+        (ctx.snap.awaitingFirstTurnAfterFresh === undefined &&
+          ctx.snap.autoFresh != null &&
+          !ctx.snap.autoFresh.undone));
     if (blockedByFreshDebounce) return false;
     if (ctx.isShortAnaphora || isConfirmingRecentPlanAnchor(ctx.snap, ctx.text)) return false;
     return ctx.judged.topicShiftP >= ctx.thresholds.topicShiftMinConfidence;
@@ -3690,6 +3699,7 @@ export class SessionLifecycleEngine {
 
   onManualFreshStart(threadId: string, botId?: string): ThreadLifecycleSnapshot {
     this.skipClarifyOnceTokens.delete(threadId);
+    this.skipAutoFreshOnceTokens.delete(threadId);
     const snap = this.deps.store.getThread(threadId);
     const card = snap.isolatedTask;
     this.bumpVerifyGen(threadId);
@@ -3769,9 +3779,17 @@ export class SessionLifecycleEngine {
     });
     this.emitState(threadId);
     const combinedPrompt = banner.priorSummary
-      ? `[Prior context restored by user]\n${banner.priorSummary}\n\n[Request]\n${banner.originalUserText}`
+      ? `${RESTORED_PRIOR_CONTEXT_PREFIX}${banner.priorSummary}\n\n[Request]\n${banner.originalUserText}`
       : banner.originalUserText;
-    await this.deps.replayWithPriorContext({ botId, threadId, text: combinedPrompt });
+    const skipToken = Symbol("skip-auto-fresh-once");
+    this.skipAutoFreshOnceTokens.set(threadId, skipToken);
+    try {
+      await this.deps.replayWithPriorContext({ botId, threadId, text: combinedPrompt });
+    } finally {
+      if (this.skipAutoFreshOnceTokens.get(threadId) === skipToken) {
+        this.skipAutoFreshOnceTokens.delete(threadId);
+      }
+    }
     return { ok: true, snapshot: this.deps.store.getThread(threadId) };
   }
 

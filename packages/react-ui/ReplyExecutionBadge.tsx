@@ -83,7 +83,7 @@ export function ReplyExecutionBadge({
         selectionSource: execution.selectionSource,
         autoRouted,
         failoverOccurred,
-        model: execution.model,
+        model: execution.model ?? null,
         ...(onlyWhenManaged !== undefined ? { onlyWhenManaged } : {}),
       }),
   );

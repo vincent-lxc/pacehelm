@@ -67,6 +67,7 @@ export function AutoFreshActions({
         targetKind="auto_fresh"
         botId={botId}
         threadId={threadId}
+        messageId={messageId}
       />
     </div>
   );
