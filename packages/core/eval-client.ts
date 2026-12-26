@@ -434,6 +434,26 @@ export class FeatureEvalClient {
   }
 }
 
+function resolveAutoFreshUndoneForEval(
+  snapshot: ThreadLifecycleSnapshot,
+  targetKind: FeatureEvalTargetKind,
+  safeMessageId?: string,
+): boolean | null {
+  if (targetKind === "auto_fresh" && safeMessageId) {
+    if (snapshot.autoFresh?.dividerMessageId === safeMessageId) {
+      return Boolean(snapshot.autoFresh.undone);
+    }
+    const historical = snapshot.autoFreshHistory?.find(
+      (item) => item.dividerMessageId === safeMessageId,
+    );
+    if (historical) {
+      return Boolean(historical.undone);
+    }
+    return null;
+  }
+  return snapshot.autoFresh?.undone ?? null;
+}
+
 export function collectSessionLifecycleContext(input: {
   appVersion: string | undefined;
   releaseVersion: string;
@@ -493,7 +513,7 @@ export function collectSessionLifecycleContext(input: {
       clarifyingRounds: input.snapshot.clarifyingRounds,
       turnsSinceFreshOrCompact: input.snapshot.turnsSinceFreshOrCompact,
       isolatedStatus: isolatedTask?.status ?? null,
-      autoFreshUndone: input.snapshot.autoFresh?.undone ?? null,
+      autoFreshUndone: resolveAutoFreshUndoneForEval(input.snapshot, input.targetKind, safeMessageId),
       ...cascadeMeta,
     },
     decision: decisionRecord,

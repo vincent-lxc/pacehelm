@@ -1632,6 +1632,7 @@ describe("FeatureEvalClient redaction and context modes", () => {
     store.patchThread("t-unrelated", {
       phase: "direct",
       turnsSinceFreshOrCompact: 0,
+      awaitingFirstTurnAfterFresh: true,
       planAnchor: { userRequirements: [t1Req], planText: t1Plan, savedAtTurn: 0, updatedAt: 1 },
     });
     nextWireAnswer = {
@@ -1640,6 +1641,7 @@ describe("FeatureEvalClient redaction and context modes", () => {
       needsIsolatedExec: { noul: 0.88 },
     };
     await engine.beforeUserTurn({ botId: "b1", threadId: "t-unrelated", text: "帮我写一个 Python 脚本解析 nginx 访问日志" });
+    expect(spawnedBriefs).toHaveLength(4);
     const unrelatedBrief = spawnedBriefs[spawnedBriefs.length - 1].brief;
     expect(unrelatedBrief).not.toContain("我建议的实现计划");
   });

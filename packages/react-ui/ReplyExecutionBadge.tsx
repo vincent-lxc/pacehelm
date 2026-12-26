@@ -14,6 +14,7 @@ export interface ReplyExecutionBadgeProps {
   autoRouted?: boolean;
   failoverOccurred?: boolean;
   hasDuplicateModelChannels?: boolean;
+  onlyWhenManaged?: boolean;
   className?: string;
 }
 
@@ -57,7 +58,8 @@ function resolveSourceLabel(source: RouteSelectionSource | undefined): string | 
 }
 
 /**
- * Subtle execution footer shown only when managed routing or auto/failover routing applied.
+ * Subtle execution footer shown by default whenever `execution.model` is non-empty
+ * (pass `onlyWhenManaged` to restrict visibility to managed/auto/failover turns).
  * Collapsed shows `model` (plus sanitized `channelLabel` when duplicated); click opens latency, tokens & reason.
  */
 export function ReplyExecutionBadge({
@@ -66,6 +68,7 @@ export function ReplyExecutionBadge({
   autoRouted,
   failoverOccurred,
   hasDuplicateModelChannels,
+  onlyWhenManaged,
   className = "",
 }: Readonly<ReplyExecutionBadgeProps>) {
   useLifecycleLocale();
@@ -80,6 +83,8 @@ export function ReplyExecutionBadge({
         selectionSource: execution.selectionSource,
         autoRouted,
         failoverOccurred,
+        model: execution.model ?? null,
+        ...(onlyWhenManaged !== undefined ? { onlyWhenManaged } : {}),
       }),
   );
 

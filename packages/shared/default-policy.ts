@@ -10,7 +10,7 @@ export const DEFAULT_HARNESS_POLICY: HarnessPolicyBundle = {
   thresholds: {
     clarifyMinConfidence: 0.65,
     planConfirmMinConfidence: 0.65,
-    topicShiftMinConfidence: 0.85,
+    topicShiftMinConfidence: 0.78,
     warmCompactMinPct: 35,
     warmCompactMinTurns: 6,
     isolatedMinClarifyingRounds: 2,

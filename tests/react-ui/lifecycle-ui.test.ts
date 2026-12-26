@@ -20,6 +20,7 @@ import {
   hydrateThreadLifecycle,
   invalidateLifecycleBotCache,
   IsolatedTaskCard,
+  LifecycleCompactionExtras,
   LocalUsageSummaryRow,
   registerFeatureEval,
   ReplyExecutionBadge,
@@ -739,10 +740,10 @@ describe("pacehelm react-ui", () => {
     expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.tooSlow"]')).not.toBeNull();
   });
 
-  it("renders ReplyExecutionBadge only for managed/auto/failover turns, expands details, triggers read-only retry, and forwards message trace in eval preview & submit", async () => {
+  it("renders ReplyExecutionBadge by default when model is valid, respects onlyWhenManaged, expands details, triggers read-only retry, and forwards message trace in eval preview & submit", async () => {
     setHarnessLocale("en");
 
-    // 1. Unmanaged + manual selection yields zero UI noise
+    // 1. Unmanaged + manual selection with valid model still displays lightweight badge
     const manualExec: ExecutionTraceSummary = {
       model: "model-manual",
       selectionSource: "user",
@@ -750,6 +751,44 @@ describe("pacehelm react-ui", () => {
     };
     await act(async () => {
       root.render(createElement(ReplyExecutionBadge, { execution: manualExec, managedRoutingEnabled: false }));
+    });
+    const manualToggle = container.querySelector('[data-testid="reply-execution-toggle"]') as HTMLButtonElement | null;
+    expect(manualToggle).not.toBeNull();
+    expect(manualToggle?.textContent).toBe("model-manual");
+    await act(async () => manualToggle?.click());
+    expect(container.querySelector('[data-testid="reply-execution-source"]')?.textContent).toBe("Manual");
+
+    // 1b. Blank/whitespace/undefined model never renders; onlyWhenManaged restricts unmanaged manual turns
+    await act(async () => {
+      root.render(
+        createElement(ReplyExecutionBadge, {
+          execution: { model: "   ", selectionSource: "harness" },
+          managedRoutingEnabled: true,
+        }),
+      );
+    });
+    expect(container.querySelector('[data-testid="reply-execution-badge"]')).toBeNull();
+
+    await act(async () => {
+      root.render(
+        createElement(ReplyExecutionBadge, {
+          execution: { selectionSource: "harness" } as unknown as ExecutionTraceSummary,
+          managedRoutingEnabled: true,
+        }),
+      );
+    });
+    expect(container.querySelector('[data-testid="reply-execution-badge"]')).toBeNull();
+    expect(container.querySelector("button")).toBeNull();
+    expect(container.textContent).toBe("");
+
+    await act(async () => {
+      root.render(
+        createElement(ReplyExecutionBadge, {
+          execution: manualExec,
+          managedRoutingEnabled: false,
+          onlyWhenManaged: true,
+        }),
+      );
     });
     expect(container.querySelector('[data-testid="reply-execution-badge"]')).toBeNull();
 
@@ -831,6 +870,7 @@ describe("pacehelm react-ui", () => {
         createElement(ReplyExecutionBadge, {
           execution: { model: "model-minimal" },
           managedRoutingEnabled: false,
+          onlyWhenManaged: true,
         }),
       );
     });
@@ -841,6 +881,7 @@ describe("pacehelm react-ui", () => {
         createElement(ReplyExecutionBadge, {
           execution: { model: "model-minimal" },
           managedRoutingEnabled: true,
+          onlyWhenManaged: true,
         }),
       );
     });
@@ -1306,5 +1347,136 @@ describe("pacehelm react-ui", () => {
     });
     await hydrateBotLifecycleEnabled("bot-legacy-404", "th-legacy-404", true);
     expect(getBotLifecycleEnabled("bot-legacy-404")).toBe(true);
+  });
+
+  it("gates non-fresh LifecycleCompactionExtras eval button on lifecycle enabled and renders retained AutoFreshActions history", async () => {
+    setHarnessLocale("en");
+    setFeatureEvalAssignments([
+      { featureKey: "session-lifecycle", enabled: true, evalMode: true, releaseVersion: "0.3.0", config: {} },
+    ]);
+
+    // 1. Non-fresh compaction hides FeatureEvalTrigger when bot lifecycle is disabled, shows when enabled.
+    setBotLifecycleEnabledLocal("bot-off", false);
+    await act(async () => {
+      root.render(
+        createElement(LifecycleCompactionExtras, {
+          botId: "bot-off",
+          threadId: "t-comp",
+          messageId: "m-comp-1",
+          fresh: false,
+        }),
+      );
+    });
+    expect(container.querySelector('[data-testid="feature-eval-trigger-session-lifecycle-warm_compact"]')).toBeNull();
+
+    setBotLifecycleEnabledLocal("bot-on", true);
+    await act(async () => {
+      root.render(
+        createElement(LifecycleCompactionExtras, {
+          botId: "bot-on",
+          threadId: "t-comp",
+          messageId: "m-comp-1",
+          fresh: false,
+        }),
+      );
+    });
+    expect(container.querySelector('[data-testid="feature-eval-trigger-session-lifecycle-warm_compact"]')).not.toBeNull();
+
+    // 2. Multi-divider autoFreshHistory: div-1 undone, div-2 older active (no undo btn), div-3 latest (has undo btn).
+    const div1 = {
+      threadId: "t-hist-ui",
+      dividerMessageId: "div-1",
+      originalUserText: "Topic 1",
+      priorSummary: "Old 0",
+      createdAt: 100,
+      undone: true,
+    };
+    const div2 = {
+      threadId: "t-hist-ui",
+      dividerMessageId: "div-2",
+      originalUserText: "Topic 2",
+      priorSummary: "Old 1",
+      createdAt: 200,
+    };
+    const div3 = {
+      threadId: "t-hist-ui",
+      dividerMessageId: "div-3",
+      originalUserText: "Topic 3",
+      priorSummary: "Old 2",
+      createdAt: 300,
+    };
+    setThreadLifecycleSnapshot({
+      threadId: "t-hist-ui",
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      autoFresh: div3,
+      autoFreshHistory: [div1, div2, div3],
+    });
+
+    await act(async () => {
+      root.render(
+        createElement(
+          "div",
+          null,
+          createElement(LifecycleCompactionExtras, {
+            botId: "bot-off",
+            threadId: "t-hist-ui",
+            messageId: "div-1",
+            fresh: true,
+          }),
+          createElement(FeatureEvalModalHost),
+        ),
+      );
+    });
+    expect(container.querySelector('[data-testid="auto-fresh-undone"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="auto-fresh-undo-btn"]')).toBeNull();
+
+    // Clicking historical divider eval button must forward its own messageId (P2-2).
+    apiFixture.calls = [];
+    const histEvalTrigger = container.querySelector(
+      '[data-testid="feature-eval-trigger-session-lifecycle-auto_fresh"]',
+    ) as HTMLButtonElement | null;
+    expect(histEvalTrigger).not.toBeNull();
+    await act(async () => {
+      histEvalTrigger?.click();
+    });
+    await act(async () => {
+      (document.body.querySelector('[data-testid="eval-preview-toggle"]') as HTMLButtonElement | null)?.click();
+    });
+    const histPreviewCall = apiFixture.calls.find(
+      (call) => call.path === "/api/ext/feature-eval/feedback?threadId=t-hist-ui",
+    );
+    expect(histPreviewCall?.body?.previewOnly).toBe(true);
+    expect(histPreviewCall?.body?.targetKind).toBe("auto_fresh");
+    expect(histPreviewCall?.body?.messageId).toBe("div-1");
+    resetFeatureEvalModalForTest();
+
+    await act(async () => {
+      root.render(
+        createElement(LifecycleCompactionExtras, {
+          botId: "bot-off",
+          threadId: "t-hist-ui",
+          messageId: "div-2",
+          fresh: true,
+        }),
+      );
+    });
+    expect(container.querySelector('[data-testid="auto-fresh-actions"]')?.textContent).toContain(
+      "New task detected · Started clean context",
+    );
+    expect(container.querySelector('[data-testid="auto-fresh-undo-btn"]')).toBeNull();
+
+    await act(async () => {
+      root.render(
+        createElement(LifecycleCompactionExtras, {
+          botId: "bot-off",
+          threadId: "t-hist-ui",
+          messageId: "div-3",
+          fresh: true,
+        }),
+      );
+    });
+    expect(container.querySelector('[data-testid="auto-fresh-undo-btn"]')).not.toBeNull();
   });
 });
