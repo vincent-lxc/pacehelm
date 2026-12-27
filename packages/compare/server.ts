@@ -338,7 +338,7 @@ export async function startCompareBridgeServer(
       {
         ok: true,
         contractVersion: AG_UI_COMPARE_CONTRACT_VERSION,
-        packageVersion: "0.3.2",
+        packageVersion: "0.4.0",
         providers: detected.descriptors,
         replayScenarios: COMPARE_REPLAY_SCENARIOS,
       },

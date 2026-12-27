@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). His
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-27
+
+### Added
+- **AG-UI protocol adapter (`packages/ag-ui/`, `@pacehelm/core/ag-ui`) & frozen comparison contract (`#43`)**: Added runtime-agnostic AG-UI SSE codec and Zod schemas (`AG_UI_COMPARE_CONTRACT_VERSION = "ag-ui-compare-v1"`, `AgUiRunInputSchema`, `AgUiEventSchema`, `CompareLaneStateSchema`, `encodeAgUiSseEvent`, `parseAgUiSseChunk`, and prototype-pollution-safe RFC 6902 `applyJsonPatch`), 3 bilingual (`en` / `zh-Hans`) isomorphic synthetic replay scenarios (`COMPARE_REPLAY_SCENARIOS` with `provenance: "synthetic"`, `modelCalled: false`, and zero fabricated percentages, multipliers, or win/loss scores), and [`docs/ag-ui-compare-contract.md`](docs/ag-ui-compare-contract.md), covered by `tests/ag-ui/events-and-replay.test.ts`.
+- **Local loopback compare CLI bridge (`packages/compare/`, `@pacehelm/core/compare`, `npx @pacehelm/core compare`) (`#43`)**: Added zero-proxy, zero-key-custody loopback bridge (`startCompareBridgeServer`, `DualCompareRunner`, `detectLocalProviders`, `runCompareCli`, `bin.pacehelm -> ./dist/compare/cli.js`) comparing Raw AI vs unmodified `SessionLifecycleEngine` (`+PaceHelm`) over AG-UI SSE (`/ag-ui/run`, `/ag-ui/raw`, `/ag-ui/pacehelm`, `/ag-ui/undo`, `/ag-ui/reset`, `/health`) with Safari-compatible local fallback UI (`/ui`) and `/pair` interstitial, supporting local OpenAI-compatible/Anthropic/Gemini env keys, Ollama (`--ollama-url`), upstream AG-UI (`--ag-ui-url`), and read-only sandboxed `claude`/`codex` CLI adapters, hardened with 4 security guardrails and covered by `tests/compare/bridge-security-and-runner.test.ts` and `scripts/smoke-pack.mjs`:
+  1. Strict `127.0.0.1` loopback bind & exact `Host: 127.0.0.1:<port>` / `localhost:<port>` DNS-rebinding defense (`403` otherwise).
+  2. 256-bit random one-time session token paired strictly via URL `#hash` fragment from `/pair` (never printed to stdout/stderr, cleared via `history.replaceState`) with SHA-256 + `crypto.timingSafeEqual` Bearer auth on `POST /ag-ui/*`.
+  3. Strict CORS origin allowlist (`https://pacehelm.org`, loopback origins, validated `--allow-origin`), conditional `Access-Control-Allow-Private-Network: true`, plus no-CORS, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, strict non-inline CSP, and cross-site `Sec-Fetch-Site` rejection on `/pair` and `/ui*`.
+  4. Subprocess isolation (`shell: false`, `--permission-mode plan` / `--sandbox read-only`, per-run temp dirs cleaned in `finally`, minimal env allowlist, timeouts), bounded `256 KiB` request / `4 MiB` upstream / `1 MiB` CLI stream caps, `redirect: "error"`, and buffered split-chunk secret redaction across SSE streams.
+
+### Changed
+- **Package versions & documentation alignment (release prep)**: Bumped `@pacehelm/core` and `@pacehelm/cloud` from `0.3.2` to `0.4.0`, updated fixed version literals across `packages/ag-ui/replay-scenarios.ts`, `packages/compare/cli.ts`, `packages/compare/server.ts`, `tests/ag-ui/events-and-replay.test.ts`, and `docs/ag-ui-compare-contract.md`, and aligned `README.md`, `README.zh-CN.md`, and `llms.txt` to `@pacehelm/core@0.4.0` (`v0.4.0`).
+
+### Fixed & Hardened
+- **Non-modal `FeatureEvalModal` focus & `Escape` isolation (`#42`, thanks `@Pybsama`)**: Scoped `Escape` handling to the feedback panel itself (ignoring IME composing and `defaultPrevented`, calling `preventDefault()` / `stopPropagation()` so host-level `Escape` presses do not discard drafts), moved initial focus to the panel with focus restoration to the opener only when focus remains inside the panel on dismissal, and moved focus to the cancel button on submit so a keyboard target remains available after submission, covered by `tests/react-ui/lifecycle-ui.test.ts`.
+
 ## [0.3.2] — 2026-12-27
 
 ### Changed

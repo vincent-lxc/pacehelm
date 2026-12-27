@@ -48,7 +48,7 @@ Most LLM routers assume stateless, single-turn Q&A: swapping models mid-thread i
 
 PaceHelm's overarching goal is to help stateful AI agents automatically reach the **optimal balance across task completion quality, compute cost, latency, and workspace safety**:
 
-- **Keep teams working within shared quotas**: Compare how many tasks finish correctly before each reset while protecting critical work. Offline quota replay (`pnpm replay`) and multi-window online pacing with critical-task reserve protection (`RouteQuotaWindow[]`) ship in `@pacehelm/core@0.3.2` (`v0.3.2`), while coordinated cross-agent live budget reservations remain planned.
+- **Keep teams working within shared quotas**: Compare how many tasks finish correctly before each reset while protecting critical work. Offline quota replay (`pnpm replay`) and multi-window online pacing with critical-task reserve protection (`RouteQuotaWindow[]`) ship in `@pacehelm/core@0.4.0` (`v0.4.0`), while coordinated cross-agent live budget reservations remain planned.
 - **Cut wasted compute without hurting hard tasks**: Match reasoning effort and model tier to task difficulty and workload type (`executionKind`) — avoiding overthinking on trivial lookups, greetings, and coordination while reserving deeper reasoning for complex multi-step work.
 - **Route without breaking Prompt KV-Caches**: Keep the primary model and stable system prefix byte-fixed inside active threads, and perform model-tier upgrades only at cache-clean boundaries (ephemeral isolated workers or fresh sessions).
 - **Keep stateful workspaces clean and verifiable**: Converge underspecified goals in read-only planning before writing files, isolate multi-step builds in ephemeral workers, and replace blind full-prompt retries with grounded L1/L2 verification, human-decision gates, and targeted in-place rework.
@@ -89,6 +89,18 @@ Run `pnpm replay` after installation. The [synthetic example](examples/minimal-a
 - **Dynamic routing**. Supply only capable candidates. Each window protects an integer `reserve` (default 0) unless `critical: true`. The fourth argument defaults to `ordered` (first feasible). With `headroom`, maximize the lowest fraction of window capacity left after demand and applicable reserves (optionally subtracting `costPenaltyWeight * (cost / maxCost)` when candidate `cost` values are supplied), breaking ties by input order. The example reserves one large-model unit, assigns relative costs `[1, 5]`, and marks hard tasks critical.
 - **Accuracy, cost & Pareto**. Supply a complete boolean outcome matrix in consistent model order (plus optional `difficulty` labels and per-model `costs`). The unconstrained benchmark averages datasets equally, reports stratified `byDataset` / `byDifficulty` summaries, and computes cost-weighted utility (`costWeightedScore`), `costSavingsVsBest`, and the non-dominated `paretoFrontier` when `costs` are provided. Gain@R and Gain@B average selected accuracy divided by baseline accuracy minus one per dataset. R uses uniform expected accuracy and B uses one global best model. Gap@O averages one minus the ratio to per-task oracle accuracy. A zero denominator makes the metric `null`. The older `gainOverBaseline` remains an absolute completion difference.
 
+### Compare Raw AI vs +PaceHelm locally (AG-UI bridge)
+
+Start the local loopback bridge CLI to compare Raw AI against unmodified `SessionLifecycleEngine` (`+PaceHelm`) side by side over the frozen `ag-ui-compare-v1` SSE contract:
+
+```bash
+npx @pacehelm/core compare [--port 4789] [--ollama-url <url>] [--ag-ui-url <url>] [--allow-origin <origin>]
+```
+
+- Binds strictly to `127.0.0.1` with zero backend proxy and zero server-side key custody, enforcing DNS-rebinding `Host` checks, strict CORS with conditional Private Network Access, read-only CLI subprocess sandboxing, bounded payloads, and split-chunk secret redaction.
+- Pairs strictly via a 256-bit one-time token delivered in the URL `#hash` fragment from `/pair` to `https://pacehelm.org/compare` (or the Safari-safe local fallback UI at `/ui`), cleared from the address bar on load.
+- See [`docs/ag-ui-compare-contract.md`](docs/ag-ui-compare-contract.md) for the full wire contract. Preset scenarios are tagged `provenance: "synthetic"` / `modelCalled: false`, and live runs report provider token counts only (never fabricated savings percentages or multipliers).
+
 ### Run checks & tests
 
 ```bash
@@ -97,7 +109,7 @@ pnpm check
 
 Runs `oxlint --deny-warnings`, TypeScript checks (`tsconfig.server.json`, `tsconfig.ui.json`, and `@pacehelm/cloud`), Vitest suites (`tests/` and `cloud/test/`), `pnpm build`, `pnpm pack:smoke` (tarball manifest + ESM/NodeNext/bundler declaration checks), the standalone demo (`pnpm example`), quota replay (`pnpm replay`), and the synthetic trace-benchmark pipeline (`pnpm bench:traces`).
 
-> **Version note**: `@pacehelm/core@0.3.2` (`v0.3.2`) includes multi-window `RouteQuotaWindow[]` online pacing with stateless `quota-pacing` and Stage 1 `rankLogicalModels`, pluggable `SignalProvider` / `StructuredLayer0RuleSet`, `spawnEphemeralWorker` `resolvedRoute` passthrough, default-visible reply execution badges, refined `auto_fresh` gating & bounded history, hardened read-only `clarifying` lifecycle controls, and hardened prompt-level evidence boundaries & deliverable-shape guards across verification rework, direct `/verify`, cascade handoff, and `workspace_build` briefs (keeping the main-thread stable system prefix byte-identical).
+> **Version note**: `@pacehelm/core@0.4.0` (`v0.4.0`) adds the AG-UI protocol adapter (`@pacehelm/core/ag-ui`), the local loopback compare CLI bridge (`@pacehelm/core/compare`, `npx @pacehelm/core compare`, frozen `ag-ui-compare-v1` contract), and non-modal `FeatureEvalModal` focus/`Escape` isolation on top of the `0.3.x` baseline capabilities (multi-window `RouteQuotaWindow[]` online pacing with stateless `quota-pacing` and Stage 1 `rankLogicalModels`, pluggable `SignalProvider` / `StructuredLayer0RuleSet`, `spawnEphemeralWorker` `resolvedRoute` passthrough, default-visible reply execution badges, refined `auto_fresh` gating & bounded history, hardened read-only `clarifying` lifecycle controls, and prompt-level evidence boundaries & deliverable-shape guards keeping the main-thread stable system prefix byte-identical).
 
 ### Embed in your agent host
 
@@ -203,7 +215,21 @@ flowchart LR
 ```text
 pacehelm/
 ├── assets/pacehelm-logo-{light,dark}.svg   # Theme-aware wordmark SVGs
+├── docs/
+│   └── ag-ui-compare-contract.md           # Frozen ag-ui-compare-v1 wire & security contract
 ├── packages/
+│   ├── ag-ui/                              # Runtime-agnostic AG-UI SSE codec & replay scenarios
+│   │   ├── events.ts                       # AG-UI event schemas, SSE codec & safe RFC 6902 patch
+│   │   ├── replay-scenarios.ts             # 3 bilingual synthetic isomorphic replay scenarios
+│   │   └── index.ts                        # Public @pacehelm/core/ag-ui exports
+│   ├── compare/                            # Local loopback compare CLI bridge (npx @pacehelm/core compare)
+│   │   ├── cli.ts                          # CLI parser & entrypoint (bin: pacehelm)
+│   │   ├── server.ts                       # Loopback HTTP/SSE server (/health, /pair, /ui, /ag-ui/*)
+│   │   ├── dual-runner.ts                  # Raw AI vs unmodified SessionLifecycleEngine runner
+│   │   ├── providers.ts                    # Local env, Ollama, AG-UI upstream & sandboxed CLI adapters
+│   │   ├── security.ts                     # Loopback, Host, Bearer token, CORS/PNA & redaction guards
+│   │   ├── local-ui.ts                     # Safari-safe no-CORS local fallback UI & /pair page
+│   │   └── index.ts                        # Public @pacehelm/core/compare exports
 │   ├── shared/                             # Runtime-agnostic Zod contracts, policy, scoring & eval
 │   │   ├── contracts.ts                    # Phases, Decisions, HarnessHostAdapter, redaction helpers
 │   │   ├── signals.ts                      # SignalProvider, TaskSignals & ReDoS-safe StructuredLayer0RuleSetSchema
@@ -285,7 +311,8 @@ If your work builds on PaceHelm or its underlying evaluation metrics, please cit
 - **`v0.1` (Shipped)**: Stateful lifecycle state machine, workload profiles (`executionKind`), cache-safe dual-axis compute allocation, L0/L1/L2 verification with narrowed blocking, trilingual React UI (`en` / `zh-Hans` / `zh-Hant`), zero-cloud local mode + optional Cloudflare Worker, `OptimalThinkingBench` offline evaluator (`AUC_OAC`, `Score_ut`, `F1_otb`, `gainOverBaseline`), and online telemetry separating `infraFailed`.
 - **`v0.2` (Core shipped; empirical calibration ongoing)**: Offline quota replay and `Gain@R` / `Gain@B` / `Gap@O` accuracy baselines (`routing-benchmark.ts`), stateless 3-strategy multi-objective route scoring with exclusivity-group filtering (`route-scoring.ts`), group-level managed-routing inheritance with tri-state agent overrides (`managed-routing.ts`), credential-sanitized execution traces & read-only retry gating (`execution-trace.ts`), privacy-safe local usage & 429 cooldown contract/UI (`local-usage.ts`), and expanded trilingual React UI controls. Multi-provider empirical traces and threshold calibration remain pending.
 - **`v0.3` (`v0.3.0`–`v0.3.2` shipped)**: Shipped offline quota headroom routing, critical reserves, the `examples/trace-benchmark/` harness (repository-level CLI, including the Codex JSONL converter), `examples/host-adapter-http/`, and **Stateful Cascade** core escalation (FrugalGPT adapted for stateful coding agents: redacted, baseline-grounded handoff from `fast`/`balanced` L1/L2 quality failures to a clean `flagship` isolated worker without invalidating main-thread Prompt KV-Caches or mixing metrics with `infraFailed`). In `v0.3.1` (`@pacehelm/core@0.3.1`): multi-window `RouteQuotaWindow[]` online pacing & critical-task reserve protection with stateless `quota-pacing` and Stage 1 `rankLogicalModels`, pluggable `SignalProvider` / `StructuredLayer0RuleSet` decoupling with configurable Worker `planLimits`, `spawnEphemeralWorker` `resolvedRoute` passthrough, default-visible reply execution badges, refined `auto_fresh` gating & bounded history, and hardened read-only `clarifying` / `requireDiff` / external-work lifecycle guards. In `v0.3.2` (`@pacehelm/core@0.3.2`): hardened prompt-level untrusted-data evidence boundaries and deliverable-shape guards across automated verification rework (`buildVerificationReworkPrompt`), bounded fenced-JSON direct `/verify` (`buildDirectSlashVerifyInstruction`), `formatCascadeHandoffBrief` (immutable leading security header + `2,048 B` compaction floor), and `buildExecutionBrief` (`workspace_build` deliverable-shape preservation with leading-header compatibility), while keeping the main-thread stable system prefix byte-identical. Cross-agent coordinated live budget reservations remain planned.
-- **`v0.4–v1.0` (Planned)**: Live multi-agent budget reservations, preference-trained routing learned from verified outcomes, and contextual bandit evaluation.
+- **`v0.4` (`v0.4.0` shipped)**: Added the runtime-agnostic AG-UI protocol adapter (`packages/ag-ui/`, `@pacehelm/core/ag-ui`) with 3 bilingual synthetic isomorphic replay scenarios, the local loopback compare CLI bridge (`packages/compare/`, `@pacehelm/core/compare`, `npx @pacehelm/core compare`) with 4 security guardrails and the frozen `ag-ui-compare-v1` contract ([`docs/ag-ui-compare-contract.md`](docs/ag-ui-compare-contract.md)), and non-modal `FeatureEvalModal` focus/`Escape` isolation (`#42`, thanks `@Pybsama`).
+- **`v0.4.x–v1.0` (Planned)**: Live multi-agent budget reservations, preference-trained routing learned from verified outcomes, and contextual bandit evaluation.
 
 ---
 
