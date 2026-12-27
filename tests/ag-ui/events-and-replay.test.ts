@@ -1,0 +1,157 @@
+import { describe, expect, it } from "vitest";
+import {
+  AG_UI_COMPARE_CONTRACT_VERSION,
+  AgUiEventSchema,
+  AgUiRunInputSchema,
+  applyJsonPatch,
+  COMPARE_REPLAY_SCENARIOS,
+  CompareLaneStateSchema,
+  encodeAgUiSseEvent,
+  parseAgUiSseChunk,
+  type AgUiEvent,
+} from "../../packages/ag-ui/index.ts";
+
+describe("packages/ag-ui event codec and JSON patch", () => {
+  it("round-trips AG-UI SSE events across chunk boundaries, CRLF, comments, and malformed frames", () => {
+    const events: AgUiEvent[] = [
+      { type: "RUN_STARTED", threadId: "t1", runId: "r1" },
+      {
+        type: "STATE_SNAPSHOT",
+        snapshot: { lane: "pacehelm", readOnly: true, modelCalled: false },
+      },
+      { type: "TEXT_MESSAGE_START", messageId: "m1", role: "assistant" },
+      { type: "TEXT_MESSAGE_CONTENT", messageId: "m1", delta: "line1\nline2" },
+      { type: "TEXT_MESSAGE_END", messageId: "m1" },
+      {
+        type: "STATE_DELTA",
+        delta: [{ op: "replace", path: "/modelCalled", value: true }],
+      },
+      { type: "CUSTOM", name: "notice", value: { ok: true } },
+      { type: "RUN_FINISHED", threadId: "t1", runId: "r1" },
+    ];
+
+    const stream = [
+      ": keepalive comment\r\n\r\n",
+      encodeAgUiSseEvent(events[0]).replaceAll("\n", "\r\n"),
+      "data: {not-valid-json}\n\n",
+      "data: [DONE]\n\n",
+      ...events.slice(1).map((ev) => encodeAgUiSseEvent(ev)),
+    ].join("");
+
+    const mid = Math.floor(stream.length / 2);
+    const first = parseAgUiSseChunk(stream.slice(0, mid));
+    const second = parseAgUiSseChunk(`${first.rest}${stream.slice(mid)}`);
+
+    expect(second.rest).toBe("");
+    expect([...first.events, ...second.events]).toEqual(events);
+  });
+
+  it("validates AgUiRunInput strictly and rejects unknown forwardedProps", () => {
+    expect(AG_UI_COMPARE_CONTRACT_VERSION).toBe("ag-ui-compare-v1");
+    expect(
+      AgUiRunInputSchema.safeParse({
+        threadId: "t1",
+        runId: "r1",
+        messages: [{ role: "user", content: "hello" }],
+        forwardedProps: { lane: "pacehelm", providerId: "openai" },
+      }).success,
+    ).toBe(true);
+
+    expect(
+      AgUiRunInputSchema.safeParse({
+        threadId: "t1",
+        runId: "r1",
+        messages: [{ role: "user", content: "hello" }],
+        forwardedProps: { lane: "pacehelm", apiKey: "sk-should-not-exist" },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("applies RFC 6902 patch ops immutably and blocks prototype pollution keys", () => {
+    const initial = { modelCalled: false, nested: { tier: "fast" }, removeMe: 1 };
+    const next = applyJsonPatch(initial, [
+      { op: "replace", path: "/modelCalled", value: true },
+      { op: "replace", path: "/nested/tier", value: "flagship" },
+      { op: "add", path: "/providerUsage/totalTokens", value: 42 },
+      { op: "remove", path: "/removeMe" },
+    ]);
+
+    expect(initial.modelCalled).toBe(false);
+    expect(initial.nested.tier).toBe("fast");
+    expect(next).toEqual({
+      modelCalled: true,
+      nested: { tier: "flagship" },
+      providerUsage: { totalTokens: 42 },
+    });
+
+    for (const badPath of ["/__proto__/polluted", "/constructor/prototype/x", "/a/prototype/b", "no-slash", "/a//b"]) {
+      expect(() => applyJsonPatch({}, [{ op: "add", path: badPath, value: true }])).toThrow();
+    }
+    expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+  });
+});
+
+describe("packages/ag-ui synthetic replay scenarios", () => {
+  it("provides 3 bilingual scenarios in the agreed order with valid isomorphic AG-UI event streams", () => {
+    expect(COMPARE_REPLAY_SCENARIOS.map((s) => s.id)).toEqual([
+      "ambiguous-bug-clarify",
+      "mixed-difficulty-routing",
+      "mid-thread-topic-shift-and-undo",
+    ]);
+
+    for (const scenario of COMPARE_REPLAY_SCENARIOS) {
+      expect(scenario.provenance).toBe("synthetic");
+      expect(scenario.modelCalled).toBe(false);
+      expect(scenario.packageVersion).toBe("0.3.2");
+      expect(scenario.badge.en).toBe("Example replay · no model was called");
+      expect(scenario.badge.zhHans).toBe("预置回放 · 未调用模型");
+      expect(scenario.turns.length).toBe(2);
+
+      for (const turn of scenario.turns) {
+        for (const lang of ["en", "zhHans"] as const) {
+          for (const lane of ["raw", "pacehelm"] as const) {
+            const events = turn.events[lang][lane];
+            expect(events[0]?.type).toBe("RUN_STARTED");
+            expect(events.at(-1)?.type).toBe("RUN_FINISHED");
+
+            for (const ev of events) {
+              expect(AgUiEventSchema.safeParse(ev).success).toBe(true);
+              if (ev.type === "STATE_SNAPSHOT") {
+                const state = CompareLaneStateSchema.parse(ev.snapshot);
+                expect(state.lane).toBe(lane);
+                expect(state.provenance).toBe("synthetic");
+                expect(state.modelCalled).toBe(false);
+                expect(state.providerUsage).toBeNull();
+                expect(state.durationMs).toBeNull();
+              }
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it("shows both topic-shift split with Undo and related follow-up staying in-thread in scenario 3", () => {
+    const scenario3 = COMPARE_REPLAY_SCENARIOS[2];
+    const turn1Snap = scenario3.turns[0].events.en.pacehelm.find((ev) => ev.type === "STATE_SNAPSHOT");
+    const turn2Snap = scenario3.turns[1].events.en.pacehelm.find((ev) => ev.type === "STATE_SNAPSHOT");
+
+    expect(turn1Snap?.type).toBe("STATE_SNAPSHOT");
+    expect(turn2Snap?.type).toBe("STATE_SNAPSHOT");
+    if (turn1Snap?.type === "STATE_SNAPSHOT" && turn2Snap?.type === "STATE_SNAPSHOT") {
+      expect(turn1Snap.snapshot.action).toBe("auto_fresh");
+      expect(turn1Snap.snapshot.freshStarted).toBe(true);
+      expect(turn1Snap.snapshot.canUndoFresh).toBe(true);
+      expect(turn2Snap.snapshot.action).toBe("passthrough");
+      expect(turn2Snap.snapshot.freshStarted).toBe(false);
+      expect(turn2Snap.snapshot.contextBoundary).toBe("same_thread");
+    }
+  });
+
+  it("contains no fabricated savings percentages, multipliers, or win/loss scores", () => {
+    const serialized = JSON.stringify(COMPARE_REPLAY_SCENARIOS);
+    expect(serialized).not.toMatch(/\d+(?:\.\d+)?%/);
+    expect(serialized).not.toMatch(/\d+(?:\.\d+)?x\s*(?:faster|cheaper|savings)/i);
+    expect(serialized).not.toMatch(/winner|score\s*:/i);
+  });
+});

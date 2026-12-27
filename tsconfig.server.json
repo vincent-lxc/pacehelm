@@ -18,9 +18,13 @@
   "include": [
     "packages/shared/**/*.ts",
     "packages/core/**/*.ts",
+    "packages/ag-ui/**/*.ts",
+    "packages/compare/**/*.ts",
     "examples/**/*.ts",
     "tests/shared/**/*.ts",
     "tests/core/**/*.ts",
+    "tests/ag-ui/**/*.ts",
+    "tests/compare/**/*.ts",
     "tests/examples/**/*.ts"
   ]
 }

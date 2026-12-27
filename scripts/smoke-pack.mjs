@@ -33,6 +33,11 @@ const REQUIRED_TAR_ENTRIES = [
   "package/dist/react-ui/locales/zh-Hant.js",
   "package/dist/react-ui/locales/zh-Hant.json",
   "package/dist/react-ui/locales/zh-Hant.d.ts",
+  "package/dist/ag-ui/index.js",
+  "package/dist/ag-ui/index.d.ts",
+  "package/dist/compare/index.js",
+  "package/dist/compare/index.d.ts",
+  "package/dist/compare/cli.js",
 ];
 
 const FORBIDDEN_TAR_PREFIXES = [
@@ -71,6 +76,11 @@ function readTarString(buf, start, end) {
 
 function readTarHeaderSize(header) {
   const raw = readTarString(header, 124, 136).trim();
+  return raw ? Number.parseInt(raw, 8) || 0 : 0;
+}
+
+function readTarHeaderMode(header) {
+  const raw = readTarString(header, 100, 108).trim();
   return raw ? Number.parseInt(raw, 8) || 0 : 0;
 }
 
@@ -134,6 +144,7 @@ function parseTarEntries(tgzPath) {
     if (isAllZeroBlock(tarBuf, offset)) break;
     const header = tarBuf.subarray(offset, offset + 512);
     const size = readTarHeaderSize(header);
+    const mode = readTarHeaderMode(header);
     const typeFlag = String.fromCodePoint(header[156]);
     const dataStart = offset + 512;
     const dataEnd = dataStart + size;
@@ -149,7 +160,7 @@ function parseTarEntries(tgzPath) {
     const name = resolveTarEntryName(header, pendingLongName);
     pendingLongName = undefined;
     if (isRegularFileType(typeFlag)) {
-      entries.push({ name, data: tarBuf.subarray(dataStart, dataEnd) });
+      entries.push({ name, mode, data: tarBuf.subarray(dataStart, dataEnd) });
     }
   }
   return entries;
@@ -199,7 +210,18 @@ function verifyTarballContents(tarEntries) {
   for (const entry of entries) {
     assertAllowedTarEntry(entry);
   }
-  console.log(`Tarball manifest verified (${entries.length} files, 0 forbidden entries).`);
+  const cliEntry = tarEntries.find((entry) => entry.name === "package/dist/compare/cli.js");
+  if (!cliEntry) {
+    throw new Error("Tarball missing package/dist/compare/cli.js");
+  }
+  const cliHead = cliEntry.data.subarray(0, 64).toString("utf8");
+  if (!cliHead.startsWith("#!/usr/bin/env node\n")) {
+    throw new Error("Tarball CLI entrypoint missing #!/usr/bin/env node shebang.");
+  }
+  if ((cliEntry.mode & 0o111) === 0) {
+    throw new Error(`Tarball CLI entrypoint is not executable (mode=${cliEntry.mode.toString(8)}).`);
+  }
+  console.log(`Tarball manifest verified (${entries.length} files, 0 forbidden entries, CLI bin executable).`);
 }
 
 function isValidJsCliPath(candidate) {
@@ -298,6 +320,10 @@ function main() {
   if (!pkg.exports?.["."]) {
     throw new Error('Expected package.json exports["."] root entrypoint.');
   }
+  const binKeys = pkg.bin && typeof pkg.bin === "object" ? Object.keys(pkg.bin) : [];
+  if (binKeys.length !== 1 || binKeys[0] !== "pacehelm" || pkg.bin.pacehelm !== "./dist/compare/cli.js") {
+    throw new Error(`Expected single bin entry { pacehelm: "./dist/compare/cli.js" }, got ${JSON.stringify(pkg.bin)}`);
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacehelm-pack-smoke-"));
   try {
     const packedOut = execFileSync(
@@ -357,6 +383,16 @@ import {
   PaceHelmModelMenuRow,
   tLifecycle,
 } from ${JSON.stringify(`${pkgName}/react-ui`)};
+import {
+  AG_UI_COMPARE_CONTRACT_VERSION,
+  COMPARE_REPLAY_SCENARIOS,
+  encodeAgUiSseEvent,
+  parseAgUiSseChunk,
+} from ${JSON.stringify(`${pkgName}/ag-ui`)};
+import {
+  parseCompareCliArgs,
+  startCompareBridgeServer,
+} from ${JSON.stringify(`${pkgName}/compare`)};
 
 assert.equal(typeof createRootHost, "function");
 assert.equal(createRootHost, createPaceHelmHost);
@@ -370,6 +406,12 @@ assert.equal(typeof SessionLifecycleEngine, "function");
 assert.ok(Array.isArray(PACEHELM_LIFECYCLE_EXT_ROUTES) && PACEHELM_LIFECYCLE_EXT_ROUTES.length > 0);
 assert.equal(typeof ClarifyingBadge, "function");
 assert.equal(typeof PaceHelmModelMenuRow, "function");
+assert.equal(AG_UI_COMPARE_CONTRACT_VERSION, "ag-ui-compare-v1");
+assert.equal(COMPARE_REPLAY_SCENARIOS.length, 3);
+assert.equal(typeof encodeAgUiSseEvent, "function");
+assert.equal(typeof parseAgUiSseChunk, "function");
+assert.equal(typeof parseCompareCliArgs, "function");
+assert.equal(typeof startCompareBridgeServer, "function");
 assert.equal(normalizeLifecycleLocale("zh-TW"), "zh-Hant");
 assert.equal(normalizeLifecycleLocale("zh-CN"), "zh-Hans");
 assert.equal(normalizeLifecycleLocale("en-US"), "en");
@@ -389,7 +431,18 @@ console.log("ESM runtime smoke PASSED:", {
     fs.writeFileSync(runtimeFile, runtimeScript, "utf8");
     execFileSync(process.execPath, [runtimeFile], { cwd: consumerDir, stdio: "inherit" });
 
-    // 2. Consumer TypeScript check under both NodeNext and bundler moduleResolution across all 4 entrypoints.
+    // 1b. CLI bin smoke check on extracted dist/compare/cli.js.
+    const extractedCliPath = path.join(pkgDest, "dist", "compare", "cli.js");
+    const cliHelpOut = execFileSync(process.execPath, [extractedCliPath, "compare", "--help"], {
+      cwd: consumerDir,
+      encoding: "utf8",
+    });
+    if (!cliHelpOut.includes("pacehelm compare")) {
+      throw new Error(`Unexpected CLI --help output: ${cliHelpOut}`);
+    }
+    console.log("CLI bin smoke PASSED (compare --help).");
+
+    // 2. Consumer TypeScript check under both NodeNext and bundler moduleResolution across all 6 entrypoints.
     const tsCheckSource = `
 import {
   createPaceHelmHost as createRootHost,
@@ -404,12 +457,24 @@ import {
   tLifecycle,
   type LifecycleLocaleKey,
 } from ${JSON.stringify(`${pkgName}/react-ui`)};
+import {
+  COMPARE_REPLAY_SCENARIOS,
+  type AgUiEvent,
+  type CompareLaneState,
+} from ${JSON.stringify(`${pkgName}/ag-ui`)};
+import {
+  startCompareBridgeServer,
+  type CompareBridgeServerHandle,
+} from ${JSON.stringify(`${pkgName}/compare`)};
 
 export type _AdapterCheck = HarnessHostAdapter;
 export type _PaceHelmAdapterCheck = PaceHelmHostAdapter;
 export type _EngineCheck = SessionLifecycleEngine;
 export type _RootEngineCheck = RootEngine;
 export type _LocaleKeyCheck = LifecycleLocaleKey;
+export type _AgUiEventCheck = AgUiEvent;
+export type _CompareLaneStateCheck = CompareLaneState;
+export type _BridgeHandleCheck = CompareBridgeServerHandle;
 export const _trial: RoutingTrial = { dataset: "smoke", correct: [true], selected: 0 };
 export const _evalFn = evaluateOptimalThinking;
 export const _policy = DEFAULT_PACEHELM_POLICY;
@@ -418,6 +483,8 @@ export const _hostFn = createPaceHelmHost;
 export const _label: string = tLifecycle("clarifying.badge", undefined, "en");
 export const _badge = ClarifyingBadge;
 export const _menuRow = PaceHelmModelMenuRow;
+export const _scenarios = COMPARE_REPLAY_SCENARIOS;
+export const _startBridge = startCompareBridgeServer;
 `;
     fs.writeFileSync(path.join(consumerDir, "smoke-types.tsx"), tsCheckSource, "utf8");
 

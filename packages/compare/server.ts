@@ -1,0 +1,412 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { z } from "zod";
+import {
+  AG_UI_COMPARE_CONTRACT_VERSION,
+  AgUiRunInputSchema,
+  encodeAgUiSseEvent,
+  type AgUiEvent,
+  type CompareLane,
+} from "../ag-ui/events.ts";
+import { COMPARE_REPLAY_SCENARIOS } from "../ag-ui/replay-scenarios.ts";
+import { DualCompareRunner, type DualCompareRunnerOptions } from "./dual-runner.ts";
+import {
+  LOCAL_UI_CSS,
+  LOCAL_UI_JS,
+  renderLocalUiHtml,
+  renderPairPageHtml,
+} from "./local-ui.ts";
+import {
+  detectLocalProviders,
+  type CompareProviderAdapter,
+  type CompareProviderDescriptor,
+  type DetectLocalProvidersOptions,
+} from "./providers.ts";
+import {
+  assertLoopbackBindHost,
+  buildAllowedOrigins,
+  buildCorsHeaders,
+  DEFAULT_COMPARE_BIND_HOST,
+  DEFAULT_COMPARE_PORT,
+  extractBearerToken,
+  generateSessionToken,
+  isAllowedHostHeader,
+  isAllowedRequestOrigin,
+  MAX_REQUEST_BODY_BYTES,
+  timingSafeTokenEqual,
+} from "./security.ts";
+
+export interface CompareBridgeServerOptions {
+  bindHost?: string;
+  port?: number;
+  extraOrigins?: readonly string[];
+  sessionToken?: string;
+  publicBaseUrl?: string;
+  providers?: CompareProviderAdapter[];
+  secretValues?: readonly string[];
+  detectOptions?: DetectLocalProvidersOptions;
+  runnerOptions?: DualCompareRunnerOptions;
+}
+
+export interface CompareBridgeServerHandle {
+  url: string;
+  port: number;
+  sessionToken: string;
+  allowedOrigins: ReadonlySet<string>;
+  providers: readonly CompareProviderDescriptor[];
+  close: () => Promise<void>;
+}
+
+const ThreadActionSchema = z.object({
+  threadId: z.string().min(1).max(160),
+});
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super(`Request body exceeded ${MAX_REQUEST_BODY_BYTES} byte limit.`);
+  }
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > MAX_REQUEST_BODY_BYTES) {
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  return JSON.parse(raw);
+}
+
+function writeJson(
+  res: http.ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+function isAllowedPairFetchSite(raw: string | undefined): boolean {
+  if (!raw) return true;
+  const val = raw.trim().toLowerCase();
+  return val === "none" || val === "same-origin";
+}
+
+function sendPairPage(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  port: number,
+  sessionToken: string,
+  publicBaseUrl: string | undefined,
+): void {
+  const fetchSite = typeof req.headers["sec-fetch-site"] === "string"
+    ? req.headers["sec-fetch-site"]
+    : undefined;
+  if (!isAllowedPairFetchSite(fetchSite)) {
+    writeJson(res, 403, { error: "Cross-site access to /pair is forbidden." });
+    return;
+  }
+  const html = renderPairPageHtml({ port, sessionToken, publicBaseUrl });
+  res.writeHead(200, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "content-security-policy":
+      "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  });
+  res.end(html);
+}
+
+function sendLocalUiAsset(
+  res: http.ServerResponse,
+  contentType: string,
+  body: string,
+): void {
+  res.writeHead(200, {
+    "content-type": contentType,
+    "cache-control": "no-store",
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "content-security-policy":
+      "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  });
+  res.end(body);
+}
+
+function pickProvider(
+  adapters: readonly CompareProviderAdapter[],
+  providerId: string | undefined,
+): CompareProviderAdapter | null {
+  if (adapters.length === 0) return null;
+  if (!providerId) return adapters[0];
+  return adapters.find((adapter) => adapter.descriptor.id === providerId) ?? null;
+}
+
+/**
+ * Starts the hardened loopback-only AG-UI compare bridge server on 127.0.0.1.
+ */
+export async function startCompareBridgeServer(
+  options: CompareBridgeServerOptions = {},
+): Promise<CompareBridgeServerHandle> {
+  const bindHost = assertLoopbackBindHost(options.bindHost ?? DEFAULT_COMPARE_BIND_HOST);
+  const requestedPort = options.port ?? DEFAULT_COMPARE_PORT;
+  const sessionToken = options.sessionToken ?? generateSessionToken();
+  const detected = options.providers
+    ? {
+        adapters: options.providers,
+        descriptors: options.providers.map((p) => p.descriptor),
+        secretValues: [...(options.secretValues ?? [])],
+      }
+    : detectLocalProviders(options.detectOptions);
+  const secretValues = [...detected.secretValues, sessionToken];
+  const runner = new DualCompareRunner(options.runnerOptions);
+  let activePort = requestedPort;
+  let allowedOrigins: Set<string> = new Set();
+
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res);
+  });
+
+  async function handleAuthenticatedSse(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    laneOverride: CompareLane | undefined,
+    corsHeaders: Record<string, string>,
+  ): Promise<void> {
+    let rawBody: unknown;
+    try {
+      rawBody = await readJsonBody(req);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        writeJson(res, 413, { error: err.message }, corsHeaders);
+        return;
+      }
+      writeJson(res, 400, { error: "Invalid JSON request body." }, corsHeaders);
+      return;
+    }
+
+    const parsed = AgUiRunInputSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      writeJson(
+        res,
+        400,
+        { error: "Invalid AG-UI run input.", issues: parsed.error.issues.slice(0, 5) },
+        corsHeaders,
+      );
+      return;
+    }
+
+    const lane: CompareLane = laneOverride ?? parsed.data.forwardedProps?.lane ?? "pacehelm";
+    const provider = pickProvider(detected.adapters, parsed.data.forwardedProps?.providerId);
+    if (!provider) {
+      writeJson(res, 400, { error: "No matching local provider is configured." }, corsHeaders);
+      return;
+    }
+
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-content-type-options": "nosniff",
+      ...corsHeaders,
+    });
+
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    req.on("close", onClose);
+    res.on("close", onClose);
+
+    const emit = (event: AgUiEvent) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(encodeAgUiSseEvent(event));
+    };
+
+    try {
+      await runner.runLane({
+        lane,
+        input: parsed.data,
+        provider,
+        signal: abortController.signal,
+        onEvent: emit,
+        secrets: secretValues,
+      });
+    } finally {
+      req.removeListener("close", onClose);
+      res.removeListener("close", onClose);
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  }
+
+  async function handleRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    if (!isAllowedHostHeader(req.headers.host, activePort)) {
+      writeJson(res, 403, { error: "Invalid Host header." });
+      return;
+    }
+
+    const url = new URL(req.url ?? "/", `http://127.0.0.1:${activePort}`);
+    const method = (req.method ?? "GET").toUpperCase();
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    const requestPna =
+      String(req.headers["access-control-request-private-network"] ?? "").toLowerCase() === "true";
+    const corsHeaders = buildCorsHeaders(origin, requestPna, allowedOrigins);
+
+    if (method === "OPTIONS") {
+      if (!origin || !allowedOrigins.has(origin)) {
+        res.writeHead(403, { "x-content-type-options": "nosniff" });
+        res.end();
+        return;
+      }
+      res.writeHead(204, { ...corsHeaders, "x-content-type-options": "nosniff" });
+      res.end();
+      return;
+    }
+
+    if (method === "GET" && url.pathname === "/pair") {
+      sendPairPage(req, res, activePort, sessionToken, options.publicBaseUrl);
+      return;
+    }
+    if (method === "GET" && (url.pathname === "/ui" || url.pathname === "/ui/")) {
+      sendLocalUiAsset(res, "text/html; charset=utf-8", renderLocalUiHtml());
+      return;
+    }
+    if (method === "GET" && url.pathname === "/ui/compare.css") {
+      sendLocalUiAsset(res, "text/css; charset=utf-8", LOCAL_UI_CSS);
+      return;
+    }
+    if (method === "GET" && url.pathname === "/ui/compare.js") {
+      sendLocalUiAsset(res, "application/javascript; charset=utf-8", LOCAL_UI_JS);
+      return;
+    }
+
+    if (method === "GET" && url.pathname === "/health") {
+      if (!isAllowedRequestOrigin(origin, allowedOrigins)) {
+        writeJson(res, 403, { error: "Origin not allowed." });
+        return;
+      }
+      writeJson(
+        res,
+        200,
+        {
+          ok: true,
+          contractVersion: AG_UI_COMPARE_CONTRACT_VERSION,
+          packageVersion: "0.3.2",
+          providers: detected.descriptors,
+          replayScenarios: COMPARE_REPLAY_SCENARIOS,
+        },
+        corsHeaders,
+      );
+      return;
+    }
+
+    if (method === "POST" && url.pathname.startsWith("/ag-ui/")) {
+      if (!isAllowedRequestOrigin(origin, allowedOrigins)) {
+        writeJson(res, 403, { error: "Origin not allowed." });
+        return;
+      }
+      const token = extractBearerToken(
+        typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+      );
+      if (!token || !timingSafeTokenEqual(token, sessionToken)) {
+        writeJson(res, 401, { error: "Unauthorized." }, corsHeaders);
+        return;
+      }
+
+      if (url.pathname === "/ag-ui/run") {
+        await handleAuthenticatedSse(req, res, undefined, corsHeaders);
+        return;
+      }
+      if (url.pathname === "/ag-ui/raw") {
+        await handleAuthenticatedSse(req, res, "raw", corsHeaders);
+        return;
+      }
+      if (url.pathname === "/ag-ui/pacehelm") {
+        await handleAuthenticatedSse(req, res, "pacehelm", corsHeaders);
+        return;
+      }
+      if (url.pathname === "/ag-ui/undo" || url.pathname === "/ag-ui/reset") {
+        let body: unknown;
+        try {
+          body = await readJsonBody(req);
+        } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            writeJson(res, 413, { error: err.message }, corsHeaders);
+            return;
+          }
+          writeJson(res, 400, { error: "Invalid JSON request body." }, corsHeaders);
+          return;
+        }
+        const parsed = ThreadActionSchema.safeParse(body);
+        if (!parsed.success) {
+          writeJson(res, 400, { error: "Invalid threadId." }, corsHeaders);
+          return;
+        }
+        if (url.pathname === "/ag-ui/undo") {
+          const result = await runner.undoAutoFresh(parsed.data.threadId);
+          writeJson(res, 200, result, corsHeaders);
+          return;
+        }
+        runner.resetThread(parsed.data.threadId);
+        writeJson(res, 200, { ok: true }, corsHeaders);
+        return;
+      }
+    }
+
+    writeJson(res, 404, { error: "Not Found" }, corsHeaders);
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(requestedPort, bindHost, () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+
+  const address = server.address() as AddressInfo;
+  activePort = address.port;
+  allowedOrigins = buildAllowedOrigins(activePort, options.extraOrigins);
+
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    runner.dispose();
+  };
+
+  return {
+    url: `http://${bindHost}:${activePort}`,
+    port: activePort,
+    sessionToken,
+    allowedOrigins,
+    providers: detected.descriptors,
+    close,
+  };
+}

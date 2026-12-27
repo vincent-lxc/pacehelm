@@ -16,6 +16,9 @@
   "engines": {
     "node": ">=22"
   },
+  "bin": {
+    "pacehelm": "./dist/compare/cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/core/index.d.ts",
@@ -32,6 +35,14 @@
     "./react-ui": {
       "types": "./dist/react-ui/index.d.ts",
       "import": "./dist/react-ui/index.js"
+    },
+    "./ag-ui": {
+      "types": "./dist/ag-ui/index.d.ts",
+      "import": "./dist/ag-ui/index.js"
+    },
+    "./compare": {
+      "types": "./dist/compare/index.d.ts",
+      "import": "./dist/compare/index.js"
     },
     "./package.json": "./package.json"
   },

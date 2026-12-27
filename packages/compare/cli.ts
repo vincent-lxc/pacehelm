@@ -1,0 +1,178 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  buildAllowedOrigins,
+  DEFAULT_COMPARE_PORT,
+  validateUpstreamAgUiUrl,
+} from "./security.ts";
+import { startCompareBridgeServer } from "./server.ts";
+
+export interface CompareCliArgs {
+  command: "compare" | "help" | "version";
+  port: number;
+  agUiUrl?: string;
+  ollamaUrl?: string;
+  extraOrigins: string[];
+}
+
+export interface CompareCliIo {
+  stdout: (line: string) => void;
+  stderr: (line: string) => void;
+  waitForShutdown?: boolean;
+}
+
+const HELP_TEXT = `pacehelm compare — Local AG-UI bridge for comparing Raw AI vs +PaceHelm
+
+Usage:
+  npx @pacehelm/core compare [options]
+
+Options:
+  --port <number>          Loopback port on 127.0.0.1 (default: ${DEFAULT_COMPARE_PORT})
+  --ag-ui-url <url>        Connect an existing AG-UI HTTP/SSE endpoint (http/https only)
+  --ollama-url <url>       Connect a local Ollama server (e.g. http://127.0.0.1:11434)
+  --allow-origin <origin>  Extra allowed browser origin (loopback or https://pacehelm.org only)
+  -h, --help               Show this help message
+  -v, --version            Show package version
+`;
+
+/** Parses CLI flags for the compare bridge command. */
+export function parseCompareCliArgs(argv: readonly string[]): CompareCliArgs {
+  const args = [...argv];
+  if (args.length === 0 || args.includes("-h") || args.includes("--help")) {
+    return { command: "help", port: DEFAULT_COMPARE_PORT, extraOrigins: [] };
+  }
+  if (args.includes("-v") || args.includes("--version")) {
+    return { command: "version", port: DEFAULT_COMPARE_PORT, extraOrigins: [] };
+  }
+  const first = args[0];
+  if (first !== "compare") {
+    throw new Error(`Unknown command "${first}". Run "pacehelm compare --help" for usage.`);
+  }
+
+  let port = DEFAULT_COMPARE_PORT;
+  let agUiUrl: string | undefined;
+  let ollamaUrl: string | undefined;
+  const extraOrigins: string[] = [];
+
+  for (let i = 1; i < args.length; i += 1) {
+    const flag = args[i];
+    if (flag === "--port") {
+      const val = args[++i];
+      if (!val) throw new Error("Missing value for --port.");
+      const parsed = Number.parseInt(val, 10);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+        throw new Error(`Invalid port number: "${val}".`);
+      }
+      port = parsed;
+    } else if (flag === "--ag-ui-url") {
+      const val = args[++i];
+      if (!val) throw new Error("Missing value for --ag-ui-url.");
+      agUiUrl = validateUpstreamAgUiUrl(val).toString();
+    } else if (flag === "--ollama-url") {
+      const val = args[++i];
+      if (!val) throw new Error("Missing value for --ollama-url.");
+      ollamaUrl = validateUpstreamAgUiUrl(val).toString();
+    } else if (flag === "--allow-origin") {
+      const val = args[++i];
+      if (!val) throw new Error("Missing value for --allow-origin.");
+      buildAllowedOrigins(DEFAULT_COMPARE_PORT, [val]);
+      extraOrigins.push(val);
+    } else {
+      throw new Error(`Unknown flag "${flag}". Run "pacehelm compare --help" for usage.`);
+    }
+  }
+
+  return {
+    command: "compare",
+    port,
+    ...(agUiUrl ? { agUiUrl } : {}),
+    ...(ollamaUrl ? { ollamaUrl } : {}),
+    extraOrigins,
+  };
+}
+
+function readPackageVersion(): string {
+  try {
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "package.json");
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
+    return parsed.version ?? "0.3.2";
+  } catch {
+    return "0.3.2";
+  }
+}
+
+/** Executes the compare CLI command without printing session tokens or API keys to stdout/stderr. */
+export async function runCompareCli(
+  argv: readonly string[],
+  io: CompareCliIo = {
+    stdout: (line) => console.log(line),
+    stderr: (line) => console.error(line),
+    waitForShutdown: true,
+  },
+): Promise<{ exitCode: number; close?: () => Promise<void>; url?: string }> {
+  let parsed: CompareCliArgs;
+  try {
+    parsed = parseCompareCliArgs(argv);
+  } catch (err) {
+    io.stderr(err instanceof Error ? err.message : "Invalid arguments.");
+    return { exitCode: 1 };
+  }
+
+  if (parsed.command === "help") {
+    io.stdout(HELP_TEXT.trimEnd());
+    return { exitCode: 0 };
+  }
+  if (parsed.command === "version") {
+    io.stdout(readPackageVersion());
+    return { exitCode: 0 };
+  }
+
+  const handle = await startCompareBridgeServer({
+    bindHost: "127.0.0.1",
+    port: parsed.port,
+    extraOrigins: parsed.extraOrigins,
+    detectOptions: {
+      ...(parsed.agUiUrl ? { agUiUrl: parsed.agUiUrl } : {}),
+      ...(parsed.ollamaUrl ? { ollamaUrl: parsed.ollamaUrl } : {}),
+    },
+  });
+
+  io.stdout(`PaceHelm local compare bridge listening on ${handle.url} (loopback only)`);
+  if (handle.providers.length === 0) {
+    io.stdout("Detected providers: none (set an API key env var, --ollama-url, --ag-ui-url, or install claude/codex CLI).");
+  } else {
+    io.stdout(
+      `Detected providers: ${handle.providers.map((p) => `${p.label} [${p.defaultModel}]`).join(", ")}`,
+    );
+  }
+  io.stdout(`Pair in browser: ${handle.url}/pair`);
+  io.stdout(`Local fallback UI: ${handle.url}/ui`);
+  io.stdout("Session token is passed exclusively via URL #hash on /pair and never printed here.");
+
+  if (io.waitForShutdown !== false) {
+    const shutdown = () => {
+      void handle.close().finally(() => process.exit(0));
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  }
+
+  return { exitCode: 0, close: handle.close, url: handle.url };
+}
+
+function isExecutedDirectly(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
+
+if (isExecutedDirectly()) {
+  void runCompareCli(process.argv.slice(2)).then((res) => {
+    if (res.exitCode !== 0) process.exit(res.exitCode);
+  });
+}
