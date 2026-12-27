@@ -48,7 +48,7 @@
 
 PaceHelm 的核心目标，是让有状态、多轮工具调用的 AI Agent 自动在**完成质量、推理成本、响应速度与工作区安全**之间达到最优平衡：
 
-- **提高共享额度下的团队完成量**：比较每次额度恢复前正确完成的任务数，优先保障关键工作。离线额度回放（`pnpm replay`）与多周期额度窗口在线 pacing 及关键任务预留保护（`RouteQuotaWindow[]`）已在 `@pacehelm/core@0.3.1`（`v0.3.1`）提供，跨智能体协同在线预算预留仍在规划中。
+- **提高共享额度下的团队完成量**：比较每次额度恢复前正确完成的任务数，优先保障关键工作。离线额度回放（`pnpm replay`）与多周期额度窗口在线 pacing 及关键任务预留保护（`RouteQuotaWindow[]`）已在 `@pacehelm/core@0.3.2`（`v0.3.2`）提供，跨智能体协同在线预算预留仍在规划中。
 - **控成本而不损复杂任务质量**：根据任务难度与工作类型（`executionKind`）动态匹配推理强度与模型档位——避免在简单问答、寒暄与流程协调上过度思考（`overthinking`），同时为复杂多步工程任务保留足够算力，防止欠思考（`underthinking`）。
 - **在保护 Prompt KV-Cache 的前提下路由**：会话内保持主模型与稳定系统前缀逐字节不变，只在干净会话边界（临时隔离 Worker 或新开会话）执行模型档位升级。
 - **保护工作区，让有副作用的执行可收敛、可验收**：宽泛目标先在只读规划阶段澄清再动文件，多步构建隔离在临时 Worker 中执行，并用基于工作区差异的 L1/L2 验证、人工决策门禁和原地增量返工替代盲目整轮重跑。
@@ -97,7 +97,7 @@ pnpm check
 
 依次执行 `oxlint --deny-warnings`、TypeScript 类型检查（`tsconfig.server.json`、`tsconfig.ui.json` 与 `@pacehelm/cloud`）、Vitest 测试套件（`tests/` 与 `cloud/test/`）、`pnpm build`、`pnpm pack:smoke`（发包清单与 ESM / NodeNext / bundler 声明检查）、独立示例（`pnpm example`）、额度回放（`pnpm replay`）与合成轨迹基准流水线（`pnpm bench:traces`）。
 
-> **版本口径说明**：`@pacehelm/core@0.3.1`（`v0.3.1`）已完整包含多周期 `RouteQuotaWindow[]` 在线 pacing 与无状态 `quota-pacing` / Stage 1 `rankLogicalModels`、可插拔 `SignalProvider` / `StructuredLayer0RuleSet`、`spawnEphemeralWorker` `resolvedRoute` 透传、默认常显回复执行徽标、`auto_fresh` 门控与有界历史优化，以及只读规划 `clarifying` 生命周期加固。
+> **版本口径说明**：`@pacehelm/core@0.3.2`（`v0.3.2`）已完整包含多周期 `RouteQuotaWindow[]` 在线 pacing 与无状态 `quota-pacing` / Stage 1 `rankLogicalModels`、可插拔 `SignalProvider` / `StructuredLayer0RuleSet`、`spawnEphemeralWorker` `resolvedRoute` 透传、默认常显回复执行徽标、`auto_fresh` 门控与有界历史优化、只读规划 `clarifying` 生命周期加固，以及覆盖验收返工、直连 `/verify`、有状态级联交接与 `workspace_build` Brief 的提示词级证据边界与交付形态加固（保持主线程稳定前缀逐字节不变）。
 
 ### 接入你自己的 Agent Host
 
@@ -174,7 +174,7 @@ flowchart LR
 - **宿主可注入的信号与 Layer 0 边界**：[`packages/shared/signals.ts`](packages/shared/signals.ts) 定义了 `SignalProvider`、`TaskSignals` 与非 strict、带 Zod 上限约束的 `StructuredLayer0RuleSetSchema`（仅支持字面量 `prefixes` / `exactPhrases` / `keywords` 匹配，严禁任意正则以杜绝 ReDoS）。宿主可通过 `SignalProvider.getLayer0Rules()` 或 `HarnessPolicyBundle.layer0Rules` 热下发业务词表，并通过 `SignalProvider.resolvePreTurnSignals()` / `buildPreTurnQuestions()` 接管 Layer 1a 分类器与提示词，使 PaceHelm 核心保持领域无关的极简路由与状态机内核。
 - **兼顾已有项目的只读规划与安全回滚**：自动进入 `clarifying` 现已严格收敛至 `workspace_build`（缺省 `executionKind` 仍向后兼容回退 `workspace_build`），避免调研审计或协作讨论被误锁入只读规划。面对已有代码仓库时允许有针对性的只读查看、同时禁止改写文件；面对确认空白目录时阻止无意义探测命令；空方案下的失败、中断或空回复回合自动回滚至 `direct` 并广播清除横幅；同步纯清态 `skipClarify(threadId)` 与异步执行 `skipClarifyAndExecute(botId, threadId)` 分离，后者内置 `isThreadBusy` 忙碌检测、并发双击幂等、作用域一次性防重入令牌及多轮未截断原需求恢复。
 - **工作类型路由（`executionKind`）**：将请求区分为 `workspace_build`、`research_or_audit` 与 `interactive_or_coordination`。团队协调、巡检通知与授权等待默认留在主会话（`direct`），而重度多步调研/设计/审计任务可按高推理档位进入隔离执行并关闭强制改盘要求（`requireDiff = false`）。
-- **干净的 Brief 交接与重启自愈**：`buildExecutionBrief` 保留长任务原文（8,000 字符内完整保留），在缺少已确认 `planAnchor` 时不再误将上一条助手寒暄或通报塞入 `Confirmed Plan`；支持中英文短接续识别（如「继续」「好的」「continue」）与中文方案锚点匹配；宿主重启后可通过 `adapter.isWorkerAlive` 自动将僵死 Worker 转为 `stopped` 并解锁主会话。
+- **干净的 Brief 交接与重启自愈**：`buildExecutionBrief` 保留长任务原文（8,000 字符内完整保留），为 `workspace_build` Brief 附带精简交付形态守卫并保持首行标题兼容（`research_or_audit` 保持只读不改写），在缺少已确认 `planAnchor` 时不再误将上一条助手寒暄或通报塞入 `Confirmed Plan`；支持中英文短接续识别（如「继续」「好的」「continue」）与中文方案锚点匹配；宿主重启后可通过 `adapter.isWorkerAlive` 自动将僵死 Worker 转为 `stopped` 并解锁主会话。
 
 ### Prompt-Cache 安全的双轴算力分配
 
@@ -186,8 +186,8 @@ flowchart LR
 - **自适应验证、原地返工与有状态级联**：
   - **L0（`none`）**：问候、问答与协调通知跳过验证。
   - **L1（`checkpoint`）**：执行异步多仓 Git 基线比对（忽略 `.worktrees` 与任务前既有脏文件）、语法 AST 校验（`node --check`、HTML/ESM `<script>`、JSON、Python）与 HTML 本地资源检查；正文顺带提及但未在工作区命中的路径降级为非阻塞 `warn`，识别到 Worker 正在等待用户授权或拍板时跳过无改动判退。
-  - **L2（`full_signoff`）**：基于真实代码差异与摘录执行只读独立需求审计，并在 `awaiting_acceptance` 挂起等待用户签收或原地返工。
-  - **有状态级联（`cascade-handoff.ts`）**：当 `fast`/`balanced` 隔离 Worker 在 L1/L2 质量类校验失败且用尽原地返工后（严格排除 `infraFailed`、人工停止与授权等待），PaceHelm 构造继承任务前原始基线的脱敏交接包（[`packages/core/cascade-handoff.ts`](packages/core/cascade-handoff.ts)），在干净边界拉起高档位（`flagship`）隔离 Worker 增量续做，绝不在主线程中途换模。
+  - **L2（`full_signoff`）与证据边界返工 / `/verify`**：基于真实代码差异与摘录执行只读独立需求审计，并在 `awaiting_acceptance` 挂起等待用户签收或原地返工；自动返工提示词（`buildVerificationReworkPrompt`）与直连 `/verify` 检查快照（`buildDirectSlashVerifyInstruction`）均在不可变证据边界头之后以防逃逸有界 fenced JSON 包裹脱敏不可信证据，同时保持主线程稳定前缀逐字节不变。
+  - **有状态级联（`cascade-handoff.ts`）**：当 `fast`/`balanced` 隔离 Worker 在 L1/L2 质量类校验失败且用尽原地返工后（严格排除 `infraFailed`、人工停止与授权等待），PaceHelm 构造带前置不可变安全头与 `2,048 B` 压缩保底、继承任务前原始基线的脱敏交接包（[`packages/core/cascade-handoff.ts`](packages/core/cascade-handoff.ts)），在保持主线程稳定前缀逐字节不变的前提下于干净边界拉起高档位（`flagship`）隔离 Worker 增量续做，绝不在主线程中途换模。
 - **准确遥测与 OptimalThinkingBench**：在 [`cloud/src/telemetry.ts`](cloud/src/telemetry.ts) 中把 `verified_pass` 与 `accepted` 计入 `completed` 并记录 `passed`、`accepted`、`rework`、由 `startedAt` 起算的真实耗时、保留数值型 `*Tokens` 统计，将基础设施异常（`infraFailed`）与推理不足（`underthinking`）拆开统计（[`packages/shared/thinking-eval.ts`](packages/shared/thinking-eval.ts)），并以能力门控方式单独累计级联次数与终态成功率（`cascaded`、`cascadeSucceeded`）。
 
 ### 多目标选路、分组托管继承与合规本机用量
@@ -287,7 +287,7 @@ PaceHelm 的路由策略、验证升级机制与评测体系建立在以下五�
 
 - **`v0.1`（已完成）**：有状态生命周期状态机、`executionKind` 工作类型分流、缓存安全的双轴算力分配、L0/L1/L2 自适应验收与收敛阻塞、三语 React 生命周期组件（`en` / `zh-Hans` / `zh-Hant`）、零云端本地模式 + 可选 Cloudflare Worker、`OptimalThinkingBench` 离线评估器，以及区分 `infraFailed` 的在线遥测。
 - **`v0.2`（核心能力已落地，实测校准持续推进）**：已提供离线共享额度回放与 `Gain@R` / `Gain@B` / `Gap@O` 准确率基线（`routing-benchmark.ts`）、支持三档策略与互斥组过滤的无状态多目标打分器（`route-scoring.ts`）、分组托管继承与单 Agent 三态覆写（`managed-routing.ts`）、脱敏执行追踪与只读重试门禁（`execution-trace.ts`）、合规本机调用量与 429 冷却契约/组件（`local-usage.ts`），以及扩展三语 React 组件；待补充多厂商实测追踪与阈值校准。
-- **`v0.3`（`v0.3.0`–`v0.3.1` 已发布）**：已实现离线 `headroom` 额度分流与关键任务预留、仓库级 `examples/trace-benchmark/` 基准流水线（含 Codex JSONL 轨迹转换器）、`examples/host-adapter-http/` 本地 HTTP 嵌入示例，并已上线**有状态级联（Stateful Cascade）**核心（面向编程 Agent 改造的 FrugalGPT：当 `fast`/`balanced` Worker 在 L1/L2 质量失败后，构造继承原始基线的脱敏交接包干净升级至 `flagship` 隔离 Worker，不破坏主会话 Prompt KV-Cache，且不与 `infraFailed` 混计）。`v0.3.1`（`@pacehelm/core@0.3.1`）进一步落地多周期 `RouteQuotaWindow[]` 在线 pacing、无状态 `quota-pacing` 与 Stage 1 `rankLogicalModels`、可插拔 `SignalProvider` / `StructuredLayer0RuleSet` 信号层解耦与可配置 Worker `planLimits`、`spawnEphemeralWorker` `resolvedRoute` 透传、默认常显回复执行徽标、`auto_fresh` 门控与有界历史优化，以及只读规划 `clarifying` / `requireDiff` / 外部异步等待生命周期加固。跨智能体协同在线预算预留仍在规划中。
+- **`v0.3`（`v0.3.0`–`v0.3.2` 已发布）**：已实现离线 `headroom` 额度分流与关键任务预留、仓库级 `examples/trace-benchmark/` 基准流水线（含 Codex JSONL 轨迹转换器）、`examples/host-adapter-http/` 本地 HTTP 嵌入示例，并已上线**有状态级联（Stateful Cascade）**核心（面向编程 Agent 改造的 FrugalGPT：当 `fast`/`balanced` Worker 在 L1/L2 质量失败后，构造继承原始基线的脱敏交接包干净升级至 `flagship` 隔离 Worker，不破坏主会话 Prompt KV-Cache，且不与 `infraFailed` 混计）。`v0.3.1`（`@pacehelm/core@0.3.1`）进一步落地多周期 `RouteQuotaWindow[]` 在线 pacing、无状态 `quota-pacing` 与 Stage 1 `rankLogicalModels`、可插拔 `SignalProvider` / `StructuredLayer0RuleSet` 信号层解耦与可配置 Worker `planLimits`、`spawnEphemeralWorker` `resolvedRoute` 透传、默认常显回复执行徽标、`auto_fresh` 门控与有界历史优化，以及只读规划 `clarifying` / `requireDiff` / 外部异步等待生命周期加固。`v0.3.2`（`@pacehelm/core@0.3.2`）进一步加固提示词级不可信数据证据边界与交付形态守卫，覆盖自动验收返工（`buildVerificationReworkPrompt`）、有界 fenced JSON 直连 `/verify`（`buildDirectSlashVerifyInstruction`）、`formatCascadeHandoffBrief`（不可变安全头前置与 `2,048 B` 保底）与 `buildExecutionBrief`（`workspace_build` 交付形态约束及首行兼容），同时保持主线程稳定前缀逐字节不变。跨智能体协同在线预算预留仍在规划中。
 - **`v0.4–v1.0`（规划中）**：在线跨智能体预算预留、基于验收结果学习任务偏好，以及评估上下文多臂老虎机。
 
 ---
