@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). His
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-12-27
+
+### Changed
+- **Package versions & documentation alignment (release prep)**: Bumped `@pacehelm/core` and `@pacehelm/cloud` versions from `0.3.1` to `0.3.2` and aligned `README.md`, `README.zh-CN.md`, and `llms.txt` to the `@pacehelm/core@0.3.2` (`v0.3.2`) release baseline.
+
+### Fixed & Hardened
+- **Prompt-level evidence boundaries & deliverable-shape guards (`#40`)**: Hardened four core execution and verification prompt paths while keeping the main-thread stable system prefix byte-identical (zero wire-schema, storage, or host-adapter breaking changes), covered by `tests/core/wp2-evidence-boundary.test.ts`:
+  - `buildVerificationReworkPrompt` (`packages/core/readonly-policy.ts`): Prepends immutable `Evidence Boundary` (`EVIDENCE_BOUNDARY_DIRECTIVE`) and, for `workspace_build`, `Deliverable Integrity` (`DELIVERABLE_SHAPE_PRESERVATION_RULE`) strictly ahead of verification evidence; serializes redacted `summary`, bounded `fail`-only `failedChecks`, and `gaps` as collision-safe fenced JSON (`wrapUntrustedBlock`); and preserves the `research_or_audit` read-only closing instruction without workspace-edit directives.
+  - `handleDirectSlashVerify` / `buildDirectSlashVerifyInstruction` (`packages/core/lifecycle-engine.ts`, `packages/core/readonly-policy.ts`): Extracted `buildDirectSlashVerifyInstruction(l1.checks)` to wrap prioritized, redacted L1 deterministic check snapshots as bounded fenced JSON (`MAX_DIRECT_VERIFY_SNAPSHOT_BYTES = 2048`, `MAX_DIRECT_VERIFY_INSTRUCTION_BYTES = 3072`) preceded by an immutable `Evidence Boundary` header, retaining the `L1 deterministic check snapshot` label and reporting `omittedChecks` when truncated.
+  - `formatCascadeHandoffBrief` (`packages/core/cascade-handoff.ts`): Emits an immutable leading security header (`[Stateful Cascade Handoff — Hop N]`, `### Security & Evidence Boundary`, fixed `### Continuation Directive`) strictly before untrusted route metadata and packet-derived fields (preventing caller overrides of `continuationDirective`), sanitizes inline metadata/check/path fields against newlines, control characters, heading injections, and backtick fences while preserving dynamic fences on multiline excerpts/diff stats and `### Workspace Deleted Files`, and re-prioritizes compaction with a `2,048 B` (`MIN_HANDOFF_BYTES`) floor retaining the immutable header, deliverable-shape rule, minimum `Original Task Goal`, and key failing check(s) with valid UTF-8 slicing (`sliceUtf8ToBytes`).
+  - `buildExecutionBrief` (`packages/core/readonly-policy.ts`): Appends the concise `<160`-char `DELIVERABLE_SHAPE_PRESERVATION_RULE` to `workspace_build` briefs while preserving exact leading first-line headers (`[Isolated Execution Brief — Existing Project Workspace]` / `[Isolated Execution Brief — Clean Workspace Session]`) for downstream compatibility and leaving `research_or_audit` briefs untouched.
+
 ## [0.3.1] — 2026-12-26
 
 ### Added
