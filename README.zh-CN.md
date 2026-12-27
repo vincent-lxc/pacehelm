@@ -48,7 +48,7 @@
 
 PaceHelm 的核心目标，是让有状态、多轮工具调用的 AI Agent 自动在**完成质量、推理成本、响应速度与工作区安全**之间达到最优平衡：
 
-- **提高共享额度下的团队完成量**：比较每次额度恢复前正确完成的任务数，优先保障关键工作。离线额度回放（`pnpm replay`）与多周期额度窗口在线 pacing 及关键任务预留保护（`RouteQuotaWindow[]`）已在 `@pacehelm/core@0.3.2`（`v0.3.2`）提供，跨智能体协同在线预算预留仍在规划中。
+- **提高共享额度下的团队完成量**：比较每次额度恢复前正确完成的任务数，优先保障关键工作。离线额度回放（`pnpm replay`）与多周期额度窗口在线 pacing 及关键任务预留保护（`RouteQuotaWindow[]`）已在 `@pacehelm/core@0.4.0`（`v0.4.0`）提供，跨智能体协同在线预算预留仍在规划中。
 - **控成本而不损复杂任务质量**：根据任务难度与工作类型（`executionKind`）动态匹配推理强度与模型档位——避免在简单问答、寒暄与流程协调上过度思考（`overthinking`），同时为复杂多步工程任务保留足够算力，防止欠思考（`underthinking`）。
 - **在保护 Prompt KV-Cache 的前提下路由**：会话内保持主模型与稳定系统前缀逐字节不变，只在干净会话边界（临时隔离 Worker 或新开会话）执行模型档位升级。
 - **保护工作区，让有副作用的执行可收敛、可验收**：宽泛目标先在只读规划阶段澄清再动文件，多步构建隔离在临时 Worker 中执行，并用基于工作区差异的 L1/L2 验证、人工决策门禁和原地增量返工替代盲目整轮重跑。
@@ -89,6 +89,18 @@ pnpm example
 - **动态分流**。仅传入能胜任任务的候选。普通任务扣费后须保留各窗口的整数 `reserve`（默认 0），仅 `critical: true` 可使用预留。第四参数默认 `ordered`，按顺序选首个可用候选。传入 `headroom` 则比较各候选扣费并扣除适用预留后，各窗口剩余量占容量比例的最小值（提供 `cost` 时可选扣除 `costPenaltyWeight * (cost / maxCost)` 成本惩罚），选最大者，同分按输入顺序。示例为大模型预留 1 单位、指定相对成本 `[1, 5]` 并将难题标为关键。
 - **准确率、成本与帕累托前沿**。以固定模型顺序提供完整的布尔结果矩阵（可选附带 `difficulty` 分层标签与各模型 `costs`）。无额度约束的评测对各数据集等权平均，输出 `byDataset` / `byDifficulty` 分层统计，并在提供 `costs` 时计算成本加权效用（`costWeightedScore`）、`costSavingsVsBest` 与非支配 `paretoFrontier`。Gain@R 和 Gain@B 先逐数据集计算策略准确率除以基线准确率再减一。R 取均匀随机的期望，B 取全局最佳单模型。Gap@O 对一减去策略与逐任务理想准确率之比取平均。分母为零时对应指标返回 `null`。原有 `gainOverBaseline` 保留完成率绝对差值语义。
 
+### 本地对比 Raw AI 与 +PaceHelm（AG-UI 桥接 CLI）
+
+运行本地回环桥接 CLI，基于冻结的 `ag-ui-compare-v1` SSE 契约并排对比 Raw AI 与未修改的 `SessionLifecycleEngine`（`+PaceHelm`）：
+
+```bash
+npx @pacehelm/core compare [--port 4789] [--ollama-url <url>] [--ag-ui-url <url>] [--allow-origin <origin>]
+```
+
+- 严格绑定 `127.0.0.1`，零后端代理与零服务端密钥托管；内置 4 道安全护栏：DNS-rebinding `Host` 校验、严格 CORS 白名单与条件式 Private Network Access、只读 CLI 子进程沙箱、有界请求/响应体与流式分片凭据脱敏。
+- 通过 `/pair` 生成 256 位一次性令牌并经 URL `#hash` 片段配对至 `https://pacehelm.org/compare`（或兼容 Safari 的本地 `/ui` 回退页），页面加载后立即清除地址栏片段。
+- 完整协议与安全边界见 [`docs/ag-ui-compare-contract.md`](docs/ag-ui-compare-contract.md)。预置回放标注 `provenance: "synthetic"` / `modelCalled: false`，实时运行仅展示供应商返回用量，不含任何虚构节省百分比或倍数。
+
 ### 运行全量检查与测试
 
 ```bash
@@ -97,7 +109,7 @@ pnpm check
 
 依次执行 `oxlint --deny-warnings`、TypeScript 类型检查（`tsconfig.server.json`、`tsconfig.ui.json` 与 `@pacehelm/cloud`）、Vitest 测试套件（`tests/` 与 `cloud/test/`）、`pnpm build`、`pnpm pack:smoke`（发包清单与 ESM / NodeNext / bundler 声明检查）、独立示例（`pnpm example`）、额度回放（`pnpm replay`）与合成轨迹基准流水线（`pnpm bench:traces`）。
 
-> **版本口径说明**：`@pacehelm/core@0.3.2`（`v0.3.2`）已完整包含多周期 `RouteQuotaWindow[]` 在线 pacing 与无状态 `quota-pacing` / Stage 1 `rankLogicalModels`、可插拔 `SignalProvider` / `StructuredLayer0RuleSet`、`spawnEphemeralWorker` `resolvedRoute` 透传、默认常显回复执行徽标、`auto_fresh` 门控与有界历史优化、只读规划 `clarifying` 生命周期加固，以及覆盖验收返工、直连 `/verify`、有状态级联交接与 `workspace_build` Brief 的提示词级证据边界与交付形态加固（保持主线程稳定前缀逐字节不变）。
+> **版本口径说明**：`@pacehelm/core@0.4.0`（`v0.4.0`）在 `0.3.x` 基线能力（多周期 `RouteQuotaWindow[]` 在线 pacing 与无状态 `quota-pacing` / Stage 1 `rankLogicalModels`、可插拔 `SignalProvider` / `StructuredLayer0RuleSet`、`spawnEphemeralWorker` `resolvedRoute` 透传、默认常显回复执行徽标、`auto_fresh` 门控与有界历史优化、只读规划 `clarifying` 生命周期加固，以及保持主线程稳定前缀逐字节不变的提示词级证据边界与交付形态守卫）之上，新增 AG-UI 协议适配器（`@pacehelm/core/ag-ui`）、本地回环对比桥接 CLI（`@pacehelm/core/compare` / `npx @pacehelm/core compare`，冻结 `ag-ui-compare-v1` 契约）以及 `FeatureEvalModal` 非模态焦点与 `Escape` 隔离修复。
 
 ### 接入你自己的 Agent Host
 
@@ -203,7 +215,21 @@ flowchart LR
 ```text
 pacehelm/
 ├── assets/pacehelm-logo-{light,dark}.svg   # 明暗双主题 SVG 标识
+├── docs/
+│   └── ag-ui-compare-contract.md           # 冻结的 ag-ui-compare-v1 协议与安全契约
 ├── packages/
+│   ├── ag-ui/                              # 运行时无关的 AG-UI SSE 编解码与回放场景
+│   │   ├── events.ts                       # AG-UI 事件校验、SSE 编解码与安全 RFC 6902 patch
+│   │   ├── replay-scenarios.ts             # 3 个中英双语合成同构回放场景
+│   │   └── index.ts                        # @pacehelm/core/ag-ui 公共导出
+│   ├── compare/                            # 本地回环对比桥接 CLI（npx @pacehelm/core compare）
+│   │   ├── cli.ts                          # CLI 参数解析与入口（bin: pacehelm）
+│   │   ├── server.ts                       # 回环 HTTP/SSE 服务（/health、/pair、/ui、/ag-ui/*）
+│   │   ├── dual-runner.ts                  # Raw AI 与未修改 SessionLifecycleEngine 双通道运行器
+│   │   ├── providers.ts                    # 本地环境变量、Ollama、AG-UI 上游与沙箱 CLI 适配器
+│   │   ├── security.ts                     # 回环、Host、Bearer 令牌、CORS/PNA 与脱敏护栏
+│   │   ├── local-ui.ts                     # 兼容 Safari 的无 CORS 本地回退 UI 与 /pair 页
+│   │   └── index.ts                        # @pacehelm/core/compare 公共导出
 │   ├── shared/                             # 运行时无关（无宿主/浏览器耦合）的 Zod 契约、策略与评估模块
 │   │   ├── contracts.ts                    # 阶段状态、决策结构、HarnessHostAdapter 与脱敏工具
 │   │   ├── signals.ts                      # SignalProvider、TaskSignals 与防 ReDoS 结构化 StructuredLayer0RuleSetSchema
@@ -288,7 +314,8 @@ PaceHelm 的路由策略、验证升级机制与评测体系建立在以下五�
 - **`v0.1`（已完成）**：有状态生命周期状态机、`executionKind` 工作类型分流、缓存安全的双轴算力分配、L0/L1/L2 自适应验收与收敛阻塞、三语 React 生命周期组件（`en` / `zh-Hans` / `zh-Hant`）、零云端本地模式 + 可选 Cloudflare Worker、`OptimalThinkingBench` 离线评估器，以及区分 `infraFailed` 的在线遥测。
 - **`v0.2`（核心能力已落地，实测校准持续推进）**：已提供离线共享额度回放与 `Gain@R` / `Gain@B` / `Gap@O` 准确率基线（`routing-benchmark.ts`）、支持三档策略与互斥组过滤的无状态多目标打分器（`route-scoring.ts`）、分组托管继承与单 Agent 三态覆写（`managed-routing.ts`）、脱敏执行追踪与只读重试门禁（`execution-trace.ts`）、合规本机调用量与 429 冷却契约/组件（`local-usage.ts`），以及扩展三语 React 组件；待补充多厂商实测追踪与阈值校准。
 - **`v0.3`（`v0.3.0`–`v0.3.2` 已发布）**：已实现离线 `headroom` 额度分流与关键任务预留、仓库级 `examples/trace-benchmark/` 基准流水线（含 Codex JSONL 轨迹转换器）、`examples/host-adapter-http/` 本地 HTTP 嵌入示例，并已上线**有状态级联（Stateful Cascade）**核心（面向编程 Agent 改造的 FrugalGPT：当 `fast`/`balanced` Worker 在 L1/L2 质量失败后，构造继承原始基线的脱敏交接包干净升级至 `flagship` 隔离 Worker，不破坏主会话 Prompt KV-Cache，且不与 `infraFailed` 混计）。`v0.3.1`（`@pacehelm/core@0.3.1`）进一步落地多周期 `RouteQuotaWindow[]` 在线 pacing、无状态 `quota-pacing` 与 Stage 1 `rankLogicalModels`、可插拔 `SignalProvider` / `StructuredLayer0RuleSet` 信号层解耦与可配置 Worker `planLimits`、`spawnEphemeralWorker` `resolvedRoute` 透传、默认常显回复执行徽标、`auto_fresh` 门控与有界历史优化，以及只读规划 `clarifying` / `requireDiff` / 外部异步等待生命周期加固。`v0.3.2`（`@pacehelm/core@0.3.2`）进一步加固提示词级不可信数据证据边界与交付形态守卫，覆盖自动验收返工（`buildVerificationReworkPrompt`）、有界 fenced JSON 直连 `/verify`（`buildDirectSlashVerifyInstruction`）、`formatCascadeHandoffBrief`（不可变安全头前置与 `2,048 B` 保底）与 `buildExecutionBrief`（`workspace_build` 交付形态约束及首行兼容），同时保持主线程稳定前缀逐字节不变。跨智能体协同在线预算预留仍在规划中。
-- **`v0.4–v1.0`（规划中）**：在线跨智能体预算预留、基于验收结果学习任务偏好，以及评估上下文多臂老虎机。
+- **`v0.4`（`v0.4.0` 已发布）**：上线运行时无关的 AG-UI 协议适配器（`packages/ag-ui/`、`@pacehelm/core/ag-ui`）及 3 个中英双语合成同构回放场景、带 4 道安全护栏的本地回环对比桥接 CLI（`packages/compare/`、`@pacehelm/core/compare`、`npx @pacehelm/core compare`）与冻结的 `ag-ui-compare-v1` 契约（[`docs/ag-ui-compare-contract.md`](docs/ag-ui-compare-contract.md)），并合入社区贡献的 `FeatureEvalModal` 非模态焦点与 `Escape` 隔离修复（`#42`，感谢 `@Pybsama`）。
+- **`v0.4.x–v1.0`（规划中）**：在线跨智能体预算预留、基于验收结果学习任务偏好，以及评估上下文多臂老虎机。
 
 ---
 

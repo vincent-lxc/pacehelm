@@ -1,7 +1,7 @@
 # PaceHelm AG-UI Compare Contract (`ag-ui-compare-v1`)
 
 > Contract version: `ag-ui-compare-v1`  
-> Baseline package version: `@pacehelm/core@0.3.2` (release version bump handled separately)
+> Baseline package version: `@pacehelm/core@0.4.0`
 
 This document defines the wire contract between the `pacehelm.org/compare` client (and the local fallback UI served at `/ui`) and the local loopback bridge CLI:
 
@@ -112,7 +112,7 @@ Supported event types: `RUN_STARTED`, `TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTEN
 ## 5. Provenance & Replay Rules
 
 - Preset scenarios exported by `COMPARE_REPLAY_SCENARIOS` (`@pacehelm/core/ag-ui`) and returned in `/health` are **isomorphic** to live SSE event streams.
-- Every preset scenario carries `provenance: "synthetic"`, `modelCalled: false`, `fixtureId`, `packageVersion: "0.3.2"`, and the badge `"Example replay · no model was called"` (`"预置回放 · 未调用模型"`).
+- Every preset scenario carries `provenance: "synthetic"`, `modelCalled: false`, `fixtureId`, `packageVersion: "0.4.0"`, and the badge `"Example replay · no model was called"` (`"预置回放 · 未调用模型"`).
 - Replay scenarios never include fabricated savings percentages, speedup multipliers, or win/loss scores.
 - Live runs carry `provenance: "live"` and report token counts only when returned by the provider, labeled `"as reported by the provider for this run"`.
 - Scenario order:
