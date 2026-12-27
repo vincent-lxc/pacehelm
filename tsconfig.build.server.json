@@ -12,6 +12,8 @@
   },
   "include": [
     "packages/shared/**/*.ts",
-    "packages/core/**/*.ts"
+    "packages/core/**/*.ts",
+    "packages/ag-ui/**/*.ts",
+    "packages/compare/**/*.ts"
   ]
 }

@@ -2,7 +2,7 @@
   "ignorePatterns": ["node_modules/**", ".wrangler/**", "dist/**"],
   "overrides": [
     {
-      "files": ["packages/shared/**"],
+      "files": ["packages/shared/**", "packages/ag-ui/**"],
       "rules": {
         "no-restricted-imports": [
           "error",
@@ -10,15 +10,15 @@
             "patterns": [
               {
                 "group": ["node:*"],
-                "message": "packages/shared must stay runtime-agnostic for Worker, Node, and browser clients."
+                "message": "packages/shared and packages/ag-ui must stay runtime-agnostic for Worker, Node, and browser clients."
               }
             ]
           }
         ],
         "no-restricted-globals": [
           "error",
-          { "name": "window", "message": "packages/shared must not reference DOM globals." },
-          { "name": "document", "message": "packages/shared must not reference DOM globals." }
+          { "name": "window", "message": "packages/shared and packages/ag-ui must not reference DOM globals." },
+          { "name": "document", "message": "packages/shared and packages/ag-ui must not reference DOM globals." }
         ]
       }
     }

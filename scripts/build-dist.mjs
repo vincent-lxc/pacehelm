@@ -152,6 +152,19 @@ function verifyDistSpecifiers() {
   }
 }
 
+function ensureCliBinExecutable() {
+  const cliPath = path.join(DIST_DIR, "compare", "cli.js");
+  if (!fs.existsSync(cliPath)) {
+    throw new Error("Expected compiled CLI entrypoint at dist/compare/cli.js");
+  }
+  const content = fs.readFileSync(cliPath, "utf8");
+  const shebang = "#!/usr/bin/env node\n";
+  if (!content.startsWith(shebang)) {
+    fs.writeFileSync(cliPath, `${shebang}${content}`, "utf8");
+  }
+  fs.chmodSync(cliPath, 0o700);
+}
+
 function main() {
   fs.rmSync(DIST_DIR, { recursive: true, force: true });
   // Compile UI first so server build writes NodeNext-canonical dist/shared/{js,d.ts} last.
@@ -160,6 +173,7 @@ function main() {
   emitLocaleModules();
   rewriteDistImports();
   verifyDistSpecifiers();
+  ensureCliBinExecutable();
 
   const files = listFilesRecursive(DIST_DIR);
   console.log(`Built dist/ successfully (${files.length} files, all relative specifiers verified).`);
