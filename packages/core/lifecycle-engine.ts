@@ -38,6 +38,7 @@ import { type PreTurnJudgeInput, type PreTurnJudgeResult, SessionLifecycleJudgeC
 import { ACCEPT_SIGNOFF_RE, resolveVerificationTier, SLASH_VERIFY_RE } from "./layer0-signals.ts";
 import {
   buildClarifyingProtocol,
+  buildDirectSlashVerifyInstruction,
   buildExecutionBrief,
   buildPriorContextSummary,
   buildVerificationReworkPrompt,
@@ -2686,11 +2687,7 @@ export class SessionLifecycleEngine {
       userRequirements: userReqs,
       requireDiff: false,
     });
-    const verifyInstruction = [
-      "Read-only verification mode (/verify) is active for this turn. Do NOT modify workspace files.",
-      "Review the workspace deliverables against recent requirements and report a concise verification verdict, checks passed, and any concrete gaps.",
-      `L1 deterministic check snapshot: ${JSON.stringify(l1.checks)}`,
-    ].join(" ");
+    const verifyInstruction = buildDirectSlashVerifyInstruction(l1.checks);
     const policy = this.buildPolicy({
       phase: "direct",
       planReadOnly: true,
