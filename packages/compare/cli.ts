@@ -105,8 +105,9 @@ export function parseCompareCliArgs(argv: readonly string[]): CompareCliArgs {
     port: DEFAULT_COMPARE_PORT,
     extraOrigins: [],
   };
-  for (let i = 1; i < args.length; i += 1) {
-    i = applyCompareFlag(args, i, state);
+  let idx = 1;
+  while (idx < args.length) {
+    idx = applyCompareFlag(args, idx, state) + 1;
   }
   return state;
 }

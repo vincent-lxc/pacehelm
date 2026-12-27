@@ -426,6 +426,20 @@ interface UpstreamStreamState {
   modelLabel: string;
 }
 
+function applyUpstreamSnapshot(
+  snapshot: Record<string, unknown>,
+  state: UpstreamStreamState,
+): void {
+  const snapUsage = snapshot.providerUsage as Record<string, unknown> | undefined;
+  const maybeUsage = snapUsage ? normalizeUsage(snapUsage) : null;
+  if (maybeUsage) {
+    state.providerUsage = maybeUsage;
+  }
+  if (typeof snapshot.modelLabel === "string" && snapshot.modelLabel.length > 0) {
+    state.modelLabel = snapshot.modelLabel;
+  }
+}
+
 function applyUpstreamAgUiEvents(
   events: ReturnType<typeof parseAgUiSseChunk>["events"],
   state: UpstreamStreamState,
@@ -437,14 +451,7 @@ function applyUpstreamAgUiEvents(
       state.text += event.delta;
       onDelta?.(event.delta);
     } else if (event.type === "STATE_SNAPSHOT") {
-      const snapUsage = event.snapshot.providerUsage as Record<string, unknown> | undefined;
-      if (snapUsage) {
-        const maybeUsage = normalizeUsage(snapUsage);
-        if (maybeUsage) state.providerUsage = maybeUsage;
-      }
-      if (typeof event.snapshot.modelLabel === "string" && event.snapshot.modelLabel.length > 0) {
-        state.modelLabel = event.snapshot.modelLabel;
-      }
+      applyUpstreamSnapshot(event.snapshot, state);
     } else if (event.type === "RUN_ERROR") {
       throw new Error(redactBridgeSecrets(event.message, secrets));
     }
