@@ -8,6 +8,7 @@ import {
   assertLoopbackBindHost,
   buildAllowedOrigins,
   buildCorsHeaders,
+  createStreamingSecretRedactor,
   detectLocalProviders,
   DualCompareRunner,
   extractBearerToken,
@@ -815,5 +816,254 @@ describe("Harbor R1 regression tests (P1/P2/P3)", () => {
     expect(() => validateUpstreamAgUiUrl("not a url secret-token-value")).toThrow(
       "Invalid upstream URL syntax.",
     );
+  });
+});
+
+function collectStreamRedaction(
+  chunks: readonly string[],
+  secrets: readonly string[],
+): { emittedBeforeFlush: string[]; fullOutput: string } {
+  const emitted: string[] = [];
+  const redactor = createStreamingSecretRedactor(secrets, (safe) => emitted.push(safe));
+  for (const chunk of chunks) {
+    redactor.push(chunk);
+  }
+  const emittedBeforeFlush = [...emitted];
+  redactor.flush();
+  return { emittedBeforeFlush, fullOutput: emitted.join("") };
+}
+
+function splitIntoFixedChunks(text: string, size: number): string[] {
+  const chunks: string[] = [];
+  for (let i = 0; i < text.length; i += size) {
+    chunks.push(text.slice(i, i + size));
+  }
+  return chunks;
+}
+
+describe("Harbor R2 regression tests (streaming split-chunk redaction P1)", () => {
+  it("redacts split sk-, Bearer, AIza, PEM, JSON, and spaced env secrets without losing tails and still streams clean prose", () => {
+    const skPrefix = "sk-1111222233334444AAAA";
+    const skTail = "EEEEFFFFGGGGHHHHIIIIJJJJ";
+    const skFull = `${skPrefix}${skTail}`;
+    const bearerHead = "AbCdEfGhIjKl";
+    const bearerTail = "3ZrFd3DyB_Er7PVLoXAvh8ZFdwY9tFA";
+    const bearerFull = `${bearerHead}${bearerTail}`;
+    const geminiHead = "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123";
+    const geminiTail = "45678";
+    const geminiFull = `${geminiHead}${geminiTail}`;
+    const prosePad = "Safe summary sentence for streaming output. ".repeat(10);
+
+    // 1. sk- 48-char key: 2-chunk and 6-char BPE, short and padded, with and without secretValues.
+    for (const secrets of [[skFull], []] as const) {
+      for (const pad of ["", prosePad]) {
+        const twoChunk = collectStreamRedaction(
+          [`${pad}Key: ${skPrefix}`, `${skTail}${pad}`],
+          secrets,
+        );
+        expect(twoChunk.fullOutput).not.toContain(skPrefix);
+        expect(twoChunk.fullOutput).not.toContain(skTail);
+        expect(twoChunk.fullOutput).toContain("[REDACTED_KEY]");
+
+        const bpeChunk = collectStreamRedaction(
+          splitIntoFixedChunks(`${pad}Key: ${skFull}${pad}`, 6),
+          secrets,
+        );
+        expect(bpeChunk.fullOutput).not.toContain(skPrefix);
+        expect(bpeChunk.fullOutput).not.toContain(skTail);
+        expect(bpeChunk.fullOutput).toContain("[REDACTED_KEY]");
+      }
+    }
+
+    // 2. Bearer 43-char sessionToken split at char 12 (short and padded, with and without secretValues).
+    for (const secrets of [[bearerFull], []] as const) {
+      for (const pad of ["", prosePad]) {
+        const bearerRes = collectStreamRedaction(
+          [`${pad}Auth: Bearer ${bearerHead}`, `${bearerTail}${pad}`],
+          secrets,
+        );
+        expect(bearerRes.fullOutput).not.toContain(bearerHead);
+        expect(bearerRes.fullOutput).not.toContain(bearerTail);
+        expect(bearerRes.fullOutput).toContain("Bearer [REDACTED]");
+      }
+    }
+
+    // 3. 39-char AIza key split at char 34 (short and padded, with and without secretValues).
+    for (const secrets of [[geminiFull], []] as const) {
+      for (const pad of ["", prosePad]) {
+        const gemRes = collectStreamRedaction(
+          [`${pad}Gem: ${geminiHead}`, `${geminiTail}${pad}`],
+          secrets,
+        );
+        expect(gemRes.fullOutput).not.toContain(geminiHead);
+        expect(gemRes.fullOutput).not.toContain(geminiTail);
+        expect(gemRes.fullOutput).toContain("[REDACTED_KEY]");
+      }
+    }
+
+    // 4. Multi-line PEM private key (> 300-byte body) split across chunks with prose before/after.
+    const pemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7".repeat(8);
+    const pemRes = collectStreamRedaction(
+      [
+        `${prosePad}Intro before key.\n`,
+        "-----BEGIN PRIVATE ",
+        "KEY-----\n",
+        pemBody.slice(0, 180),
+        "\n",
+        pemBody.slice(180),
+        "\n-----END PRIVATE KEY-----\n",
+        `${prosePad}Outro.`,
+      ],
+      [],
+    );
+    expect(pemRes.emittedBeforeFlush.length).toBeGreaterThan(0);
+    expect(pemRes.fullOutput).not.toContain(pemBody.slice(0, 40));
+    expect(pemRes.fullOutput).not.toContain(pemBody.slice(-40));
+    expect(pemRes.fullOutput).toContain("[REDACTED]");
+
+    // 5. JSON secret with spaces and spaced env assignment split across chunks.
+    const jsonRes = collectStreamRedaction(
+      [`${prosePad}{"apiKey": `, `"my secret `, `value 123456"}${prosePad}`],
+      [],
+    );
+    expect(jsonRes.fullOutput).not.toContain("my secret");
+    expect(jsonRes.fullOutput).not.toContain("123456");
+    expect(jsonRes.fullOutput).toContain('"apiKey":"[REDACTED]"');
+
+    const envRes = collectStreamRedaction(
+      [`${prosePad}OPENAI_API_KEY = `, `split-secret-`, `val-999${prosePad}`],
+      [],
+    );
+    expect(envRes.fullOutput).not.toContain("split-secret-");
+    expect(envRes.fullOutput).not.toContain("val-999");
+    expect(envRes.fullOutput).toContain("OPENAI_API_KEY=[REDACTED]");
+
+    // 6. Clean prose (> 600 chars) in 40-char chunks still emits incrementally before flush().
+    const cleanText = "Clean streaming output line without any sensitive values. ".repeat(12);
+    const cleanRes = collectStreamRedaction(splitIntoFixedChunks(cleanText, 40), []);
+    expect(cleanRes.emittedBeforeFlush.length).toBeGreaterThan(0);
+    expect(cleanRes.fullOutput).toBe(cleanText);
+  });
+
+  it("redacts split regex secrets end-to-end across /ag-ui/raw, /ag-ui/pacehelm, and ag-ui-upstream SSE", async () => {
+    const skPrefix = "sk-1111222233334444AAAA";
+    const skTail = "EEEEFFFFGGGGHHHHIIIIJJJJ";
+    const skFull = `${skPrefix}${skTail}`;
+    const geminiHead = "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123";
+    const geminiTail = "45678";
+    const geminiFull = `${geminiHead}${geminiTail}`;
+
+    let capturedSessionToken = "";
+    const splitProvider: CompareProviderAdapter = {
+      descriptor: {
+        id: "split-regex-mock",
+        label: "Split Regex Mock",
+        kind: "openai-compatible",
+        available: true,
+        defaultModel: "mock",
+        models: ["mock"],
+      },
+      async runTurn(input) {
+        const tokHead = capturedSessionToken.slice(0, 12);
+        const tokTail = capturedSessionToken.slice(12);
+        input.onDelta?.(`Key: ${skPrefix}`);
+        input.onDelta?.(`${skTail}\n`);
+        for (const piece of splitIntoFixedChunks(`BPE: ${skFull}\n`, 6)) {
+          input.onDelta?.(piece);
+        }
+        input.onDelta?.(`Auth: Bearer ${tokHead}`);
+        input.onDelta?.(`${tokTail}\n`);
+        input.onDelta?.(`Gem: ${geminiHead}`);
+        input.onDelta?.(`${geminiTail}\n`);
+        return {
+          text: `done ${skFull} Bearer ${capturedSessionToken} ${geminiFull}`,
+          modelLabel: "mock",
+          durationMs: 4,
+          providerUsage: null,
+        };
+      },
+    };
+
+    const handle = await startCompareBridgeServer({
+      port: 0,
+      providers: [splitProvider],
+      secretValues: [skFull, geminiFull],
+    });
+    activeHandles.push(handle);
+    capturedSessionToken = handle.sessionToken;
+    const sessionTail = handle.sessionToken.slice(12);
+
+    const postLane = (targetPort: number, token: string, endpoint: string, runId: string) =>
+      rawHttpRequest({
+        port: targetPort,
+        method: "POST",
+        path: endpoint,
+        headers: {
+          host: `127.0.0.1:${targetPort}`,
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          threadId: `r2-split-${runId}`,
+          runId,
+          messages: [{ role: "user", content: "emit split secrets" }],
+        }),
+      });
+
+    for (const [endpoint, runId] of [
+      ["/ag-ui/raw", "raw-1"],
+      ["/ag-ui/pacehelm", "ph-1"],
+    ] as const) {
+      const res = await postLane(handle.port, handle.sessionToken, endpoint, runId);
+      expect(res.status).toBe(200);
+      expect(res.body).not.toContain(skPrefix);
+      expect(res.body).not.toContain(skTail);
+      expect(res.body).not.toContain(sessionTail);
+      expect(res.body).not.toContain(geminiTail);
+      expect(res.body).toContain("[REDACTED_KEY]");
+      expect(res.body).toContain("Bearer [REDACTED]");
+    }
+
+    const upstreamDetected = detectLocalProviders({
+      agUiUrl: "https://agent.example/ag-ui",
+      cliBinaryOverrides: { claude: null, codex: null },
+      fetchImpl: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              const enc = new TextEncoder();
+              controller.enqueue(
+                enc.encode(
+                  `data: ${JSON.stringify({ type: "TEXT_MESSAGE_CONTENT", messageId: "u1", delta: `Key: ${skPrefix}` })}\n\n`,
+                ),
+              );
+              controller.enqueue(
+                enc.encode(
+                  `data: ${JSON.stringify({ type: "TEXT_MESSAGE_CONTENT", messageId: "u1", delta: skTail })}\n\n`,
+                ),
+              );
+              controller.enqueue(
+                enc.encode(
+                  `data: ${JSON.stringify({ type: "RUN_FINISHED", threadId: "t1", runId: "up-1" })}\n\n`,
+                ),
+              );
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        ),
+    });
+    const upstreamHandle = await startCompareBridgeServer({
+      port: 0,
+      providers: upstreamDetected.adapters,
+      secretValues: [skFull],
+    });
+    activeHandles.push(upstreamHandle);
+
+    const upRes = await postLane(upstreamHandle.port, upstreamHandle.sessionToken, "/ag-ui/raw", "up-1");
+    expect(upRes.status).toBe(200);
+    expect(upRes.body).not.toContain(skPrefix);
+    expect(upRes.body).not.toContain(skTail);
+    expect(upRes.body).toContain("[REDACTED_KEY]");
   });
 });

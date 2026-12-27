@@ -169,7 +169,134 @@ export function redactBridgeSecrets(text: string, secrets: readonly string[]): s
   return out;
 }
 
-/** Creates a streaming redactor with a sliding holdback window to redact secrets split across chunks. */
+const STREAM_PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY-----/g;
+const STREAM_PEM_END_RE = /-----END [A-Z0-9 ]{0,48}PRIVATE KEY-----/g;
+const MIN_STREAM_HOLDBACK = 256;
+const MIN_STREAM_MAX_BUFFER = 64 * 1024;
+
+function isWhitespaceChar(code: number): boolean {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 12 ||
+    code === 11 ||
+    code === 0x3000
+  );
+}
+
+function isWordCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
+
+function endsWithBearerWord(text: string, endExclusive: number): boolean {
+  if (endExclusive < 6) return false;
+  const start = endExclusive - 6;
+  if (text.slice(start, endExclusive).toLowerCase() !== "bearer") return false;
+  if (start === 0) return true;
+  return !isWordCode(text.codePointAt(start - 1) ?? 0);
+}
+
+function hasOddDoubleQuotesOnLine(text: string, cut: number): boolean {
+  let quotes = 0;
+  for (let i = cut - 1; i >= 0; i -= 1) {
+    const code = text.codePointAt(i) ?? 0;
+    if (code === 10 || code === 13) break;
+    if (code === 34 && (i === 0 || (text.codePointAt(i - 1) ?? 0) !== 92)) {
+      quotes += 1;
+    }
+  }
+  return quotes % 2 === 1;
+}
+
+function straddlesLiteralSecret(
+  text: string,
+  cut: number,
+  secrets: readonly string[],
+): boolean {
+  for (const secret of secrets) {
+    if (typeof secret !== "string" || secret.length < 6) continue;
+    const searchStart = Math.max(0, cut - secret.length + 1);
+    const idx = text.indexOf(secret, searchStart);
+    if (idx !== -1 && idx < cut && idx + secret.length > cut) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function clampBeforeOpenPem(text: string, maxCut: number): number {
+  if (!text.includes("-----BEGIN ")) return maxCut;
+  const beginRe = new RegExp(STREAM_PEM_BEGIN_RE.source, "g");
+  const endRe = new RegExp(STREAM_PEM_END_RE.source, "g");
+  let match = beginRe.exec(text);
+  while (match !== null && match.index <= maxCut) {
+    endRe.lastIndex = match.index + match[0].length;
+    const endMatch = endRe.exec(text);
+    if (!endMatch || endMatch.index + endMatch[0].length > maxCut) {
+      return match.index;
+    }
+    beginRe.lastIndex = endMatch.index + endMatch[0].length;
+    match = beginRe.exec(text);
+  }
+  return maxCut;
+}
+
+function isSafeDelimiterCut(
+  text: string,
+  cut: number,
+  secrets: readonly string[],
+): boolean {
+  let prevEnd = cut;
+  while (prevEnd > 0 && isWhitespaceChar(text.codePointAt(prevEnd - 1) ?? 0)) {
+    prevEnd -= 1;
+  }
+  if (prevEnd > 0) {
+    const prevCode = text.codePointAt(prevEnd - 1) ?? 0;
+    if (prevCode === 61 || prevCode === 58 || endsWithBearerWord(text, prevEnd)) {
+      return false;
+    }
+  }
+  let nextStart = cut;
+  while (nextStart < text.length && isWhitespaceChar(text.codePointAt(nextStart) ?? 0)) {
+    nextStart += 1;
+  }
+  if (nextStart < text.length) {
+    const nextCode = text.codePointAt(nextStart) ?? 0;
+    if (nextCode === 61 || nextCode === 58) {
+      return false;
+    }
+  }
+  if (hasOddDoubleQuotesOnLine(text, cut)) return false;
+  return !straddlesLiteralSecret(text, cut, secrets);
+}
+
+function findSafeStreamCut(
+  text: string,
+  holdback: number,
+  maxBuffer: number,
+  secrets: readonly string[],
+): number {
+  if (text.length <= holdback) return 0;
+  const effectiveMaxCut = clampBeforeOpenPem(text, text.length - holdback);
+  for (let i = effectiveMaxCut - 1; i >= 0; i -= 1) {
+    if (isWhitespaceChar(text.codePointAt(i) ?? 0) && isSafeDelimiterCut(text, i + 1, secrets)) {
+      return i + 1;
+    }
+  }
+  if (text.length > maxBuffer && effectiveMaxCut > 0) {
+    return straddlesLiteralSecret(text, effectiveMaxCut, secrets) ? 0 : effectiveMaxCut;
+  }
+  return 0;
+}
+
+/** Creates a streaming redactor that buffers raw text and only redacts prefixes at safe delimiter boundaries. */
 export function createStreamingSecretRedactor(
   secrets: readonly string[],
   emit: (safeChunk: string) => void,
@@ -178,17 +305,20 @@ export function createStreamingSecretRedactor(
     (max, secret) => (typeof secret === "string" && secret.length > max ? secret.length : max),
     0,
   );
-  const holdback = Math.max(96, maxSecretLen + 8);
+  const holdback = Math.max(MIN_STREAM_HOLDBACK, maxSecretLen + 32);
+  const maxBuffer = Math.max(MIN_STREAM_MAX_BUFFER, holdback * 4);
   let pending = "";
 
   return {
     push(chunk: string) {
       if (!chunk) return;
-      pending = redactBridgeSecrets(`${pending}${chunk}`, secrets);
-      if (pending.length > holdback) {
-        const emitLen = pending.length - holdback;
-        emit(pending.slice(0, emitLen));
-        pending = pending.slice(emitLen);
+      pending += chunk;
+      const cut = findSafeStreamCut(pending, holdback, maxBuffer, secrets);
+      if (cut > 0) {
+        const prefix = pending.slice(0, cut);
+        pending = pending.slice(cut);
+        const safe = redactBridgeSecrets(prefix, secrets);
+        if (safe) emit(safe);
       }
     },
     flush() {
