@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { X, Check, ChevronDown, ChevronRight, GripHorizontal } from "lucide-react";
 import type {
@@ -169,6 +169,7 @@ export function FeatureEvalModal({
   const [pos, setPos] = useState<ModalPosition>(() => initialModalPosition());
 
   const panelRef = useRef<HTMLDivElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
   const contextMode: FeatureEvalContextMode = metadataOnly ? "metadata_only" : "full_redacted";
@@ -234,13 +235,18 @@ export function FeatureEvalModal({
     execution,
   ]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!panel) return;
+    const opener = panel.ownerDocument.activeElement;
+    panel.focus({ preventScroll: true });
+    return () => {
+      // The panel is non-modal. Leave focus alone if the user has moved back to the host.
+      if (panel.contains(panel.ownerDocument.activeElement) && opener instanceof HTMLElement && opener.isConnected) {
+        opener.focus({ preventScroll: true });
+      }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, []);
 
   const startDrag = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.pointerType === "mouse" && event.button !== 0) return;
@@ -288,6 +294,8 @@ export function FeatureEvalModal({
 
   const handleSubmit = async () => {
     if (submitting || submitted) return;
+    // The submit button becomes disabled and is replaced by a badge on success.
+    cancelRef.current?.focus({ preventScroll: true });
     setSubmitting(true);
     setError(null);
     const allowedTags = new Set(quickTagKeys);
@@ -319,6 +327,13 @@ export function FeatureEvalModal({
     <div
       ref={panelRef}
       role="dialog"
+      tabIndex={-1}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }}
       aria-modal="false"
       aria-label={tLifecycle("eval.title")}
       data-testid="feature-eval-modal"
@@ -454,6 +469,7 @@ export function FeatureEvalModal({
 
       <div className="mt-4 flex items-center justify-end gap-2">
         <button
+          ref={cancelRef}
           type="button"
           onClick={onClose}
           className="rounded-lg border border-hairline/50 px-3 py-1.5 text-[12px] text-ink-secondary hover:text-ink"

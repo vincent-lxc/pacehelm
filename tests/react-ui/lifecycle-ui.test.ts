@@ -399,6 +399,49 @@ describe("pacehelm react-ui", () => {
     expect(container.querySelector('[data-testid="feature-eval-trigger-session-lifecycle-message"]')).not.toBeNull();
   });
 
+  it.each([true, false])("scopes focus and Escape to the feedback dialog (hosted: %s)", async (hosted) => {
+    setFeatureEvalAssignments([
+      { featureKey: "session-lifecycle", enabled: true, evalMode: true, releaseVersion: "0.2.0-eval.2", config: {} },
+    ]);
+    const onKeyDown = vi.fn();
+    await act(async () => {
+      root.render(
+        createElement(
+          "div",
+          { onKeyDown },
+          createElement(FeatureEvalTrigger, { featureKey: "session-lifecycle", targetKind: "message", botId: "b1", threadId: "t1" }),
+          createElement("input"),
+          hosted && createElement(FeatureEvalModalHost),
+        ),
+      );
+    });
+
+    const trigger = container.querySelector("button")!;
+    const outside = container.querySelector("input")!;
+    trigger.focus();
+    await act(async () => trigger.click());
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // This is a non-modal panel. Escape in the host application must leave the draft alone.
+    outside.focus();
+    await act(async () => {
+      outside.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(dialog.isConnected).toBe(true);
+    expect(document.activeElement).toBe(outside);
+    expect(onKeyDown).toHaveBeenCalledOnce();
+
+    const comment = dialog.querySelector("textarea")!;
+    comment.focus();
+    await act(async () => {
+      comment.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(dialog.isConnected).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+    expect(onKeyDown).toHaveBeenCalledOnce();
+  });
+
   it("opens draggable portal modal, submits redacted feedback, triggers skip/undo, and renders awaiting_fix/stopped cards", async () => {
     setHarnessLocale("en");
     setFeatureEvalAssignments([
@@ -429,8 +472,10 @@ describe("pacehelm react-ui", () => {
     const tagBtn = document.body.querySelector('[data-testid="eval-tag-eval.tags.wrongClarify"]') as HTMLButtonElement;
     await act(async () => tagBtn.click());
     const submitBtn = document.body.querySelector('[data-testid="eval-submit"]') as HTMLButtonElement;
+    submitBtn.focus();
     await act(async () => submitBtn.click());
     expect(document.body.querySelector('[data-testid="eval-submitted-badge"]')).not.toBeNull();
+    expect(modal?.contains(document.activeElement)).toBe(true);
     resetFeatureEvalModalForTest();
 
     function MenuHarness() {
