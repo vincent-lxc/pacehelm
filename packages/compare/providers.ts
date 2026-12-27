@@ -13,6 +13,7 @@ import {
   MAX_CLI_STREAM_BYTES,
   MAX_UPSTREAM_RESPONSE_BYTES,
   redactBridgeSecrets,
+  trimTrailingSlashes,
   validateUpstreamAgUiUrl,
 } from "./security.ts";
 
@@ -204,7 +205,7 @@ function createOpenAiCompatibleAdapter(params: {
   fetchImpl: typeof fetch;
   secrets: readonly string[];
 }): CompareProviderAdapter {
-  const endpoint = `${params.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const endpoint = `${trimTrailingSlashes(params.baseUrl)}/chat/completions`;
   return {
     descriptor: {
       id: params.id,
@@ -419,6 +420,76 @@ function createGeminiAdapter(params: {
   };
 }
 
+interface UpstreamStreamState {
+  text: string;
+  providerUsage: CompareProviderUsage | null;
+  modelLabel: string;
+}
+
+function applyUpstreamAgUiEvents(
+  events: ReturnType<typeof parseAgUiSseChunk>["events"],
+  state: UpstreamStreamState,
+  onDelta: ProviderTurnInput["onDelta"],
+  secrets: readonly string[],
+): void {
+  for (const event of events) {
+    if (event.type === "TEXT_MESSAGE_CONTENT") {
+      state.text += event.delta;
+      onDelta?.(event.delta);
+    } else if (event.type === "STATE_SNAPSHOT") {
+      const snapUsage = event.snapshot.providerUsage as Record<string, unknown> | undefined;
+      if (snapUsage) {
+        const maybeUsage = normalizeUsage(snapUsage);
+        if (maybeUsage) state.providerUsage = maybeUsage;
+      }
+      if (typeof event.snapshot.modelLabel === "string" && event.snapshot.modelLabel.length > 0) {
+        state.modelLabel = event.snapshot.modelLabel;
+      }
+    } else if (event.type === "RUN_ERROR") {
+      throw new Error(redactBridgeSecrets(event.message, secrets));
+    }
+  }
+}
+
+async function consumeAgUiSseStream(
+  body: ReadableStream<Uint8Array>,
+  onDelta: ProviderTurnInput["onDelta"],
+  secrets: readonly string[],
+  defaultModel: string,
+): Promise<UpstreamStreamState> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let totalBytes = 0;
+  const state: UpstreamStreamState = {
+    text: "",
+    providerUsage: null,
+    modelLabel: defaultModel,
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    totalBytes += value.byteLength;
+    if (totalBytes > MAX_UPSTREAM_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`AG-UI upstream exceeded ${MAX_UPSTREAM_RESPONSE_BYTES} byte limit.`);
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const parsed = parseAgUiSseChunk(buffer);
+    buffer = parsed.rest;
+    applyUpstreamAgUiEvents(parsed.events, state, onDelta, secrets);
+  }
+
+  const tail = decoder.decode();
+  if (tail) buffer += tail;
+  if (buffer.trim().length > 0) {
+    const finalParsed = parseAgUiSseChunk(`${buffer}\n\n`);
+    applyUpstreamAgUiEvents(finalParsed.events, state, onDelta, secrets);
+  }
+  return state;
+}
+
 function createAgUiUpstreamAdapter(params: {
   endpointUrl: string;
   fetchImpl: typeof fetch;
@@ -460,48 +531,17 @@ function createAgUiUpstreamAdapter(params: {
       if (!response.body) {
         throw new Error("AG-UI upstream returned an empty response body.");
       }
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let totalBytes = 0;
-      let text = "";
-      let providerUsage: CompareProviderUsage | null = null;
-      let modelLabel = validated.host;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        totalBytes += value.byteLength;
-        if (totalBytes > MAX_UPSTREAM_RESPONSE_BYTES) {
-          await reader.cancel().catch(() => {});
-          throw new Error(`AG-UI upstream exceeded ${MAX_UPSTREAM_RESPONSE_BYTES} byte limit.`);
-        }
-        buffer += decoder.decode(value, { stream: true });
-        const parsed = parseAgUiSseChunk(buffer);
-        buffer = parsed.rest;
-        for (const event of parsed.events) {
-          if (event.type === "TEXT_MESSAGE_CONTENT") {
-            text += event.delta;
-            input.onDelta?.(event.delta);
-          } else if (event.type === "STATE_SNAPSHOT") {
-            const snapUsage = event.snapshot.providerUsage as Record<string, unknown> | undefined;
-            if (snapUsage) {
-              const maybeUsage = normalizeUsage(snapUsage);
-              if (maybeUsage) providerUsage = maybeUsage;
-            }
-            if (typeof event.snapshot.modelLabel === "string" && event.snapshot.modelLabel.length > 0) {
-              modelLabel = event.snapshot.modelLabel;
-            }
-          } else if (event.type === "RUN_ERROR") {
-            throw new Error(redactBridgeSecrets(event.message, params.secrets));
-          }
-        }
-      }
+      const state = await consumeAgUiSseStream(
+        response.body,
+        input.onDelta,
+        params.secrets,
+        validated.host,
+      );
       return {
-        text,
-        modelLabel,
+        text: state.text,
+        modelLabel: state.modelLabel,
         durationMs: Date.now() - started,
-        providerUsage,
+        providerUsage: state.providerUsage,
       };
     },
   };
@@ -515,6 +555,15 @@ export interface RunCliSubprocessOptions {
   signal: AbortSignal;
   secrets?: readonly string[];
   maxStreamBytes?: number;
+  killGraceMs?: number;
+}
+
+function safeRemoveDir(dirPath: string): void {
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true });
+  } catch {
+    // Ignore cleanup errors on already-removed temp directories.
+  }
 }
 
 /**
@@ -522,13 +571,19 @@ export interface RunCliSubprocessOptions {
  * explicit timeout termination (SIGTERM -> SIGKILL), and bounded stdout/stderr buffers.
  */
 export async function runCliSubprocess(options: RunCliSubprocessOptions): Promise<string> {
+  if (options.signal.aborted) {
+    throw new Error("CLI execution aborted.");
+  }
+
   const maxBytes = options.maxStreamBytes ?? MAX_CLI_STREAM_BYTES;
   const secrets = options.secrets ?? [];
+  const killGraceMs = options.killGraceMs ?? 2_000;
   const tempCwd = fs.mkdtempSync(path.join(os.tmpdir(), "pacehelm-compare-cli-"));
 
   try {
     return await new Promise<string>((resolve, reject) => {
       let settled = false;
+      let terminating = false;
       let stdoutBytes = 0;
       let stderrBytes = 0;
       const stdoutChunks: Buffer[] = [];
@@ -543,33 +598,46 @@ export async function runCliSubprocess(options: RunCliSubprocessOptions): Promis
         stdio: ["ignore", "pipe", "pipe"],
       });
 
-      const cleanupTimers = () => {
-        if (killTimer) clearTimeout(killTimer);
-        if (timeoutTimer) clearTimeout(timeoutTimer);
+      const clearKillTimer = () => {
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+      };
+
+      const cleanupPendingTimers = () => {
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
         options.signal.removeEventListener("abort", onAbort);
       };
 
       const finishReject = (err: Error) => {
         if (settled) return;
         settled = true;
-        cleanupTimers();
+        cleanupPendingTimers();
         reject(err);
       };
 
       const terminateChild = (reason: string) => {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // Process may have already exited.
-        }
-        killTimer = setTimeout(() => {
+        if (!terminating) {
+          terminating = true;
           try {
-            child.kill("SIGKILL");
+            child.kill("SIGTERM");
           } catch {
             // Process may have already exited.
           }
-        }, 2_000);
-        killTimer.unref?.();
+          killTimer = setTimeout(() => {
+            killTimer = null;
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Process may have already exited.
+            }
+          }, killGraceMs);
+          killTimer.unref?.();
+        }
         finishReject(new Error(redactBridgeSecrets(reason, secrets)));
       };
 
@@ -588,36 +656,43 @@ export async function runCliSubprocess(options: RunCliSubprocessOptions): Promis
       }, options.timeoutMs);
       timeoutTimer.unref?.();
 
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdoutBytes += chunk.byteLength;
-        if (stdoutBytes > maxBytes) {
-          terminateChild(`CLI stdout exceeded ${maxBytes} byte limit.`);
-          return;
+      const onStreamChunk = (chunks: Buffer[], isStdout: boolean) => (chunk: Buffer) => {
+        if (isStdout) {
+          stdoutBytes += chunk.byteLength;
+          if (stdoutBytes > maxBytes) {
+            terminateChild(`CLI stdout exceeded ${maxBytes} byte limit.`);
+            return;
+          }
+        } else {
+          stderrBytes += chunk.byteLength;
+          if (stderrBytes > maxBytes) {
+            terminateChild(`CLI stderr exceeded ${maxBytes} byte limit.`);
+            return;
+          }
         }
-        stdoutChunks.push(chunk);
-      });
+        chunks.push(chunk);
+      };
 
-      child.stderr?.on("data", (chunk: Buffer) => {
-        stderrBytes += chunk.byteLength;
-        if (stderrBytes > maxBytes) {
-          terminateChild(`CLI stderr exceeded ${maxBytes} byte limit.`);
-          return;
-        }
-        stderrChunks.push(chunk);
-      });
+      child.stdout?.on("data", onStreamChunk(stdoutChunks, true));
+      child.stderr?.on("data", onStreamChunk(stderrChunks, false));
+
+      child.once("exit", clearKillTimer);
 
       child.on("error", (err) => {
+        clearKillTimer();
         finishReject(new Error(redactBridgeSecrets(`CLI launch failed: ${err.message}`, secrets)));
       });
 
       child.on("close", (code, sig) => {
+        clearKillTimer();
+        safeRemoveDir(tempCwd);
         if (settled) return;
         settled = true;
-        cleanupTimers();
+        cleanupPendingTimers();
         const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
         const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
         if (code === 0) {
-          resolve(stdoutText);
+          resolve(redactBridgeSecrets(stdoutText, secrets));
           return;
         }
         const detail = stderrText || stdoutText || `exit code ${code ?? sig ?? "unknown"}`;
@@ -625,7 +700,7 @@ export async function runCliSubprocess(options: RunCliSubprocessOptions): Promis
       });
     });
   } finally {
-    fs.rmSync(tempCwd, { recursive: true, force: true });
+    safeRemoveDir(tempCwd);
   }
 }
 
@@ -670,6 +745,188 @@ function createCliAdapter(params: {
   };
 }
 
+function trackOptionalSecret(
+  value: string | undefined,
+  secretValues: string[],
+): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  secretValues.push(trimmed);
+  return trimmed;
+}
+
+function registerApiAdapters(params: {
+  env: NodeJS.ProcessEnv;
+  fetchImpl: typeof fetch;
+  secretValues: string[];
+  adapters: CompareProviderAdapter[];
+}): void {
+  const { env, fetchImpl, secretValues, adapters } = params;
+  const openaiKey = trackOptionalSecret(env.OPENAI_API_KEY, secretValues);
+  if (openaiKey) {
+    const rawOpenAiBase = env.OPENAI_BASE_URL?.trim();
+    const baseUrl = rawOpenAiBase
+      ? validateUpstreamAgUiUrl(rawOpenAiBase).toString()
+      : "https://api.openai.com/v1";
+    const model = env.OPENAI_MODEL ?? "gpt-4.1-mini";
+    adapters.push(
+      createOpenAiCompatibleAdapter({
+        id: "openai",
+        label: "OpenAI API",
+        kind: "openai-compatible",
+        baseUrl,
+        apiKey: openaiKey,
+        defaultModel: model,
+        models: [model],
+        fetchImpl,
+        secrets: secretValues,
+      }),
+    );
+  }
+
+  const anthropicKey = trackOptionalSecret(env.ANTHROPIC_API_KEY, secretValues);
+  if (anthropicKey) {
+    adapters.push(
+      createAnthropicAdapter({
+        apiKey: anthropicKey,
+        defaultModel: env.ANTHROPIC_MODEL ?? "claude-sonnet-4-20250514",
+        fetchImpl,
+        secrets: secretValues,
+      }),
+    );
+  }
+
+  const geminiKey = trackOptionalSecret(env.GEMINI_API_KEY ?? env.GOOGLE_API_KEY, secretValues);
+  if (geminiKey) {
+    adapters.push(
+      createGeminiAdapter({
+        apiKey: geminiKey,
+        defaultModel: env.GEMINI_MODEL ?? "gemini-2.5-flash",
+        fetchImpl,
+        secrets: secretValues,
+      }),
+    );
+  }
+
+  const openRouterKey = trackOptionalSecret(env.OPENROUTER_API_KEY, secretValues);
+  if (openRouterKey) {
+    const model = env.OPENROUTER_MODEL ?? "openai/gpt-4.1-mini";
+    adapters.push(
+      createOpenAiCompatibleAdapter({
+        id: "openrouter",
+        label: "OpenRouter API",
+        kind: "openai-compatible",
+        baseUrl: "https://openrouter.ai/api/v1",
+        apiKey: openRouterKey,
+        defaultModel: model,
+        models: [model],
+        fetchImpl,
+        secrets: secretValues,
+      }),
+    );
+  }
+
+  const compatBaseUrl = env.OPENAI_COMPAT_BASE_URL?.trim();
+  const compatKey = trackOptionalSecret(env.OPENAI_COMPAT_API_KEY, secretValues);
+  if (compatBaseUrl && compatKey) {
+    const validated = validateUpstreamAgUiUrl(compatBaseUrl);
+    const model = env.OPENAI_COMPAT_MODEL ?? "default";
+    adapters.push(
+      createOpenAiCompatibleAdapter({
+        id: "openai-compatible",
+        label: `OpenAI-compatible (${validated.host})`,
+        kind: "openai-compatible",
+        baseUrl: validated.toString(),
+        apiKey: compatKey,
+        defaultModel: model,
+        models: [model],
+        fetchImpl,
+        secrets: secretValues,
+      }),
+    );
+  }
+}
+
+function registerOllamaAdapter(params: {
+  ollamaUrl?: string;
+  env: NodeJS.ProcessEnv;
+  fetchImpl: typeof fetch;
+  secretValues: string[];
+  adapters: CompareProviderAdapter[];
+}): void {
+  const { ollamaUrl, env, fetchImpl, secretValues, adapters } = params;
+  if (!ollamaUrl && !env.OLLAMA_HOST) return;
+  const rawOllama = ollamaUrl ?? env.OLLAMA_HOST ?? DEFAULT_OLLAMA_URL;
+  const validatedOllama = validateUpstreamAgUiUrl(
+    rawOllama.includes("://") ? rawOllama : `http://${rawOllama}`,
+  );
+  const model = env.OLLAMA_MODEL ?? "llama3.2";
+  adapters.push(
+    createOpenAiCompatibleAdapter({
+      id: "ollama",
+      label: "Ollama (local)",
+      kind: "ollama",
+      baseUrl: `${validatedOllama.origin}/v1`,
+      defaultModel: model,
+      models: [model],
+      fetchImpl,
+      secrets: secretValues,
+    }),
+  );
+}
+
+function resolveCliBinary(
+  overrides: DetectLocalProvidersOptions["cliBinaryOverrides"],
+  key: "claude" | "codex",
+  pathVar: string | undefined,
+): string | null {
+  if (overrides && key in overrides) {
+    return overrides[key] ?? null;
+  }
+  return findExecutableOnPath(key, pathVar);
+}
+
+function registerCliAdapters(params: {
+  options: DetectLocalProvidersOptions;
+  env: NodeJS.ProcessEnv;
+  cliTimeoutMs: number;
+  secretValues: string[];
+  adapters: CompareProviderAdapter[];
+}): void {
+  const { options, env, cliTimeoutMs, secretValues, adapters } = params;
+  const claudeBin = resolveCliBinary(options.cliBinaryOverrides, "claude", env.PATH);
+  if (claudeBin) {
+    adapters.push(
+      createCliAdapter({
+        id: "claude-cli",
+        label: "Claude CLI (read-only)",
+        binaryPath: claudeBin,
+        sourceEnv: env,
+        authEnvKeys: ["ANTHROPIC_API_KEY"],
+        buildArgs: (prompt) => ["-p", "--output-format", "text", "--permission-mode", "plan", "--", prompt],
+        timeoutMs: cliTimeoutMs,
+        secrets: secretValues,
+      }),
+    );
+  }
+
+  const codexBin = resolveCliBinary(options.cliBinaryOverrides, "codex", env.PATH);
+  if (codexBin) {
+    adapters.push(
+      createCliAdapter({
+        id: "codex-cli",
+        label: "Codex CLI (read-only)",
+        binaryPath: codexBin,
+        sourceEnv: env,
+        authEnvKeys: ["OPENAI_API_KEY"],
+        buildArgs: (prompt) => ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--", prompt],
+        timeoutMs: cliTimeoutMs,
+        secrets: secretValues,
+      }),
+    );
+  }
+}
+
 /**
  * Discovers locally configured providers without exposing secret values in descriptors.
  */
@@ -682,14 +939,6 @@ export function detectLocalProviders(
   const secretValues: string[] = [];
   const adapters: CompareProviderAdapter[] = [];
 
-  const trackSecret = (value: string | undefined): string | undefined => {
-    if (value && value.trim().length > 0) {
-      secretValues.push(value.trim());
-      return value.trim();
-    }
-    return undefined;
-  };
-
   if (options.agUiUrl) {
     adapters.push(
       createAgUiUpstreamAdapter({
@@ -700,139 +949,9 @@ export function detectLocalProviders(
     );
   }
 
-  const openaiKey = trackSecret(env.OPENAI_API_KEY);
-  if (openaiKey) {
-    adapters.push(
-      createOpenAiCompatibleAdapter({
-        id: "openai",
-        label: "OpenAI API",
-        kind: "openai-compatible",
-        baseUrl: env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
-        apiKey: openaiKey,
-        defaultModel: env.OPENAI_MODEL ?? "gpt-4.1-mini",
-        models: [env.OPENAI_MODEL ?? "gpt-4.1-mini"],
-        fetchImpl,
-        secrets: secretValues,
-      }),
-    );
-  }
-
-  const anthropicKey = trackSecret(env.ANTHROPIC_API_KEY);
-  if (anthropicKey) {
-    adapters.push(
-      createAnthropicAdapter({
-        apiKey: anthropicKey,
-        defaultModel: env.ANTHROPIC_MODEL ?? "claude-sonnet-4-20250514",
-        fetchImpl,
-        secrets: secretValues,
-      }),
-    );
-  }
-
-  const geminiKey = trackSecret(env.GEMINI_API_KEY ?? env.GOOGLE_API_KEY);
-  if (geminiKey) {
-    adapters.push(
-      createGeminiAdapter({
-        apiKey: geminiKey,
-        defaultModel: env.GEMINI_MODEL ?? "gemini-2.5-flash",
-        fetchImpl,
-        secrets: secretValues,
-      }),
-    );
-  }
-
-  const openRouterKey = trackSecret(env.OPENROUTER_API_KEY);
-  if (openRouterKey) {
-    adapters.push(
-      createOpenAiCompatibleAdapter({
-        id: "openrouter",
-        label: "OpenRouter API",
-        kind: "openai-compatible",
-        baseUrl: "https://openrouter.ai/api/v1",
-        apiKey: openRouterKey,
-        defaultModel: env.OPENROUTER_MODEL ?? "openai/gpt-4.1-mini",
-        models: [env.OPENROUTER_MODEL ?? "openai/gpt-4.1-mini"],
-        fetchImpl,
-        secrets: secretValues,
-      }),
-    );
-  }
-
-  const compatBaseUrl = env.OPENAI_COMPAT_BASE_URL?.trim();
-  const compatKey = trackSecret(env.OPENAI_COMPAT_API_KEY);
-  if (compatBaseUrl && compatKey) {
-    const validated = validateUpstreamAgUiUrl(compatBaseUrl);
-    adapters.push(
-      createOpenAiCompatibleAdapter({
-        id: "openai-compatible",
-        label: `OpenAI-compatible (${validated.host})`,
-        kind: "openai-compatible",
-        baseUrl: validated.toString(),
-        apiKey: compatKey,
-        defaultModel: env.OPENAI_COMPAT_MODEL ?? "default",
-        models: [env.OPENAI_COMPAT_MODEL ?? "default"],
-        fetchImpl,
-        secrets: secretValues,
-      }),
-    );
-  }
-
-  if (options.ollamaUrl || env.OLLAMA_HOST) {
-    const rawOllama = options.ollamaUrl ?? env.OLLAMA_HOST ?? DEFAULT_OLLAMA_URL;
-    const validatedOllama = validateUpstreamAgUiUrl(
-      rawOllama.includes("://") ? rawOllama : `http://${rawOllama}`,
-    );
-    adapters.push(
-      createOpenAiCompatibleAdapter({
-        id: "ollama",
-        label: "Ollama (local)",
-        kind: "ollama",
-        baseUrl: `${validatedOllama.origin}/v1`,
-        defaultModel: env.OLLAMA_MODEL ?? "llama3.2",
-        models: [env.OLLAMA_MODEL ?? "llama3.2"],
-        fetchImpl,
-        secrets: secretValues,
-      }),
-    );
-  }
-
-  const claudeBin =
-    options.cliBinaryOverrides && "claude" in options.cliBinaryOverrides
-      ? options.cliBinaryOverrides.claude ?? null
-      : findExecutableOnPath("claude", env.PATH);
-  if (claudeBin) {
-    adapters.push(
-      createCliAdapter({
-        id: "claude-cli",
-        label: "Claude CLI (read-only)",
-        binaryPath: claudeBin,
-        sourceEnv: env,
-        authEnvKeys: ["ANTHROPIC_API_KEY"],
-        buildArgs: (prompt) => ["-p", "--output-format", "text", "--permission-mode", "plan", prompt],
-        timeoutMs: cliTimeoutMs,
-        secrets: secretValues,
-      }),
-    );
-  }
-
-  const codexBin =
-    options.cliBinaryOverrides && "codex" in options.cliBinaryOverrides
-      ? options.cliBinaryOverrides.codex ?? null
-      : findExecutableOnPath("codex", env.PATH);
-  if (codexBin) {
-    adapters.push(
-      createCliAdapter({
-        id: "codex-cli",
-        label: "Codex CLI (read-only)",
-        binaryPath: codexBin,
-        sourceEnv: env,
-        authEnvKeys: ["OPENAI_API_KEY"],
-        buildArgs: (prompt) => ["exec", "--sandbox", "read-only", "--skip-git-repo-check", prompt],
-        timeoutMs: cliTimeoutMs,
-        secrets: secretValues,
-      }),
-    );
-  }
+  registerApiAdapters({ env, fetchImpl, secretValues, adapters });
+  registerOllamaAdapter({ ollamaUrl: options.ollamaUrl, env, fetchImpl, secretValues, adapters });
+  registerCliAdapters({ options, env, cliTimeoutMs, secretValues, adapters });
 
   return {
     adapters,

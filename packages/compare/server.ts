@@ -149,6 +149,24 @@ function sendLocalUiAsset(
   res.end(body);
 }
 
+function parseRequestUrl(rawUrl: string | undefined, port: number): URL | null {
+  try {
+    return new URL(rawUrl ?? "/", `http://127.0.0.1:${port}`);
+  } catch {
+    return null;
+  }
+}
+
+function isLocalAssetPath(pathname: string): boolean {
+  return (
+    pathname === "/pair" ||
+    pathname === "/ui" ||
+    pathname === "/ui/" ||
+    pathname === "/ui/compare.css" ||
+    pathname === "/ui/compare.js"
+  );
+}
+
 function pickProvider(
   adapters: readonly CompareProviderAdapter[],
   providerId: string | undefined,
@@ -180,7 +198,15 @@ export async function startCompareBridgeServer(
   let allowedOrigins: Set<string> = new Set();
 
   const server = http.createServer((req, res) => {
-    void handleRequest(req, res);
+    void handleRequest(req, res).catch(() => {
+      if (!res.headersSent) {
+        writeJson(res, 500, { error: "Internal bridge error." });
+        return;
+      }
+      if (!res.writableEnded) {
+        res.end();
+      }
+    });
   });
 
   async function handleAuthenticatedSse(
@@ -259,6 +285,135 @@ export async function startCompareBridgeServer(
     }
   }
 
+  function handleOptionsRequest(
+    res: http.ServerResponse,
+    pathname: string,
+    corsHeaders: Record<string, string>,
+  ): void {
+    if (isLocalAssetPath(pathname) || Object.keys(corsHeaders).length === 0) {
+      res.writeHead(403, { "x-content-type-options": "nosniff" });
+      res.end();
+      return;
+    }
+    res.writeHead(204, { ...corsHeaders, "x-content-type-options": "nosniff" });
+    res.end();
+  }
+
+  function tryHandleLocalAssetRoute(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: string,
+  ): boolean {
+    if (pathname === "/pair") {
+      sendPairPage(req, res, activePort, sessionToken, options.publicBaseUrl);
+      return true;
+    }
+    if (pathname === "/ui" || pathname === "/ui/") {
+      sendLocalUiAsset(res, "text/html; charset=utf-8", renderLocalUiHtml());
+      return true;
+    }
+    if (pathname === "/ui/compare.css") {
+      sendLocalUiAsset(res, "text/css; charset=utf-8", LOCAL_UI_CSS);
+      return true;
+    }
+    if (pathname === "/ui/compare.js") {
+      sendLocalUiAsset(res, "application/javascript; charset=utf-8", LOCAL_UI_JS);
+      return true;
+    }
+    return false;
+  }
+
+  function handleHealthRoute(
+    res: http.ServerResponse,
+    origin: string | undefined,
+    corsHeaders: Record<string, string>,
+  ): void {
+    if (!isAllowedRequestOrigin(origin, allowedOrigins)) {
+      writeJson(res, 403, { error: "Origin not allowed." });
+      return;
+    }
+    writeJson(
+      res,
+      200,
+      {
+        ok: true,
+        contractVersion: AG_UI_COMPARE_CONTRACT_VERSION,
+        packageVersion: "0.3.2",
+        providers: detected.descriptors,
+        replayScenarios: COMPARE_REPLAY_SCENARIOS,
+      },
+      corsHeaders,
+    );
+  }
+
+  async function handleThreadActionRoute(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: "/ag-ui/undo" | "/ag-ui/reset",
+    corsHeaders: Record<string, string>,
+  ): Promise<void> {
+    let body: unknown;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        writeJson(res, 413, { error: err.message }, corsHeaders);
+        return;
+      }
+      writeJson(res, 400, { error: "Invalid JSON request body." }, corsHeaders);
+      return;
+    }
+    const parsed = ThreadActionSchema.safeParse(body);
+    if (!parsed.success) {
+      writeJson(res, 400, { error: "Invalid threadId." }, corsHeaders);
+      return;
+    }
+    if (pathname === "/ag-ui/undo") {
+      const result = await runner.undoAutoFresh(parsed.data.threadId);
+      writeJson(res, 200, result, corsHeaders);
+      return;
+    }
+    runner.resetThread(parsed.data.threadId);
+    writeJson(res, 200, { ok: true }, corsHeaders);
+  }
+
+  async function handleAgUiPostRoute(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: string,
+    origin: string | undefined,
+    corsHeaders: Record<string, string>,
+  ): Promise<boolean> {
+    if (!isAllowedRequestOrigin(origin, allowedOrigins)) {
+      writeJson(res, 403, { error: "Origin not allowed." });
+      return true;
+    }
+    const token = extractBearerToken(
+      typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+    );
+    if (!token || !timingSafeTokenEqual(token, sessionToken)) {
+      writeJson(res, 401, { error: "Unauthorized." }, corsHeaders);
+      return true;
+    }
+    if (pathname === "/ag-ui/run") {
+      await handleAuthenticatedSse(req, res, undefined, corsHeaders);
+      return true;
+    }
+    if (pathname === "/ag-ui/raw") {
+      await handleAuthenticatedSse(req, res, "raw", corsHeaders);
+      return true;
+    }
+    if (pathname === "/ag-ui/pacehelm") {
+      await handleAuthenticatedSse(req, res, "pacehelm", corsHeaders);
+      return true;
+    }
+    if (pathname === "/ag-ui/undo" || pathname === "/ag-ui/reset") {
+      await handleThreadActionRoute(req, res, pathname, corsHeaders);
+      return true;
+    }
+    return false;
+  }
+
   async function handleRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -268,7 +423,12 @@ export async function startCompareBridgeServer(
       return;
     }
 
-    const url = new URL(req.url ?? "/", `http://127.0.0.1:${activePort}`);
+    const url = parseRequestUrl(req.url, activePort);
+    if (!url) {
+      writeJson(res, 400, { error: "Invalid request URL." });
+      return;
+    }
+
     const method = (req.method ?? "GET").toUpperCase();
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
     const requestPna =
@@ -276,106 +436,23 @@ export async function startCompareBridgeServer(
     const corsHeaders = buildCorsHeaders(origin, requestPna, allowedOrigins);
 
     if (method === "OPTIONS") {
-      if (!origin || !allowedOrigins.has(origin)) {
-        res.writeHead(403, { "x-content-type-options": "nosniff" });
-        res.end();
-        return;
-      }
-      res.writeHead(204, { ...corsHeaders, "x-content-type-options": "nosniff" });
-      res.end();
+      handleOptionsRequest(res, url.pathname, corsHeaders);
       return;
     }
-
-    if (method === "GET" && url.pathname === "/pair") {
-      sendPairPage(req, res, activePort, sessionToken, options.publicBaseUrl);
+    if (method === "GET" && tryHandleLocalAssetRoute(req, res, url.pathname)) {
       return;
     }
-    if (method === "GET" && (url.pathname === "/ui" || url.pathname === "/ui/")) {
-      sendLocalUiAsset(res, "text/html; charset=utf-8", renderLocalUiHtml());
-      return;
-    }
-    if (method === "GET" && url.pathname === "/ui/compare.css") {
-      sendLocalUiAsset(res, "text/css; charset=utf-8", LOCAL_UI_CSS);
-      return;
-    }
-    if (method === "GET" && url.pathname === "/ui/compare.js") {
-      sendLocalUiAsset(res, "application/javascript; charset=utf-8", LOCAL_UI_JS);
-      return;
-    }
-
     if (method === "GET" && url.pathname === "/health") {
-      if (!isAllowedRequestOrigin(origin, allowedOrigins)) {
-        writeJson(res, 403, { error: "Origin not allowed." });
-        return;
-      }
-      writeJson(
-        res,
-        200,
-        {
-          ok: true,
-          contractVersion: AG_UI_COMPARE_CONTRACT_VERSION,
-          packageVersion: "0.3.2",
-          providers: detected.descriptors,
-          replayScenarios: COMPARE_REPLAY_SCENARIOS,
-        },
-        corsHeaders,
-      );
+      handleHealthRoute(res, origin, corsHeaders);
       return;
     }
-
-    if (method === "POST" && url.pathname.startsWith("/ag-ui/")) {
-      if (!isAllowedRequestOrigin(origin, allowedOrigins)) {
-        writeJson(res, 403, { error: "Origin not allowed." });
-        return;
-      }
-      const token = extractBearerToken(
-        typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
-      );
-      if (!token || !timingSafeTokenEqual(token, sessionToken)) {
-        writeJson(res, 401, { error: "Unauthorized." }, corsHeaders);
-        return;
-      }
-
-      if (url.pathname === "/ag-ui/run") {
-        await handleAuthenticatedSse(req, res, undefined, corsHeaders);
-        return;
-      }
-      if (url.pathname === "/ag-ui/raw") {
-        await handleAuthenticatedSse(req, res, "raw", corsHeaders);
-        return;
-      }
-      if (url.pathname === "/ag-ui/pacehelm") {
-        await handleAuthenticatedSse(req, res, "pacehelm", corsHeaders);
-        return;
-      }
-      if (url.pathname === "/ag-ui/undo" || url.pathname === "/ag-ui/reset") {
-        let body: unknown;
-        try {
-          body = await readJsonBody(req);
-        } catch (err) {
-          if (err instanceof PayloadTooLargeError) {
-            writeJson(res, 413, { error: err.message }, corsHeaders);
-            return;
-          }
-          writeJson(res, 400, { error: "Invalid JSON request body." }, corsHeaders);
-          return;
-        }
-        const parsed = ThreadActionSchema.safeParse(body);
-        if (!parsed.success) {
-          writeJson(res, 400, { error: "Invalid threadId." }, corsHeaders);
-          return;
-        }
-        if (url.pathname === "/ag-ui/undo") {
-          const result = await runner.undoAutoFresh(parsed.data.threadId);
-          writeJson(res, 200, result, corsHeaders);
-          return;
-        }
-        runner.resetThread(parsed.data.threadId);
-        writeJson(res, 200, { ok: true }, corsHeaders);
-        return;
-      }
+    if (
+      method === "POST" &&
+      url.pathname.startsWith("/ag-ui/") &&
+      (await handleAgUiPostRoute(req, res, url.pathname, origin, corsHeaders))
+    ) {
+      return;
     }
-
     writeJson(res, 404, { error: "Not Found" }, corsHeaders);
   }
 

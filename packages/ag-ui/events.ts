@@ -246,7 +246,8 @@ function applySinglePatchOp(root: Record<string, unknown>, op: JsonPatchOp): voi
       current = next;
     }
   }
-  const leaf = segments[segments.length - 1];
+  const leaf = segments.at(-1);
+  if (!leaf) return;
   if (op.op === "remove") {
     delete current[leaf];
   } else {

@@ -97,17 +97,40 @@ export function buildAllowedOrigins(
   return origins;
 }
 
+/** Strips trailing ASCII forward slashes in O(n) time without backtracking regexes. */
+export function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function resolveCanonicalAllowedOrigin(
+  origin: string | undefined,
+  allowedOrigins: ReadonlySet<string>,
+): string | null {
+  if (!origin) return null;
+  for (const candidate of allowedOrigins) {
+    if (candidate === origin) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 /** Builds CORS and conditional Private Network Access headers only for allowlisted origins. */
 export function buildCorsHeaders(
   origin: string | undefined,
   requestPna: boolean,
   allowedOrigins: ReadonlySet<string>,
 ): Record<string, string> {
-  if (!origin || !allowedOrigins.has(origin)) {
+  const matchedOrigin = resolveCanonicalAllowedOrigin(origin, allowedOrigins);
+  if (!matchedOrigin) {
     return {};
   }
   const headers: Record<string, string> = {
-    "access-control-allow-origin": origin,
+    "access-control-allow-origin": matchedOrigin,
     vary: "Origin, Access-Control-Request-Private-Network",
     "access-control-allow-methods": "GET, POST, OPTIONS",
     "access-control-allow-headers": "Authorization, Content-Type, Accept",
@@ -124,7 +147,7 @@ export function validateUpstreamAgUiUrl(rawUrl: string): URL {
   try {
     parsed = new URL(rawUrl.trim());
   } catch {
-    throw new Error(`Invalid upstream AG-UI URL: "${rawUrl}".`);
+    throw new Error("Invalid upstream URL syntax.");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Upstream AG-UI URL must use http: or https:, got "${parsed.protocol}".`);
@@ -144,6 +167,37 @@ export function redactBridgeSecrets(text: string, secrets: readonly string[]): s
     }
   }
   return out;
+}
+
+/** Creates a streaming redactor with a sliding holdback window to redact secrets split across chunks. */
+export function createStreamingSecretRedactor(
+  secrets: readonly string[],
+  emit: (safeChunk: string) => void,
+): { push: (chunk: string) => void; flush: () => void } {
+  const maxSecretLen = secrets.reduce(
+    (max, secret) => (typeof secret === "string" && secret.length > max ? secret.length : max),
+    0,
+  );
+  const holdback = Math.max(96, maxSecretLen + 8);
+  let pending = "";
+
+  return {
+    push(chunk: string) {
+      if (!chunk) return;
+      pending = redactBridgeSecrets(`${pending}${chunk}`, secrets);
+      if (pending.length > holdback) {
+        const emitLen = pending.length - holdback;
+        emit(pending.slice(0, emitLen));
+        pending = pending.slice(emitLen);
+      }
+    },
+    flush() {
+      if (!pending) return;
+      const safe = redactBridgeSecrets(pending, secrets);
+      pending = "";
+      if (safe) emit(safe);
+    },
+  };
 }
 
 /** Escapes text for safe embedding inside HTML elements or double-quoted attributes. */

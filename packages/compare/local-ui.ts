@@ -1,11 +1,11 @@
-import { DEFAULT_ALLOWED_ORIGIN, escapeHtml } from "./security.ts";
+import { DEFAULT_ALLOWED_ORIGIN, escapeHtml, trimTrailingSlashes } from "./security.ts";
 
 export function renderPairPageHtml(params: {
   port: number;
   sessionToken: string;
   publicBaseUrl?: string;
 }): string {
-  const baseUrl = (params.publicBaseUrl ?? DEFAULT_ALLOWED_ORIGIN).replace(/\/+$/, "");
+  const baseUrl = trimTrailingSlashes(params.publicBaseUrl ?? DEFAULT_ALLOWED_ORIGIN);
   const bridgeUrl = `http://127.0.0.1:${params.port}`;
   const hashPayload = `bridge=${encodeURIComponent(bridgeUrl)}&token=${encodeURIComponent(params.sessionToken)}`;
   const publicHref = `${baseUrl}/compare/#${hashPayload}`;
@@ -249,7 +249,7 @@ body {
 .msg-note { font-size: 12px; color: var(--muted); }
 `;
 
-export const LOCAL_UI_JS = `const statusBadge = document.getElementById("status-badge");
+export const LOCAL_UI_JS = String.raw`const statusBadge = document.getElementById("status-badge");
 const providerSelect = document.getElementById("provider-select");
 const resetBtn = document.getElementById("reset-btn");
 const modeReplayBtn = document.getElementById("mode-replay");
@@ -263,6 +263,7 @@ const rawLog = document.getElementById("raw-log");
 const phLog = document.getElementById("ph-log");
 const phActions = document.getElementById("ph-actions");
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const hashParams = new URLSearchParams(window.location.hash.slice(1));
 const sessionToken = hashParams.get("token") || "";
 if (window.location.hash) {
@@ -302,21 +303,21 @@ function formatStateMeta(state) {
 }
 
 function parseSseBuffer(buffer) {
-  const normalized = buffer.replaceAll("\\r\\n", "\\n");
+  const normalized = buffer.replaceAll("\r\n", "\n");
   const events = [];
   let cursor = 0;
   while (cursor < normalized.length) {
-    const idx = normalized.indexOf("\\n\\n", cursor);
+    const idx = normalized.indexOf("\n\n", cursor);
     if (idx === -1) break;
     const block = normalized.slice(cursor, idx);
     cursor = idx + 2;
     const dataLines = [];
-    for (const line of block.split("\\n")) {
+    for (const line of block.split("\n")) {
       if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
     }
     if (dataLines.length === 0) continue;
     try {
-      events.push(JSON.parse(dataLines.join("\\n")));
+      events.push(JSON.parse(dataLines.join("\n")));
     } catch {
       // Ignore malformed SSE block.
     }
@@ -348,30 +349,38 @@ function renderUndoButton(canUndo) {
   phActions.appendChild(btn);
 }
 
+function applySafeStateDelta(state, delta) {
+  for (const op of delta) {
+    if (op.op !== "replace" || typeof op.path !== "string" || !op.path.startsWith("/")) continue;
+    const key = op.path.slice(1);
+    if (!key || key.indexOf("/") !== -1 || FORBIDDEN_KEYS.has(key)) continue;
+    state[key] = op.value;
+  }
+}
+
+function applySingleEvent(event, ctx) {
+  if (event.type === "STATE_SNAPSHOT" && event.snapshot) {
+    ctx.state = { ...event.snapshot };
+    ctx.metaEl.textContent = formatStateMeta(ctx.state);
+    if (ctx.isPaceHelm) renderUndoButton(Boolean(ctx.state.canUndoFresh));
+  } else if (event.type === "STATE_DELTA" && Array.isArray(event.delta)) {
+    applySafeStateDelta(ctx.state, event.delta);
+    ctx.metaEl.textContent = formatStateMeta(ctx.state);
+    if (ctx.isPaceHelm) renderUndoButton(Boolean(ctx.state.canUndoFresh));
+  } else if (event.type === "TEXT_MESSAGE_START") {
+    ctx.assistantEl = appendMessage(ctx.logEl, "msg-assistant", "");
+  } else if (event.type === "TEXT_MESSAGE_CONTENT") {
+    if (!ctx.assistantEl) ctx.assistantEl = appendMessage(ctx.logEl, "msg-assistant", "");
+    ctx.assistantEl.textContent += String(event.delta || "");
+  } else if (event.type === "RUN_ERROR") {
+    appendMessage(ctx.logEl, "msg-note", "Error: " + String(event.message || "unknown"));
+  }
+}
+
 function applyEventsToPane(events, metaEl, logEl, isPaceHelm) {
-  let state = {};
-  let assistantEl = null;
+  const ctx = { state: {}, assistantEl: null, metaEl, logEl, isPaceHelm };
   for (const event of events) {
-    if (event.type === "STATE_SNAPSHOT" && event.snapshot) {
-      state = { ...event.snapshot };
-      metaEl.textContent = formatStateMeta(state);
-      if (isPaceHelm) renderUndoButton(Boolean(state.canUndoFresh));
-    } else if (event.type === "STATE_DELTA" && Array.isArray(event.delta)) {
-      for (const op of event.delta) {
-        if (op.op === "replace" && typeof op.path === "string" && op.path.startsWith("/")) {
-          state[op.path.slice(1)] = op.value;
-        }
-      }
-      metaEl.textContent = formatStateMeta(state);
-      if (isPaceHelm) renderUndoButton(Boolean(state.canUndoFresh));
-    } else if (event.type === "TEXT_MESSAGE_START") {
-      assistantEl = appendMessage(logEl, "msg-assistant", "");
-    } else if (event.type === "TEXT_MESSAGE_CONTENT") {
-      if (!assistantEl) assistantEl = appendMessage(logEl, "msg-assistant", "");
-      assistantEl.textContent += String(event.delta || "");
-    } else if (event.type === "RUN_ERROR") {
-      appendMessage(logEl, "msg-note", "Error: " + String(event.message || "unknown"));
-    }
+    applySingleEvent(event, ctx);
   }
 }
 
@@ -412,8 +421,7 @@ async function streamLiveLane(endpoint, prompt, metaEl, logEl, isPaceHelm) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let state = {};
-  let assistantEl = null;
+  const ctx = { state: {}, assistantEl: null, metaEl, logEl, isPaceHelm };
 
   while (true) {
     const { done, value } = await reader.read();
@@ -422,26 +430,15 @@ async function streamLiveLane(endpoint, prompt, metaEl, logEl, isPaceHelm) {
     const parsed = parseSseBuffer(buffer);
     buffer = parsed.rest;
     for (const event of parsed.events) {
-      if (event.type === "STATE_SNAPSHOT" && event.snapshot) {
-        state = { ...event.snapshot };
-        metaEl.textContent = formatStateMeta(state);
-        if (isPaceHelm) renderUndoButton(Boolean(state.canUndoFresh));
-      } else if (event.type === "STATE_DELTA" && Array.isArray(event.delta)) {
-        for (const op of event.delta) {
-          if (op.op === "replace" && typeof op.path === "string" && op.path.startsWith("/")) {
-            state[op.path.slice(1)] = op.value;
-          }
-        }
-        metaEl.textContent = formatStateMeta(state);
-        if (isPaceHelm) renderUndoButton(Boolean(state.canUndoFresh));
-      } else if (event.type === "TEXT_MESSAGE_START") {
-        assistantEl = appendMessage(logEl, "msg-assistant", "");
-      } else if (event.type === "TEXT_MESSAGE_CONTENT") {
-        if (!assistantEl) assistantEl = appendMessage(logEl, "msg-assistant", "");
-        assistantEl.textContent += String(event.delta || "");
-      } else if (event.type === "RUN_ERROR") {
-        appendMessage(logEl, "msg-note", "Error: " + String(event.message || "unknown"));
-      }
+      applySingleEvent(event, ctx);
+    }
+  }
+  const tail = decoder.decode();
+  if (tail) buffer += tail;
+  if (buffer.trim().length > 0) {
+    const finalParsed = parseSseBuffer(buffer + "\n\n");
+    for (const event of finalParsed.events) {
+      applySingleEvent(event, ctx);
     }
   }
 }

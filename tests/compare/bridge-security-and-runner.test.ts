@@ -17,6 +17,7 @@ import {
   runCompareCli,
   startCompareBridgeServer,
   timingSafeTokenEqual,
+  trimTrailingSlashes,
   validateUpstreamAgUiUrl,
   type CompareBridgeServerHandle,
   type CompareProviderAdapter,
@@ -525,9 +526,294 @@ describe("packages/compare DualCompareRunner", () => {
 
       // Verify SSE parser consumes encoded live events cleanly.
       const parsed = parseAgUiSseChunk(rawEvents.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""));
-      expect(parsed.events.length).toBe(rawEvents.length);
+      expect(parsed.events).toHaveLength(rawEvents.length);
     } finally {
       runner.dispose();
     }
+  });
+});
+
+describe("Harbor R1 regression tests (P1/P2/P3)", () => {
+  it("P1-1: sends SIGKILL after killGraceMs to terminate SIGTERM-ignoring subprocesses", async () => {
+    const pidFile = path.join(os.tmpdir(), `pacehelm-sigkill-${Date.now()}.pid`);
+    try {
+      await expect(
+        runCliSubprocess({
+          binaryPath: process.execPath,
+          args: [
+            "-e",
+            `const fs=require('node:fs'); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`,
+          ],
+          env: { PATH: process.env.PATH },
+          timeoutMs: 200,
+          killGraceMs: 200,
+          signal: AbortSignal.timeout(5_000),
+        }),
+      ).rejects.toThrow(/timed out/i);
+
+      const pid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      try {
+        const pid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      fs.rmSync(pidFile, { force: true });
+    }
+  });
+
+  it("P1-2: redacts secrets across raw/pacehelm SSE streams, split chunks, history, and CLI exit-0 stdout", async () => {
+    const skSecret = "sk-live-secret-abcdef123456";
+    const geminiSecret = "AIzaSySecretKeyForStreamCheck99";
+    const opaqueSecret = "opaque-split-secret-token-7890";
+    const seenHistory: string[] = [];
+
+    const chunkedProvider: CompareProviderAdapter = {
+      descriptor: {
+        id: "chunked-secret",
+        label: "Chunked Secret Mock",
+        kind: "openai-compatible",
+        available: true,
+        defaultModel: "mock",
+        models: ["mock"],
+      },
+      async runTurn(input) {
+        seenHistory.push(JSON.stringify(input.messages));
+        const half = Math.floor(opaqueSecret.length / 2);
+        const full = `keys: ${skSecret} ${geminiSecret} ${opaqueSecret}`;
+        input.onDelta?.(`keys: ${skSecret} ${geminiSecret} ${opaqueSecret.slice(0, half)}`);
+        input.onDelta?.(opaqueSecret.slice(half));
+        return {
+          text: full,
+          modelLabel: "mock",
+          durationMs: 5,
+          providerUsage: null,
+        };
+      },
+    };
+
+    const handle = await startCompareBridgeServer({
+      port: 0,
+      providers: [chunkedProvider],
+      secretValues: [skSecret, geminiSecret, opaqueSecret],
+    });
+    activeHandles.push(handle);
+
+    const runPost = (endpoint: string, threadId: string, runId: string, text: string) =>
+      rawHttpRequest({
+        port: handle.port,
+        method: "POST",
+        path: endpoint,
+        headers: {
+          host: `127.0.0.1:${handle.port}`,
+          "content-type": "application/json",
+          authorization: `Bearer ${handle.sessionToken}`,
+        },
+        body: JSON.stringify({ threadId, runId, messages: [{ role: "user", content: text }] }),
+      });
+
+    const rawRes = await runPost("/ag-ui/raw", "sec-t1", "r1", `prompt ${handle.sessionToken}`);
+    expect(rawRes.status).toBe(200);
+    expect(rawRes.body).not.toContain(skSecret);
+    expect(rawRes.body).not.toContain(geminiSecret);
+    expect(rawRes.body).not.toContain(opaqueSecret);
+    expect(rawRes.body).toContain("[REDACTED]");
+
+    const phRes = await runPost("/ag-ui/pacehelm", "sec-t1", "p1", `prompt ${skSecret}`);
+    expect(phRes.status).toBe(200);
+    expect(phRes.body).not.toContain(skSecret);
+    expect(phRes.body).not.toContain(geminiSecret);
+    expect(phRes.body).not.toContain(opaqueSecret);
+
+    // Follow-up turns must receive redacted prior history only.
+    await runPost("/ag-ui/raw", "sec-t1", "r2", "follow-up");
+    await runPost("/ag-ui/pacehelm", "sec-t1", "p2", "follow-up");
+    const lastTwoHistories = seenHistory.slice(-2).join("\n");
+    expect(lastTwoHistories).not.toContain(skSecret);
+    expect(lastTwoHistories).not.toContain(geminiSecret);
+    expect(lastTwoHistories).not.toContain(opaqueSecret);
+    expect(lastTwoHistories).not.toContain(handle.sessionToken);
+
+    const cliOut = await runCliSubprocess({
+      binaryPath: process.execPath,
+      args: ["-e", `console.log("ok ${skSecret} ${opaqueSecret}");`],
+      env: { PATH: process.env.PATH },
+      timeoutMs: 5_000,
+      signal: AbortSignal.timeout(5_000),
+      secrets: [skSecret, opaqueSecret],
+    });
+    expect(cliOut).not.toContain(skSecret);
+    expect(cliOut).not.toContain(opaqueSecret);
+    expect(cliOut).toContain("[REDACTED]");
+  });
+
+  it("P1-3 & P3-1: rejects malformed request URL with 400 without crashing and rejects OPTIONS /pair with 403", async () => {
+    const handle = await startCompareBridgeServer({
+      port: 0,
+      providers: [createMockProvider()],
+    });
+    activeHandles.push(handle);
+
+    const malformed = await rawHttpRequest({
+      port: handle.port,
+      method: "GET",
+      path: "//127.0.0.1:99999/health",
+      headers: { host: `127.0.0.1:${handle.port}` },
+    });
+    expect(malformed.status).toBe(400);
+
+    const pairOptions = await rawHttpRequest({
+      port: handle.port,
+      method: "OPTIONS",
+      path: "/pair",
+      headers: {
+        host: `127.0.0.1:${handle.port}`,
+        origin: "https://pacehelm.org",
+        "access-control-request-private-network": "true",
+      },
+    });
+    expect(pairOptions.status).toBe(403);
+    expect(pairOptions.headers["access-control-allow-origin"]).toBeUndefined();
+
+    const alive = await rawHttpRequest({
+      port: handle.port,
+      method: "GET",
+      path: "/health",
+      headers: { host: `127.0.0.1:${handle.port}` },
+    });
+    expect(alive.status).toBe(200);
+  });
+
+  it("P2-1..P2-6 & P3-2/P3-4: verifies -- separator, OPENAI_BASE_URL validation, afterTurn on error, pre-abort, SSE EOF flush, linear trim, and error hygiene", async () => {
+    // P2-1: CLI adapters include "--" before prompt.
+    const tmpBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacehelm-bin-args-"));
+    const argsLog = path.join(tmpBinDir, "args.json");
+    const fakeCli = path.join(tmpBinDir, "fake-cli");
+    fs.writeFileSync(
+      fakeCli,
+      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));\nconsole.log('ok');\n`,
+      { mode: 0o700 },
+    );
+    try {
+      const cliDetected = detectLocalProviders({
+        env: { PATH: process.env.PATH },
+        cliBinaryOverrides: { claude: fakeCli, codex: fakeCli },
+      });
+      for (const id of ["claude-cli", "codex-cli"]) {
+        const adapter = cliDetected.adapters.find((a) => a.descriptor.id === id);
+        expect(adapter).toBeDefined();
+        await adapter!.runTurn({
+          threadId: "t1",
+          runId: "r1",
+          messages: [{ role: "user", content: "--help" }],
+          signal: AbortSignal.timeout(5_000),
+          timeoutMs: 5_000,
+        });
+        const captured = JSON.parse(fs.readFileSync(argsLog, "utf8")) as string[];
+        const sepIdx = captured.indexOf("--");
+        expect(sepIdx).toBeGreaterThan(-1);
+        expect(captured[sepIdx + 1]).toContain("--help");
+      }
+    } finally {
+      fs.rmSync(tmpBinDir, { recursive: true, force: true });
+    }
+
+    // P2-2: OPENAI_BASE_URL is validated.
+    expect(() =>
+      detectLocalProviders({
+        env: { OPENAI_API_KEY: "sk-test-123456", OPENAI_BASE_URL: "file:///etc/passwd" },
+        cliBinaryOverrides: { claude: null, codex: null },
+      }),
+    ).toThrow();
+
+    // P2-3: executePaceHelmLane settles engine state cleanly via afterTurn on provider failure.
+    const failRunner = new DualCompareRunner({
+      localDecide: async () => ({
+        ok: true,
+        provider: "mock-local",
+        answers: {
+          intentClarity: { choice: "ambiguous_needs_plan", pTop: 0.9 },
+          topicShift: { p: 0.05 },
+          needsIsolatedExec: { p: 0.1 },
+          executionKind: { choice: "workspace_build", pTop: 0.9 },
+        },
+      }),
+    });
+    try {
+      const failEvents: AgUiEvent[] = [];
+      await failRunner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "fail-t1",
+          runId: "r1",
+          messages: [{ role: "user", content: "build auth and billing" }],
+        },
+        provider: createMockProvider({ failWith: "upstream failed" }),
+        signal: AbortSignal.timeout(5_000),
+        onEvent: (ev) => failEvents.push(ev),
+        secrets: [],
+      });
+      expect(failEvents.at(-1)?.type).toBe("RUN_ERROR");
+    } finally {
+      failRunner.dispose();
+    }
+
+    // P2-4: pre-aborted runCliSubprocess rejects immediately without spawning.
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(
+      runCliSubprocess({
+        binaryPath: "/nonexistent/binary/path",
+        args: [],
+        env: {},
+        timeoutMs: 5_000,
+        signal: aborted.signal,
+      }),
+    ).rejects.toThrow(/aborted/i);
+
+    // P2-5: AG-UI upstream flushes trailing SSE event without terminating \n\n.
+    const upstreamDetected = detectLocalProviders({
+      agUiUrl: "https://agent.example/ag-ui",
+      cliBinaryOverrides: { claude: null, codex: null },
+      fetchImpl: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  `data: ${JSON.stringify({ type: "TEXT_MESSAGE_CONTENT", messageId: "m1", delta: "tail-event" })}`,
+                ),
+              );
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        ),
+    });
+    const upstreamRes = await upstreamDetected.adapters[0].runTurn({
+      threadId: "t1",
+      runId: "r1",
+      messages: [{ role: "user", content: "hi" }],
+      signal: AbortSignal.timeout(5_000),
+      timeoutMs: 5_000,
+    });
+    expect(upstreamRes.text).toBe("tail-event");
+
+    // P2-6: trimTrailingSlashes runs linearly even on 30,000 trailing slashes.
+    const t0 = performance.now();
+    expect(trimTrailingSlashes(`https://example.com${"/".repeat(30_000)}`)).toBe("https://example.com");
+    expect(performance.now() - t0).toBeLessThan(200);
+
+    // P3-2: LOCAL_UI_JS blocks prototype-pollution keys on STATE_DELTA.
+    expect(LOCAL_UI_JS).toContain("__proto__");
+    expect(LOCAL_UI_JS).toContain("FORBIDDEN_KEYS.has(key)");
+
+    // P3-4: invalid upstream URL error does not echo raw credentials/string.
+    expect(() => validateUpstreamAgUiUrl("not a url secret-token-value")).toThrow(
+      "Invalid upstream URL syntax.",
+    );
   });
 });

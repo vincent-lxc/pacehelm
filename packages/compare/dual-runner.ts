@@ -19,7 +19,10 @@ import {
 } from "../core/index.ts";
 import type { TurnExecutionPolicy } from "../shared/policy-schema.ts";
 import type { CompareProviderAdapter } from "./providers.ts";
-import { redactBridgeSecrets } from "./security.ts";
+import {
+  createStreamingSecretRedactor,
+  redactBridgeSecrets,
+} from "./security.ts";
 
 const COMPARE_BOT_ID = "compare-bot";
 
@@ -27,7 +30,6 @@ interface ThreadDualState {
   rawHistory: AgUiMessage[];
   pacehelmHistory: AgUiMessage[];
   priorBeforeFresh: AgUiMessage[] | null;
-  pendingFreshUserText: string | null;
   rawTurnCount: number;
   pacehelmTurnCount: number;
   latestSpawnBrief: string | null;
@@ -48,7 +50,6 @@ function emptyThreadState(): ThreadDualState {
     rawHistory: [],
     pacehelmHistory: [],
     priorBeforeFresh: null,
-    pendingFreshUserText: null,
     rawTurnCount: 0,
     pacehelmTurnCount: 0,
     latestSpawnBrief: null,
@@ -69,7 +70,24 @@ function lastUserText(messages: readonly AgUiMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i].role === "user") return messages[i].content;
   }
-  return messages[messages.length - 1]?.content ?? "";
+  return messages.at(-1)?.content ?? "";
+}
+
+function describePaceHelmSummary(
+  planReadOnly: boolean,
+  freshStarted: boolean,
+  contextBoundary: CompareContextBoundary,
+): string {
+  if (planReadOnly) {
+    return "Read-only planning gate active before making edits.";
+  }
+  if (freshStarted) {
+    return "Topic shift detected: started a fresh context boundary.";
+  }
+  if (contextBoundary === "isolated_workspace") {
+    return "Isolated execution brief prepared on a clean boundary.";
+  }
+  return "Continued on the active thread boundary.";
 }
 
 function mapContextBoundary(
@@ -187,13 +205,12 @@ export class DualCompareRunner {
       appendMainNotice: () => {},
       scheduleWarmCompact: () => {},
       interruptWorker: async () => {},
-      replayWithPriorContext: async ({ threadId, text }) => {
+      replayWithPriorContext: async ({ threadId }) => {
         const st = this.getOrCreateThread(threadId);
         if (st.priorBeforeFresh) {
           st.pacehelmHistory = [...st.priorBeforeFresh];
           st.priorBeforeFresh = null;
         }
-        st.pendingFreshUserText = text;
       },
       broadcastState: () => {},
     });
@@ -228,9 +245,9 @@ export class DualCompareRunner {
 
     try {
       if (lane === "raw") {
-        await this.executeRawLane({ st, input, userPrompt, messageId, provider, signal, onEvent });
+        await this.executeRawLane({ st, input, userPrompt, messageId, provider, signal, onEvent, secrets });
       } else {
-        await this.executePaceHelmLane({ st, input, userPrompt, messageId, provider, signal, onEvent });
+        await this.executePaceHelmLane({ st, input, userPrompt, messageId, provider, signal, onEvent, secrets });
       }
       onEvent({ type: "RUN_FINISHED", threadId: input.threadId, runId: input.runId });
     } catch (err) {
@@ -251,8 +268,9 @@ export class DualCompareRunner {
     provider: CompareProviderAdapter;
     signal: AbortSignal;
     onEvent: (event: AgUiEvent) => void;
+    secrets: readonly string[];
   }): Promise<void> {
-    const { st, input, userPrompt, messageId, provider, signal, onEvent } = params;
+    const { st, input, userPrompt, messageId, provider, signal, onEvent, secrets } = params;
     st.rawTurnCount += 1;
     const promptMessages: AgUiMessage[] = [
       ...st.rawHistory,
@@ -266,6 +284,10 @@ export class DualCompareRunner {
     onEvent({ type: "STATE_SNAPSHOT", snapshot: { ...initialState } });
     onEvent({ type: "TEXT_MESSAGE_START", messageId, role: "assistant" });
 
+    const redactor = createStreamingSecretRedactor(secrets, (delta) => {
+      onEvent({ type: "TEXT_MESSAGE_CONTENT", messageId, delta });
+    });
+
     const result = await provider.runTurn({
       threadId: input.threadId,
       runId: input.runId,
@@ -274,13 +296,18 @@ export class DualCompareRunner {
       signal,
       timeoutMs: this.providerTimeoutMs,
       onDelta: (delta) => {
-        onEvent({ type: "TEXT_MESSAGE_CONTENT", messageId, delta });
+        redactor.push(delta);
       },
     });
+    redactor.flush();
 
     onEvent({ type: "TEXT_MESSAGE_END", messageId });
-    st.rawHistory.push({ role: "user", content: userPrompt });
-    st.rawHistory.push({ role: "assistant", content: result.text });
+    const safeUserPrompt = redactBridgeSecrets(userPrompt, secrets);
+    const safeText = redactBridgeSecrets(result.text, secrets);
+    st.rawHistory.push(
+      { role: "user", content: safeUserPrompt },
+      { role: "assistant", content: safeText },
+    );
 
     onEvent({
       type: "STATE_DELTA",
@@ -301,8 +328,9 @@ export class DualCompareRunner {
     provider: CompareProviderAdapter;
     signal: AbortSignal;
     onEvent: (event: AgUiEvent) => void;
+    secrets: readonly string[];
   }): Promise<void> {
-    const { st, input, userPrompt, messageId, provider, signal, onEvent } = params;
+    const { st, input, userPrompt, messageId, provider, signal, onEvent, secrets } = params;
     st.latestSpawnBrief = null;
     st.pacehelmTurnCount += 1;
 
@@ -328,13 +356,7 @@ export class DualCompareRunner {
       tier: extractTierFromPolicy(outcome.policy),
       effort: extractEffortFromPolicy(outcome.policy),
       contextBoundary,
-      summaryNote: outcome.planReadOnly
-        ? "Read-only planning gate active before making edits."
-        : freshStarted
-          ? "Topic shift detected: started a fresh context boundary."
-          : contextBoundary === "isolated_workspace"
-            ? "Isolated execution brief prepared on a clean boundary."
-            : "Continued on the active thread boundary.",
+      summaryNote: describePaceHelmSummary(outcome.planReadOnly, freshStarted, contextBoundary),
     });
     onEvent({ type: "STATE_SNAPSHOT", snapshot: { ...initialState } });
     onEvent({ type: "TEXT_MESSAGE_START", messageId, role: "assistant" });
@@ -348,34 +370,58 @@ export class DualCompareRunner {
         ? [{ role: "user", content: effectiveUserContent }]
         : [...st.pacehelmHistory, { role: "user", content: effectiveUserContent }];
 
-    const result = await provider.runTurn({
-      threadId: input.threadId,
-      runId: input.runId,
-      messages: promptMessages,
-      systemInstruction: outcome.volatileInstruction,
-      model: input.forwardedProps?.model,
-      effort: extractEffortFromPolicy(outcome.policy),
-      signal,
-      timeoutMs: this.providerTimeoutMs,
-      onDelta: (delta) => {
-        onEvent({ type: "TEXT_MESSAGE_CONTENT", messageId, delta });
-      },
-    });
-
-    onEvent({ type: "TEXT_MESSAGE_END", messageId });
-    st.pacehelmHistory.push({ role: "user", content: userPrompt });
-    st.pacehelmHistory.push({ role: "assistant", content: result.text });
-
     const completionThreadId =
       outcome.kind === "handled_by_worker" && outcome.workerThreadId
         ? outcome.workerThreadId
         : input.threadId;
+    const redactor = createStreamingSecretRedactor(secrets, (delta) => {
+      onEvent({ type: "TEXT_MESSAGE_CONTENT", messageId, delta });
+    });
+
+    let result;
+    try {
+      result = await provider.runTurn({
+        threadId: input.threadId,
+        runId: input.runId,
+        messages: promptMessages,
+        systemInstruction: outcome.volatileInstruction,
+        model: input.forwardedProps?.model,
+        effort: extractEffortFromPolicy(outcome.policy),
+        signal,
+        timeoutMs: this.providerTimeoutMs,
+        onDelta: (delta) => {
+          redactor.push(delta);
+        },
+      });
+    } catch (err) {
+      redactor.flush();
+      await this.engine
+        .afterTurn({
+          botId: COMPARE_BOT_ID,
+          threadId: completionThreadId,
+          ok: false,
+          stopped: signal.aborted,
+          replyText: "",
+        })
+        .catch(() => {});
+      throw err;
+    }
+    redactor.flush();
+
+    onEvent({ type: "TEXT_MESSAGE_END", messageId });
+    const safeUserPrompt = redactBridgeSecrets(userPrompt, secrets);
+    const safeText = redactBridgeSecrets(result.text, secrets);
+    st.pacehelmHistory.push(
+      { role: "user", content: safeUserPrompt },
+      { role: "assistant", content: safeText },
+    );
+
     await this.engine.afterTurn({
       botId: COMPARE_BOT_ID,
       threadId: completionThreadId,
       ok: true,
       stopped: false,
-      replyText: result.text,
+      replyText: safeText,
     });
     const postSnap = this.store.getThread(input.threadId);
     onEvent({

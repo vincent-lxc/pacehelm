@@ -162,7 +162,7 @@ function ensureCliBinExecutable() {
   if (!content.startsWith(shebang)) {
     fs.writeFileSync(cliPath, `${shebang}${content}`, "utf8");
   }
-  fs.chmodSync(cliPath, 0o755);
+  fs.chmodSync(cliPath, 0o700);
 }
 
 function main() {

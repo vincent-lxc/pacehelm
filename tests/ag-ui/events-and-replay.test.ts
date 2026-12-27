@@ -105,7 +105,7 @@ describe("packages/ag-ui synthetic replay scenarios", () => {
       expect(scenario.packageVersion).toBe("0.3.2");
       expect(scenario.badge.en).toBe("Example replay · no model was called");
       expect(scenario.badge.zhHans).toBe("预置回放 · 未调用模型");
-      expect(scenario.turns.length).toBe(2);
+      expect(scenario.turns).toHaveLength(2);
 
       for (const turn of scenario.turns) {
         for (const lang of ["en", "zhHans"] as const) {

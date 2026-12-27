@@ -37,6 +37,55 @@ Options:
   -v, --version            Show package version
 `;
 
+const DEFAULT_CLI_IO: CompareCliIo = {
+  stdout: (line) => console.log(line),
+  stderr: (line) => console.error(line),
+  waitForShutdown: true,
+};
+
+function requireFlagValue(args: readonly string[], index: number, flag: string): string {
+  const val = args[index];
+  if (!val) {
+    throw new Error(`Missing value for ${flag}.`);
+  }
+  return val;
+}
+
+function parsePortValue(raw: string): number {
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+    throw new Error(`Invalid port number: "${raw}".`);
+  }
+  return parsed;
+}
+
+function applyCompareFlag(
+  args: readonly string[],
+  index: number,
+  state: CompareCliArgs,
+): number {
+  const flag = args[index];
+  if (flag === "--port") {
+    state.port = parsePortValue(requireFlagValue(args, index + 1, "--port"));
+    return index + 1;
+  }
+  if (flag === "--ag-ui-url") {
+    state.agUiUrl = validateUpstreamAgUiUrl(requireFlagValue(args, index + 1, "--ag-ui-url")).toString();
+    return index + 1;
+  }
+  if (flag === "--ollama-url") {
+    state.ollamaUrl = validateUpstreamAgUiUrl(requireFlagValue(args, index + 1, "--ollama-url")).toString();
+    return index + 1;
+  }
+  if (flag === "--allow-origin") {
+    const val = requireFlagValue(args, index + 1, "--allow-origin");
+    buildAllowedOrigins(DEFAULT_COMPARE_PORT, [val]);
+    state.extraOrigins.push(val);
+    return index + 1;
+  }
+  throw new Error(`Unknown flag "${flag}". Run "pacehelm compare --help" for usage.`);
+}
+
 /** Parses CLI flags for the compare bridge command. */
 export function parseCompareCliArgs(argv: readonly string[]): CompareCliArgs {
   const args = [...argv];
@@ -51,46 +100,15 @@ export function parseCompareCliArgs(argv: readonly string[]): CompareCliArgs {
     throw new Error(`Unknown command "${first}". Run "pacehelm compare --help" for usage.`);
   }
 
-  let port = DEFAULT_COMPARE_PORT;
-  let agUiUrl: string | undefined;
-  let ollamaUrl: string | undefined;
-  const extraOrigins: string[] = [];
-
-  for (let i = 1; i < args.length; i += 1) {
-    const flag = args[i];
-    if (flag === "--port") {
-      const val = args[++i];
-      if (!val) throw new Error("Missing value for --port.");
-      const parsed = Number.parseInt(val, 10);
-      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
-        throw new Error(`Invalid port number: "${val}".`);
-      }
-      port = parsed;
-    } else if (flag === "--ag-ui-url") {
-      const val = args[++i];
-      if (!val) throw new Error("Missing value for --ag-ui-url.");
-      agUiUrl = validateUpstreamAgUiUrl(val).toString();
-    } else if (flag === "--ollama-url") {
-      const val = args[++i];
-      if (!val) throw new Error("Missing value for --ollama-url.");
-      ollamaUrl = validateUpstreamAgUiUrl(val).toString();
-    } else if (flag === "--allow-origin") {
-      const val = args[++i];
-      if (!val) throw new Error("Missing value for --allow-origin.");
-      buildAllowedOrigins(DEFAULT_COMPARE_PORT, [val]);
-      extraOrigins.push(val);
-    } else {
-      throw new Error(`Unknown flag "${flag}". Run "pacehelm compare --help" for usage.`);
-    }
-  }
-
-  return {
+  const state: CompareCliArgs = {
     command: "compare",
-    port,
-    ...(agUiUrl ? { agUiUrl } : {}),
-    ...(ollamaUrl ? { ollamaUrl } : {}),
-    extraOrigins,
+    port: DEFAULT_COMPARE_PORT,
+    extraOrigins: [],
   };
+  for (let i = 1; i < args.length; i += 1) {
+    i = applyCompareFlag(args, i, state);
+  }
+  return state;
 }
 
 function readPackageVersion(): string {
@@ -106,11 +124,7 @@ function readPackageVersion(): string {
 /** Executes the compare CLI command without printing session tokens or API keys to stdout/stderr. */
 export async function runCompareCli(
   argv: readonly string[],
-  io: CompareCliIo = {
-    stdout: (line) => console.log(line),
-    stderr: (line) => console.error(line),
-    waitForShutdown: true,
-  },
+  io: CompareCliIo = DEFAULT_CLI_IO,
 ): Promise<{ exitCode: number; close?: () => Promise<void>; url?: string }> {
   let parsed: CompareCliArgs;
   try {
@@ -143,9 +157,10 @@ export async function runCompareCli(
   if (handle.providers.length === 0) {
     io.stdout("Detected providers: none (set an API key env var, --ollama-url, --ag-ui-url, or install claude/codex CLI).");
   } else {
-    io.stdout(
-      `Detected providers: ${handle.providers.map((p) => `${p.label} [${p.defaultModel}]`).join(", ")}`,
-    );
+    const providerSummary = handle.providers
+      .map((p) => `${p.label} [${p.defaultModel}]`)
+      .join(", ");
+    io.stdout(`Detected providers: ${providerSummary}`);
   }
   io.stdout(`Pair in browser: ${handle.url}/pair`);
   io.stdout(`Local fallback UI: ${handle.url}/ui`);
@@ -172,7 +187,6 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
-  void runCompareCli(process.argv.slice(2)).then((res) => {
-    if (res.exitCode !== 0) process.exit(res.exitCode);
-  });
+  const res = await runCompareCli(process.argv.slice(2));
+  if (res.exitCode !== 0) process.exit(res.exitCode);
 }
