@@ -1,7 +1,7 @@
 # PaceHelm AG-UI Compare Contract (`ag-ui-compare-v1`)
 
 > Contract version: `ag-ui-compare-v1`  
-> Baseline package version: `@pacehelm/core@0.5.0`
+> Baseline package version: `@pacehelm/core@0.5.1`
 
 This document defines the wire contract between the `pacehelm.org/compare` client (and the local fallback UI served at `/ui`) and the local loopback bridge CLI:
 
@@ -30,14 +30,14 @@ npx @pacehelm/core compare [--port 4789] [--ag-ui-url <url>] [--ollama-url <url>
 
 1. **Loopback & DNS-rebinding defense**: Every request must carry a `Host` header matching `127.0.0.1:<port>` or `localhost:<port>` (`403` otherwise).
 2. **One-time session token**: On startup, the bridge generates a 256-bit random token. It is handed to the browser strictly via URL `#hash` fragment from `GET /pair` (which is never transmitted to `pacehelm.org` servers):
-   - Primary link: `https://pacehelm.org/compare/#bridge=http://127.0.0.1:<port>&token=<sessionToken>`
+   - Default auto-redirect: opening `GET /pair` loads the pure static script `/ui/pair.js` (`script-src 'self'`, zero inline scripts, zero token embedded in JS), which reads `#pair-public-link` and runs `window.location.replace(...)` to `https://pacehelm.org/compare/#bridge=http://127.0.0.1:<port>&token=<sessionToken>`. Passing `?manual=1` keeps the user on the interstitial page.
    - Local fallback link (Safari mixed-content safe): `http://127.0.0.1:<port>/ui#token=<sessionToken>`
    - Clients MUST read the `#hash` token into memory and immediately clear it with `window.history.replaceState(null, "", window.location.pathname + window.location.search)`.
 3. **Constant-time auth**: All `POST /ag-ui/*` endpoints require `Authorization: Bearer <sessionToken>`, verified using SHA-256 + `crypto.timingSafeEqual`.
 4. **Strict CORS & conditional Private Network Access (PNA)**:
    - Allowlist: `https://pacehelm.org`, `http://127.0.0.1:<port>`, `http://localhost:<port>`, plus validated `--allow-origin` entries.
    - `Access-Control-Allow-Private-Network: true` is emitted **only** when `Origin` is allowlisted **and** the request sends `Access-Control-Request-Private-Network: true`.
-   - `GET /pair` and `GET /ui*` emit NO CORS headers, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and strict `Content-Security-Policy` (no inline script execution). `GET /pair` additionally rejects cross-site `Sec-Fetch-Site` values (`403`).
+   - `GET /pair` and `GET /ui*` emit NO CORS headers, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and strict `Content-Security-Policy` (`script-src 'self'`, zero `'unsafe-inline'`). `GET /pair` (including `?manual=1`) additionally rejects cross-site `Sec-Fetch-Site` values (`403`), and `OPTIONS` on `/pair` or `/ui*` returns `403`.
 5. **Subprocess isolation & cross-platform discovery**: Scans `PATH`, `path.dirname(process.execPath)`, and common user install directories (deduplicated by `realpath`, skipping relative and non-sticky world-writable POSIX dirs). On Windows, `.cmd`/`.bat` npm/pnpm shims are statically parsed to their JS entrypoint and invoked via Node with `shell: false`. Generic `agent` binaries are fingerprinted via `--version` before registering as Cursor CLI. Supported native read-only CLIs (`claude`, `codex`, `gemini`, `qwen`, `kimi`, `cursor-agent`/`agent`, `aider`) run with native read-only/plan flags; ACP CLIs (`opencode`, `copilot`, `kiro-cli`, `goose`, and `--acp <id>=<binary>`) use the zero-dependency `acp-client.ts` stdio bridge declaring zero `fs`/`terminal` capabilities and rejecting every `session/request_permission` request. Subprocesses run in per-run `0o700` temp dirs removed in `finally`, with a minimal env allowlist (XDG, Windows user dirs, proxy/CA vars; unconditionally blocking `NODE_OPTIONS`, `LD_*`, `DYLD_*`, `PYTHONPATH`, `RUBYOPT`, `PERL5OPT`, etc.), proxy credential redaction, explicit timeouts (`SIGTERM` -> `SIGKILL`), and `1 MiB` stream caps.
 6. **Request & response bounds**: Bridge JSON bodies are capped at `256 KiB` (`413`). Upstream HTTP/SSE responses are capped at `4 MiB` and local runtime probe responses at `256 KiB` with `redirect: "error"`.
 7. **Forwarded model guard & server enforcement**: `forwardedProps.model` must match `/^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,127}$/` (rejecting leading `-`, whitespace, control chars, shell metacharacters, and values > 128 chars with `400`). Direct `POST /ag-ui/*` calls targeting any provider with `available: false` are rejected server-side with `403`.
@@ -48,7 +48,8 @@ npx @pacehelm/core compare [--port 4789] [--ag-ui-url <url>] [--ollama-url <url>
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
 | `GET` | `/health` | None (CORS allowlist) | Returns `{ ok, contractVersion, packageVersion, capabilities: { rescan: true }, providers, replayScenarios }` with zero secrets or local paths. |
-| `GET` | `/pair` | Same-origin / direct only | No-CORS interstitial with `#hash` links to `pacehelm.org/compare` and `/ui`. |
+| `GET` | `/pair` | Same-origin / direct only | No-CORS interstitial with `#hash` links to `pacehelm.org/compare` and `/ui`; auto-redirects via static `/ui/pair.js` unless `?manual=1` is passed. |
+| `GET` | `/ui/pair.js` | None (no CORS, strict CSP) | Pure static module (zero token) reading `#pair-public-link` and calling `window.location.replace` unless `?manual=1`. |
 | `GET` | `/ui`, `/ui/compare.css`, `/ui/compare.js` | None (no CORS, strict CSP) | Local fallback dual-pane UI with model selector, read-only/locked badges, rescan button, and Safari / strict browser compatibility. |
 | `POST` | `/ag-ui/providers/rescan` | `Bearer` token | Single-flight, cooldown-gated provider rescan atomically refreshing adapters, descriptors, and `secretValues` (`429` during cooldown). |
 | `POST` | `/ag-ui/run` | `Bearer` token | Dispatches lane from `forwardedProps.lane` (`"raw" \| "pacehelm"`). Rejects `available: false` providers with `403`. Returns `text/event-stream`. |
@@ -126,7 +127,7 @@ Supported event types: `RUN_STARTED`, `TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTEN
 ## 5. Provenance & Replay Rules
 
 - Preset scenarios exported by `COMPARE_REPLAY_SCENARIOS` (`@pacehelm/core/ag-ui`) and returned in `/health` are **isomorphic** to live SSE event streams.
-- Every preset scenario carries `provenance: "synthetic"`, `modelCalled: false`, `fixtureId`, `packageVersion: "0.5.0"`, and the badge `"Example replay · no model was called"` (`"预置回放 · 未调用模型"`).
+- Every preset scenario carries `provenance: "synthetic"`, `modelCalled: false`, `fixtureId`, `packageVersion: "0.5.1"`, and the badge `"Example replay · no model was called"` (`"预置回放 · 未调用模型"`).
 - Replay scenarios never include fabricated savings percentages, speedup multipliers, or win/loss scores.
 - Live runs carry `provenance: "live"` and report token counts only when returned by the provider, labeled `"as reported by the provider for this run"`.
 - Scenario order:

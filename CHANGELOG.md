@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). His
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-29
+
+### Added
+- **Automatic `/pair` redirect via pure static `/ui/pair.js` (`packages/compare/local-ui.ts`, `packages/compare/server.ts`)**: Opening `GET /pair` now loads a pure static module (`/ui/pair.js`, zero token embedded in JS) that reads `#pair-public-link` and runs `window.location.replace(...)` to `https://pacehelm.org/compare/#bridge=...&token=...` (keeping the session token exclusively in the URL `#hash`). Passing `?manual=1` stays on the interstitial page; both primary and `/ui#token=...` fallback buttons remain rendered for no-JS / slow-network / Safari fallback.
+
+### Security
+- **Strict `/pair` & `/ui/pair.js` headers**: Incrementally added only `script-src 'self'` to `/pair` CSP (zero `'unsafe-inline'`, zero `'unsafe-eval'`), preserved `Sec-Fetch-Site` cross-site rejection (`403`) on both `/pair` and `/pair?manual=1`, included `/ui/pair.js` in `isLocalAssetPath` so `OPTIONS /ui/pair.js` returns `403`, and validated redirect URL schemes in `PAIR_UI_JS` (`https:` or loopback `http://127.0.0.1` / `localhost` only).
+
+### Changed
+- **Responsive `.pair-card` polish, CLI hint & `0.5.1` release alignment**: Set `.pair-card { width: 100%; max-width: 560px }` and `overflow-wrap: anywhere` heading styling for `390×844` / `1440×900` layouts; updated the CLI hint line in `packages/compare/cli.ts` to note `/pair` auto-redirect and `/pair?manual=1`; bumped `@pacehelm/core` and `@pacehelm/cloud` from `0.5.0` to `0.5.1`; and aligned `packages/compare/version.ts`, `packages/ag-ui/replay-scenarios.ts`, `docs/ag-ui-compare-contract.md`, `README.md`, `README.zh-CN.md`, `llms.txt`, and tests to `@pacehelm/core@0.5.1` (`v0.5.1`).
+
 ## [0.5.0] — 2026-12-29
 
 ### Added

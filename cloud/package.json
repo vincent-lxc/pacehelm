@@ -1,7 +1,7 @@
 {
   "name": "@pacehelm/cloud",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "dependencies": {
     "zod": "4.6.7"

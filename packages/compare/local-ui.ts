@@ -4,12 +4,18 @@ export function renderPairPageHtml(params: {
   port: number;
   sessionToken: string;
   publicBaseUrl?: string;
+  manual?: boolean;
 }): string {
   const baseUrl = trimTrailingSlashes(params.publicBaseUrl ?? DEFAULT_ALLOWED_ORIGIN);
   const bridgeUrl = `http://127.0.0.1:${params.port}`;
   const hashPayload = `bridge=${encodeURIComponent(bridgeUrl)}&token=${encodeURIComponent(params.sessionToken)}`;
   const publicHref = `${baseUrl}/compare/#${hashPayload}`;
   const fallbackHref = `/ui#token=${encodeURIComponent(params.sessionToken)}`;
+  const autoRedirect = params.manual !== true;
+  const autoRedirectAttr = autoRedirect ? ' data-auto-redirect="true"' : "";
+  const description = autoRedirect
+    ? "Redirecting to pacehelm.org/compare... Your session token travels only in the URL fragment (#hash) and is never sent to pacehelm.org servers."
+    : "Manual pairing mode (?manual=1). Your session token travels only in the URL fragment (#hash) and is never sent to pacehelm.org servers.";
 
   return `<!doctype html>
 <html lang="en">
@@ -23,17 +29,30 @@ export function renderPairPageHtml(params: {
   <main class="pair-card">
     <p class="eyebrow">Local Bridge Ready · 127.0.0.1:${escapeHtml(String(params.port))}</p>
     <h1>Pair your local AI with PaceHelm</h1>
-    <p class="muted">Your session token travels only in the URL fragment (#hash) and is never sent to pacehelm.org servers.</p>
+    <p class="muted">${description}</p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="${escapeHtml(publicHref)}">Open pacehelm.org/compare</a>
+      <a id="pair-public-link" class="btn btn-primary" href="${escapeHtml(publicHref)}"${autoRedirectAttr}>Open pacehelm.org/compare</a>
       <a class="btn btn-secondary" href="${escapeHtml(fallbackHref)}">Open local fallback UI</a>
     </div>
     <p class="hint">If your browser blocks HTTPS pages from contacting 127.0.0.1 (for example in Safari), use the local fallback UI above.</p>
   </main>
+  <script type="module" src="/ui/pair.js"></script>
 </body>
 </html>
 `;
 }
+
+export const PAIR_UI_JS = String.raw`const params = new URLSearchParams(window.location.search);
+if (params.get("manual") !== "1") {
+  const link = document.getElementById("pair-public-link");
+  if (link && link.getAttribute("data-auto-redirect") === "true") {
+    const href = link.getAttribute("href") || "";
+    if (/^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/)/i.test(href)) {
+      window.location.replace(href);
+    }
+  }
+}
+`;
 
 export function renderLocalUiHtml(): string {
   return `<!doctype html>
@@ -126,11 +145,18 @@ body {
   padding: 24px;
 }
 .pair-card {
+  width: 100%;
   max-width: 560px;
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 14px;
   padding: 28px;
+}
+.pair-card h1 {
+  margin: 0 0 12px;
+  font-size: 24px;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
 }
 .eyebrow {
   margin: 0 0 8px;

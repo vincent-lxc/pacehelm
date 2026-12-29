@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseAgUiSseChunk, PROVIDER_USAGE_SOURCE_NOTE, type AgUiEvent } from "../../packages/ag-ui/index.ts";
 import {
@@ -22,7 +23,7 @@ import {
   type CompareBridgeServerHandle,
   type CompareProviderAdapter,
 } from "../../packages/compare/index.ts";
-import { LOCAL_UI_JS } from "../../packages/compare/local-ui.ts";
+import { LOCAL_UI_JS, PAIR_UI_JS, renderPairPageHtml } from "../../packages/compare/local-ui.ts";
 import { rawHttpRequest } from "./http-test-helper.ts";
 
 const activeHandles: CompareBridgeServerHandle[] = [];
@@ -246,9 +247,66 @@ describe("packages/compare HTTP bridge server", () => {
     });
     expect(directPair.status).toBe(200);
     expect(directPair.headers["x-frame-options"]).toBe("DENY");
+    expect(directPair.headers["referrer-policy"]).toBe("no-referrer");
+    expect(directPair.headers["cache-control"]).toBe("no-store");
     expect(directPair.headers["access-control-allow-origin"]).toBeUndefined();
-    expect(String(directPair.headers["content-security-policy"])).toContain("default-src 'none'");
+    const pairCsp = String(directPair.headers["content-security-policy"]);
+    expect(pairCsp).toContain("default-src 'none'");
+    expect(pairCsp).toContain("script-src 'self'");
+    expect(pairCsp).not.toContain("'unsafe-inline'");
+    expect(pairCsp).not.toContain("'unsafe-eval'");
+    expect(directPair.body).toContain('id="pair-public-link"');
+    expect(directPair.body).toContain('data-auto-redirect="true"');
+    expect(directPair.body).toContain('<script type="module" src="/ui/pair.js"></script>');
     expect(directPair.body).toContain("#bridge=");
+    expect(directPair.body).toContain("/ui#token=");
+
+    const manualPair = await rawHttpRequest({
+      port: handle.port,
+      method: "GET",
+      path: "/pair?manual=1",
+      headers: { host: `127.0.0.1:${handle.port}`, "sec-fetch-site": "none" },
+    });
+    expect(manualPair.status).toBe(200);
+    expect(manualPair.body).not.toContain('data-auto-redirect="true"');
+    expect(manualPair.body).toContain("?manual=1");
+    expect(manualPair.body).toContain("#bridge=");
+    expect(manualPair.body).toContain("/ui#token=");
+
+    const crossSiteManualPair = await rawHttpRequest({
+      port: handle.port,
+      method: "GET",
+      path: "/pair?manual=1",
+      headers: { host: `127.0.0.1:${handle.port}`, "sec-fetch-site": "cross-site" },
+    });
+    expect(crossSiteManualPair.status).toBe(403);
+
+    const pairJs = await rawHttpRequest({
+      port: handle.port,
+      method: "GET",
+      path: "/ui/pair.js",
+      headers: { host: `127.0.0.1:${handle.port}` },
+    });
+    expect(pairJs.status).toBe(200);
+    expect(String(pairJs.headers["content-type"])).toContain("application/javascript");
+    expect(pairJs.headers["cache-control"]).toBe("no-store");
+    expect(pairJs.headers["x-frame-options"]).toBe("DENY");
+    expect(pairJs.headers["access-control-allow-origin"]).toBeUndefined();
+    expect(pairJs.body).toContain("window.location.replace");
+    expect(pairJs.body).not.toContain(handle.sessionToken);
+    expect(pairJs.body).not.toContain("innerHTML");
+    expect(pairJs.body).not.toContain("eval(");
+
+    const pairJsOptions = await rawHttpRequest({
+      port: handle.port,
+      method: "OPTIONS",
+      path: "/ui/pair.js",
+      headers: {
+        host: `127.0.0.1:${handle.port}`,
+        origin: "https://pacehelm.org",
+      },
+    });
+    expect(pairJsOptions.status).toBe(403);
 
     const localUi = await rawHttpRequest({
       port: handle.port,
@@ -652,6 +710,56 @@ describe("Harbor R1 regression tests (P1/P2/P3)", () => {
       headers: { host: `127.0.0.1:${handle.port}` },
     });
     expect(alive.status).toBe(200);
+  });
+
+  it("PAIR_UI_JS auto-redirects only allowed schemes when not in ?manual=1 mode", () => {
+    const runPairScript = (opts: {
+      search: string;
+      autoRedirectAttr: string | null;
+      href: string | null;
+    }): string[] => {
+      const replaced: string[] = [];
+      const link = {
+        getAttribute(name: string) {
+          if (name === "data-auto-redirect") return opts.autoRedirectAttr;
+          if (name === "href") return opts.href;
+          return null;
+        },
+      };
+      vm.runInNewContext(PAIR_UI_JS, {
+        URLSearchParams,
+        window: {
+          location: {
+            search: opts.search,
+            replace(target: string) {
+              replaced.push(target);
+            },
+          },
+        },
+        document: {
+          getElementById(id: string) {
+            return id === "pair-public-link" ? link : null;
+          },
+        },
+      });
+      return replaced;
+    };
+
+    const target = "https://pacehelm.org/compare/#bridge=http%3A%2F%2F127.0.0.1%3A4789&token=abc";
+    expect(runPairScript({ search: "", autoRedirectAttr: "true", href: target })).toEqual([target]);
+    expect(
+      runPairScript({
+        search: "",
+        autoRedirectAttr: "true",
+        href: "http://127.0.0.1:4789/ui#token=abc",
+      }),
+    ).toEqual(["http://127.0.0.1:4789/ui#token=abc"]);
+    expect(runPairScript({ search: "?manual=1", autoRedirectAttr: "true", href: target })).toEqual([]);
+    expect(runPairScript({ search: "", autoRedirectAttr: null, href: target })).toEqual([]);
+    expect(runPairScript({ search: "", autoRedirectAttr: "true", href: "javascript:alert(1)" })).toEqual([]);
+    expect(renderPairPageHtml({ port: 4789, sessionToken: "tok", manual: true })).not.toContain(
+      'data-auto-redirect="true"',
+    );
   });
 
   it("P2-1..P2-6 & P3-2/P3-4: verifies -- separator, OPENAI_BASE_URL validation, afterTurn on error, pre-abort, SSE EOF flush, linear trim, and error hygiene", async () => {
