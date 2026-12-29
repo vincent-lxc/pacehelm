@@ -90,7 +90,11 @@ function writeJsonRpcMessage(
   stream: NodeJS.WritableStream | null,
   payload: Record<string, unknown>,
 ): void {
-  if (!stream || ("writableEnded" in stream && (stream as { writableEnded?: boolean }).writableEnded)) {
+  if (
+    !stream ||
+    ("writableEnded" in stream && (stream as { writableEnded?: boolean }).writableEnded) ||
+    ("destroyed" in stream && (stream as { destroyed?: boolean }).destroyed)
+  ) {
     return;
   }
   try {
@@ -152,6 +156,10 @@ export async function runAcpPrompt(options: RunAcpPromptOptions): Promise<RunAcp
         cwd: tempCwd,
         env: options.env,
         stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      child.stdin?.on("error", () => {
+        // Ignore broken pipe (EPIPE) when child closes stdin or exits early.
       });
 
       const clearTimers = () => {

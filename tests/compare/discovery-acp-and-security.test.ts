@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -25,7 +24,8 @@ import {
   type CompareBridgeServerHandle,
   type CompareProviderAdapter,
 } from "../../packages/compare/index.ts";
-import { LOCAL_UI_JS, renderLocalUiHtml } from "../../packages/compare/local-ui.ts";
+import { LOCAL_UI_CSS, LOCAL_UI_JS, renderLocalUiHtml } from "../../packages/compare/local-ui.ts";
+import { rawHttpRequest } from "./http-test-helper.ts";
 
 const activeHandles: CompareBridgeServerHandle[] = [];
 const tempDirs: string[] = [];
@@ -41,40 +41,6 @@ function writeNodeScript(filePath: string, body = ""): string {
   const content = body.length > 0 ? `#!${process.execPath}\n${body}` : `#!${process.execPath}\n`;
   fs.writeFileSync(filePath, content, { mode: 0o700 });
   return filePath;
-}
-
-function rawHttpRequest(params: {
-  port: number;
-  method: string;
-  path: string;
-  headers?: Record<string, string>;
-  body?: string;
-}): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        hostname: "127.0.0.1",
-        port: params.port,
-        method: params.method,
-        path: params.path,
-        headers: params.headers,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => {
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: res.headers,
-            body: Buffer.concat(chunks).toString("utf8"),
-          });
-        });
-      },
-    );
-    req.on("error", reject);
-    if (params.body !== undefined) req.write(params.body);
-    req.end();
-  });
 }
 
 afterEach(async () => {
@@ -1001,5 +967,230 @@ describe("/health hygiene, POST /ag-ui/providers/rescan, forwardedProps.model, a
     expect(parsedCli.allowNonReadOnlyCli).toBe(true);
     expect(parsedCli.autoProbeLocal).toBe(false);
     expect(() => parseCompareCliArgs(["compare", "--acp", "missing-equals"])).toThrow();
+  });
+
+  it("does not emit uncaught EPIPE when an ACP child closes stdin early (P1-1)", async () => {
+    const dir = makeTempDir("pacehelm-acp-epipe-");
+    const mockAcp = writeNodeScript(
+      path.join(dir, "close-fd0-acp.js"),
+      `const fs = require("node:fs");
+const rl = require("node:readline").createInterface({ input: process.stdin });
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    send({ id: m.id, result: { protocolVersion: 1 } });
+  } else if (m.method === "session/new") {
+    rl.close();
+    try { fs.closeSync(0); } catch {}
+    send({ id: m.id, result: { sessionId: "s-epipe" } });
+    setTimeout(() => process.exit(1), 200);
+  }
+});
+`,
+    );
+
+    for (const size of [100, 128 * 1024]) {
+      let uncaught: unknown = null;
+      const onUncaught = (err: unknown) => {
+        uncaught = err;
+      };
+      process.on("uncaughtException", onUncaught);
+      try {
+        await expect(
+          runAcpPrompt({
+            binaryPath: mockAcp,
+            args: [],
+            env: buildMinimalCliEnv({ PATH: process.env.PATH }),
+            prompt: "x".repeat(size),
+            timeoutMs: 3_000,
+            signal: AbortSignal.timeout(3_000),
+          }),
+        ).rejects.toThrow();
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        expect(uncaught, `unexpected uncaughtException for ${size}B prompt`).toBeNull();
+      } finally {
+        process.off("uncaughtException", onUncaught);
+      }
+    }
+  });
+
+  it("forces [hidden] over button/badge display rules and constrains mobile select widths (P2-1, P3-1)", async () => {
+    expect(LOCAL_UI_CSS).toContain("[hidden] { display: none !important; }");
+    expect(LOCAL_UI_CSS).toContain("select { max-width: 100%; }");
+    expect(LOCAL_UI_CSS).toMatch(/\.controls-inline\s*\{[^}]*max-width:\s*100%/);
+
+    const uiHtml = renderLocalUiHtml();
+    expect(uiHtml).toMatch(/id="rescan-btn"[^>]*\bhidden\b/);
+    expect(uiHtml).toMatch(/id="model-select"[^>]*\bhidden\b/);
+    expect(uiHtml).toMatch(/id="provider-badge"[^>]*\bhidden\b/);
+    expect(uiHtml).toMatch(/id="provider-hint"[^>]*\bhidden\b/);
+
+    const handle = await startCompareBridgeServer({
+      port: 0,
+      detectOptions: { env: {}, autoProbeLocal: false, scanCommonDirs: false },
+    });
+    activeHandles.push(handle);
+    const cssRes = await rawHttpRequest({
+      port: handle.port,
+      method: "GET",
+      path: "/ui/compare.css",
+      headers: { host: `127.0.0.1:${handle.port}` },
+    });
+    expect(cssRes.status).toBe(200);
+    expect(cssRes.body).toContain("[hidden] { display: none !important; }");
+    expect(cssRes.body).toContain("select { max-width: 100%; }");
+  });
+
+  it("keeps distinct multi-call shims and distinct compare.json entries sharing one wrapper executable (P2-2)", async () => {
+    const dir = makeTempDir("pacehelm-shim-dedup-");
+    const homeDir = path.join(dir, "home");
+    const voltaBin = path.join(homeDir, ".volta", "bin");
+    const shimTarget = writeNodeScript(path.join(voltaBin, "volta-shim"), "console.log('ok');\n");
+    fs.symlinkSync(shimTarget, path.join(voltaBin, "claude"));
+    fs.symlinkSync(shimTarget, path.join(voltaBin, "codex"));
+
+    const voltaDetected = await detectLocalProvidersAsync({
+      env: { PATH: voltaBin, HOME: homeDir },
+      autoProbeLocal: false,
+      scanCommonDirs: false,
+    });
+    const voltaIds = voltaDetected.descriptors.map((d) => d.id);
+    expect(voltaIds).toContain("claude-cli");
+    expect(voltaIds).toContain("codex-cli");
+
+    const sharedWrapper = writeNodeScript(
+      path.join(dir, "shared-wrapper.js"),
+      "console.log('wrapped');\n",
+    );
+    const cfgPath = path.join(dir, "compare.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        providers: [
+          {
+            type: "cli",
+            id: "wrapper-enforced",
+            label: "Wrapper Enforced",
+            command: sharedWrapper,
+            argsTemplate: ["--safe", "{{prompt}}"],
+            promptMode: "arg",
+            readOnlyMode: "enforced",
+          },
+          {
+            type: "cli",
+            id: "wrapper-locked",
+            label: "Wrapper Locked",
+            command: sharedWrapper,
+            argsTemplate: ["--unsafe", "{{prompt}}"],
+            promptMode: "arg",
+            readOnlyMode: "unrestricted",
+          },
+        ],
+      }),
+    );
+
+    const handle = await startCompareBridgeServer({
+      port: 0,
+      detectOptions: {
+        configPath: cfgPath,
+        env: { PATH: path.dirname(process.execPath) },
+        autoProbeLocal: false,
+        scanCommonDirs: false,
+      },
+    });
+    activeHandles.push(handle);
+    expect(handle.providers.map((p) => p.id)).toContain("wrapper-enforced");
+    expect(handle.providers.map((p) => p.id)).toContain("wrapper-locked");
+
+    const lockedRes = await rawHttpRequest({
+      port: handle.port,
+      method: "POST",
+      path: "/ag-ui/raw",
+      headers: {
+        host: `127.0.0.1:${handle.port}`,
+        "content-type": "application/json",
+        authorization: `Bearer ${handle.sessionToken}`,
+      },
+      body: JSON.stringify({
+        threadId: "wrap-t1",
+        runId: "wrap-r1",
+        messages: [{ role: "user", content: "hi" }],
+        forwardedProps: { providerId: "wrapper-locked" },
+      }),
+    });
+    expect(lockedRes.status).toBe(403);
+  });
+
+  it("performs single-pass placeholder substitution in buildConfigArgs without mutating prompt literals (P2-3)", async () => {
+    const dir = makeTempDir("pacehelm-single-pass-");
+    const echoArgs = writeNodeScript(
+      path.join(dir, "echo-args.js"),
+      "console.log(JSON.stringify(process.argv.slice(2)));\n",
+    );
+    const cfgPath = path.join(dir, "compare.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        providers: [
+          {
+            type: "cli",
+            id: "cfg-flag-model",
+            label: "Config Flag Model",
+            command: echoArgs,
+            argsTemplate: ["--prompt", "{{prompt}}"],
+            promptMode: "arg",
+            readOnlyMode: "enforced",
+            modelFlag: "--model",
+          },
+          {
+            type: "cli",
+            id: "cfg-inline-model",
+            label: "Config Inline Model",
+            command: echoArgs,
+            argsTemplate: ["--model={{model}}", "--", "{{prompt}}"],
+            promptMode: "arg",
+            readOnlyMode: "enforced",
+            modelFlag: "--model",
+          },
+        ],
+      }),
+    );
+
+    const detected = await detectLocalProvidersAsync({
+      configPath: cfgPath,
+      env: { PATH: path.dirname(process.execPath) },
+      autoProbeLocal: false,
+      scanCommonDirs: false,
+    });
+
+    const flagRes = await detected.adapters.find((a) => a.descriptor.id === "cfg-flag-model")!.runTurn({
+      threadId: "sp-t1",
+      runId: "sp-r1",
+      messages: [{ role: "user", content: "Explain {{model}} behavior" }],
+      model: "m2",
+      signal: AbortSignal.timeout(5_000),
+      timeoutMs: 5_000,
+    });
+    expect(JSON.parse(flagRes.text)).toEqual([
+      "--prompt",
+      "[user]\nExplain {{model}} behavior",
+      "--model",
+      "m2",
+    ]);
+
+    const inlineRes = await detected.adapters.find((a) => a.descriptor.id === "cfg-inline-model")!.runTurn({
+      threadId: "sp-t2",
+      runId: "sp-r2",
+      messages: [{ role: "user", content: "Literal {{model}} and $& {{prompt}}" }],
+      model: "m3",
+      signal: AbortSignal.timeout(5_000),
+      timeoutMs: 5_000,
+    });
+    expect(JSON.parse(inlineRes.text)).toEqual([
+      "--model=m3",
+      "--",
+      "[user]\nLiteral {{model}} and $& {{prompt}}",
+    ]);
   });
 });

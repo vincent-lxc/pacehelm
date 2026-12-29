@@ -111,6 +111,8 @@ export const LOCAL_UI_CSS = `:root {
   --primary: #1d4ed8;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
+select { max-width: 100%; }
 body {
   margin: 0;
   font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
@@ -145,6 +147,10 @@ body {
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
+}
+.controls-inline {
+  max-width: 100%;
+  min-width: 0;
 }
 .btn {
   display: inline-flex;

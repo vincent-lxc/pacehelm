@@ -240,6 +240,85 @@ function createUnavailableAdapter(descriptor: CompareProviderDescriptor): Compar
   };
 }
 
+function createHttpApiDescriptor(params: {
+  id: string;
+  label: string;
+  kind: "openai-compatible" | "anthropic" | "gemini" | "ollama";
+  defaultModel: string;
+  models?: readonly string[];
+  source: CompareProviderSource;
+  available?: boolean;
+  supportsModelSelect?: boolean;
+  unavailableReason?: string;
+}): CompareProviderDescriptor {
+  const models = params.models ?? [params.defaultModel];
+  return {
+    id: params.id,
+    label: params.label,
+    kind: params.kind,
+    available: params.available ?? true,
+    defaultModel: params.defaultModel,
+    models,
+    transport: "http",
+    source: params.source,
+    readOnlyMode: "stateless-api",
+    supportsModelSelect: params.supportsModelSelect ?? models.length > 1,
+    ...(params.unavailableReason ? { unavailableReason: params.unavailableReason } : {}),
+  };
+}
+
+function splitSystemAndConversationMessages(
+  messages: readonly AgUiMessage[],
+  systemInstruction?: string,
+): { systemText: string; conversation: AgUiMessage[] } {
+  const systemParts: string[] = [];
+  const conversation: AgUiMessage[] = [];
+  for (const msg of messages) {
+    if (msg.role === "system") {
+      systemParts.push(msg.content);
+    } else {
+      conversation.push(msg);
+    }
+  }
+  if (systemInstruction) systemParts.push(systemInstruction);
+  return {
+    systemText: systemParts.join("\n\n"),
+    conversation,
+  };
+}
+
+async function postJsonApi<T>(params: {
+  fetchImpl: typeof fetch;
+  url: string;
+  headers?: Record<string, string>;
+  body: unknown;
+  signal: AbortSignal;
+  timeoutMs: number;
+  errorPrefix: string;
+  secrets: readonly string[];
+}): Promise<T> {
+  const response = await params.fetchImpl(params.url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...params.headers,
+    },
+    redirect: "error",
+    signal: combineSignal(params.signal, params.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
+    body: JSON.stringify(params.body),
+  });
+  const rawBody = await readBoundedResponseText(response, MAX_UPSTREAM_RESPONSE_BYTES);
+  if (!response.ok) {
+    throw new Error(
+      redactBridgeSecrets(
+        `${params.errorPrefix} HTTP ${response.status}: ${rawBody.slice(0, 300)}`,
+        params.secrets,
+      ),
+    );
+  }
+  return JSON.parse(rawBody) as T;
+}
+
 function createOpenAiCompatibleAdapter(params: {
   id: string;
   label: string;
@@ -255,44 +334,23 @@ function createOpenAiCompatibleAdapter(params: {
 }): CompareProviderAdapter {
   const endpoint = `${trimTrailingSlashes(params.baseUrl)}/chat/completions`;
   return {
-    descriptor: {
+    descriptor: createHttpApiDescriptor({
       id: params.id,
       label: params.label,
       kind: params.kind,
-      available: true,
       defaultModel: params.defaultModel,
       models: params.models,
-      transport: "http",
       source: params.source,
-      readOnlyMode: "stateless-api",
-      supportsModelSelect: params.supportsModelSelect ?? params.models.length > 1,
-    },
+      supportsModelSelect: params.supportsModelSelect,
+    }),
     async runTurn(input) {
       const started = Date.now();
       const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
-      const headers: Record<string, string> = {
-        "content-type": "application/json",
-      };
+      const headers: Record<string, string> = {};
       if (params.apiKey) {
         headers.authorization = `Bearer ${params.apiKey}`;
       }
-      const response = await params.fetchImpl(endpoint, {
-        method: "POST",
-        headers,
-        redirect: "error",
-        signal: combineSignal(input.signal, input.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
-        body: JSON.stringify({
-          model,
-          messages: extractChatMessages(input.messages, input.systemInstruction),
-        }),
-      });
-      const rawBody = await readBoundedResponseText(response, MAX_UPSTREAM_RESPONSE_BYTES);
-      if (!response.ok) {
-        throw new Error(
-          redactBridgeSecrets(`${params.label} HTTP ${response.status}: ${rawBody.slice(0, 300)}`, params.secrets),
-        );
-      }
-      const data = JSON.parse(rawBody) as {
+      const data = await postJsonApi<{
         model?: string;
         choices?: Array<{ message?: { content?: string } }>;
         usage?: {
@@ -301,7 +359,19 @@ function createOpenAiCompatibleAdapter(params: {
           total_tokens?: number;
           prompt_tokens_details?: { cached_tokens?: number };
         };
-      };
+      }>({
+        fetchImpl: params.fetchImpl,
+        url: endpoint,
+        headers,
+        body: {
+          model,
+          messages: extractChatMessages(input.messages, input.systemInstruction),
+        },
+        signal: input.signal,
+        timeoutMs: input.timeoutMs,
+        errorPrefix: params.label,
+        secrets: params.secrets,
+      });
       const text = data.choices?.[0]?.message?.content ?? "";
       if (text) input.onDelta?.(text);
       return {
@@ -326,55 +396,43 @@ function createAnthropicAdapter(params: {
   secrets: readonly string[];
 }): CompareProviderAdapter {
   return {
-    descriptor: {
+    descriptor: createHttpApiDescriptor({
       id: "anthropic",
       label: "Anthropic API",
       kind: "anthropic",
-      available: true,
       defaultModel: params.defaultModel,
-      models: [params.defaultModel],
-      transport: "http",
       source: "env-api-key",
-      readOnlyMode: "stateless-api",
       supportsModelSelect: false,
-    },
+    }),
     async runTurn(input) {
       const started = Date.now();
       const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
-      const nonSystem = input.messages
-        .filter((msg) => msg.role !== "system")
-        .map((msg) => ({ role: msg.role, content: msg.content }));
-      const systemParts = input.messages
-        .filter((msg) => msg.role === "system")
-        .map((msg) => msg.content);
-      if (input.systemInstruction) systemParts.push(input.systemInstruction);
-      const response = await params.fetchImpl("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-api-key": params.apiKey,
-          "anthropic-version": "2023-06-01",
-        },
-        redirect: "error",
-        signal: combineSignal(input.signal, input.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
-        body: JSON.stringify({
-          model,
-          max_tokens: 1024,
-          ...(systemParts.length > 0 ? { system: systemParts.join("\n\n") } : {}),
-          messages: nonSystem,
-        }),
-      });
-      const rawBody = await readBoundedResponseText(response, MAX_UPSTREAM_RESPONSE_BYTES);
-      if (!response.ok) {
-        throw new Error(
-          redactBridgeSecrets(`Anthropic HTTP ${response.status}: ${rawBody.slice(0, 300)}`, params.secrets),
-        );
-      }
-      const data = JSON.parse(rawBody) as {
+      const { systemText, conversation } = splitSystemAndConversationMessages(
+        input.messages,
+        input.systemInstruction,
+      );
+      const data = await postJsonApi<{
         model?: string;
         content?: Array<{ type?: string; text?: string }>;
         usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number };
-      };
+      }>({
+        fetchImpl: params.fetchImpl,
+        url: "https://api.anthropic.com/v1/messages",
+        headers: {
+          "x-api-key": params.apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: {
+          model,
+          max_tokens: 1024,
+          ...(systemText ? { system: systemText } : {}),
+          messages: conversation.map((msg) => ({ role: msg.role, content: msg.content })),
+        },
+        signal: input.signal,
+        timeoutMs: input.timeoutMs,
+        errorPrefix: "Anthropic",
+        secrets: params.secrets,
+      });
       const text = (data.content ?? [])
         .filter((block) => block.type === "text" && typeof block.text === "string")
         .map((block) => block.text ?? "")
@@ -406,53 +464,23 @@ function createGeminiAdapter(params: {
   secrets: readonly string[];
 }): CompareProviderAdapter {
   return {
-    descriptor: {
+    descriptor: createHttpApiDescriptor({
       id: "gemini",
       label: "Gemini API",
       kind: "gemini",
-      available: true,
       defaultModel: params.defaultModel,
-      models: [params.defaultModel],
-      transport: "http",
       source: "env-api-key",
-      readOnlyMode: "stateless-api",
       supportsModelSelect: false,
-    },
+    }),
     async runTurn(input) {
       const started = Date.now();
       const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-      const contents = input.messages
-        .filter((msg) => msg.role !== "system")
-        .map((msg) => ({
-          role: msg.role === "assistant" ? "model" : "user",
-          parts: [{ text: msg.content }],
-        }));
-      const sysParts = input.messages.filter((m) => m.role === "system").map((m) => m.content);
-      if (input.systemInstruction) sysParts.push(input.systemInstruction);
-      const response = await params.fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          // Pass API key via header instead of query string to prevent URL/log exposure.
-          "x-goog-api-key": params.apiKey,
-        },
-        redirect: "error",
-        signal: combineSignal(input.signal, input.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
-        body: JSON.stringify({
-          ...(sysParts.length > 0
-            ? { system_instruction: { parts: [{ text: sysParts.join("\n\n") }] } }
-            : {}),
-          contents,
-        }),
-      });
-      const rawBody = await readBoundedResponseText(response, MAX_UPSTREAM_RESPONSE_BYTES);
-      if (!response.ok) {
-        throw new Error(
-          redactBridgeSecrets(`Gemini HTTP ${response.status}: ${rawBody.slice(0, 300)}`, params.secrets),
-        );
-      }
-      const data = JSON.parse(rawBody) as {
+      const { systemText, conversation } = splitSystemAndConversationMessages(
+        input.messages,
+        input.systemInstruction,
+      );
+      const data = await postJsonApi<{
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
         usageMetadata?: {
           promptTokenCount?: number;
@@ -460,7 +488,25 @@ function createGeminiAdapter(params: {
           totalTokenCount?: number;
           cachedContentTokenCount?: number;
         };
-      };
+      }>({
+        fetchImpl: params.fetchImpl,
+        url: endpoint,
+        headers: {
+          // Pass API key via header instead of query string to prevent URL/log exposure.
+          "x-goog-api-key": params.apiKey,
+        },
+        body: {
+          ...(systemText ? { system_instruction: { parts: [{ text: systemText }] } } : {}),
+          contents: conversation.map((msg) => ({
+            role: msg.role === "assistant" ? "model" : "user",
+            parts: [{ text: msg.content }],
+          })),
+        },
+        signal: input.signal,
+        timeoutMs: input.timeoutMs,
+        errorPrefix: "Gemini",
+        secrets: params.secrets,
+      });
       const text = (data.candidates?.[0]?.content?.parts ?? [])
         .map((p) => p.text ?? "")
         .join("");
@@ -931,7 +977,7 @@ interface DetectionContext {
   secretValues: string[];
   adapters: CompareProviderAdapter[];
   seenIds: Set<string>;
-  seenRealpaths: Set<string>;
+  seenExecutableKeys: Set<string>;
 }
 
 function createDetectionContext(options: DetectLocalProvidersOptions): DetectionContext {
@@ -954,19 +1000,38 @@ function createDetectionContext(options: DetectLocalProvidersOptions): Detection
     secretValues,
     adapters: [],
     seenIds: new Set(),
-    seenRealpaths: new Set(),
+    seenExecutableKeys: new Set(),
   };
+}
+
+interface RegisterAdapterOptions {
+  executableKey?: string;
+  allowSharedExecutable?: boolean;
+}
+
+function buildExecutableDedupKey(
+  found: DiscoveredExecutable,
+  platform: NodeJS.Platform | undefined,
+): string {
+  const base = path.basename(found.path);
+  if (platform === "win32") {
+    return `${base.toLowerCase()}\0${found.realpath.toLowerCase()}`;
+  }
+  return `${base}\0${found.realpath}`;
 }
 
 function registerAdapter(
   ctx: DetectionContext,
   adapter: CompareProviderAdapter,
-  realpath?: string,
+  options?: RegisterAdapterOptions,
 ): boolean {
   if (ctx.seenIds.has(adapter.descriptor.id)) return false;
-  if (realpath && ctx.seenRealpaths.has(realpath)) return false;
+  const key = options?.executableKey;
+  if (key && !options?.allowSharedExecutable && ctx.seenExecutableKeys.has(key)) {
+    return false;
+  }
   ctx.seenIds.add(adapter.descriptor.id);
-  if (realpath) ctx.seenRealpaths.add(realpath);
+  if (key) ctx.seenExecutableKeys.add(key);
   ctx.adapters.push(adapter);
   return true;
 }
@@ -977,21 +1042,20 @@ function buildConfigArgs(
   model: string | undefined,
 ): string[] {
   let replacedModel = false;
-  const out = cfg.argsTemplate.map((slot) => {
-    let next = slot;
-    if (cfg.promptMode !== "stdin" && next.includes("{{prompt}}")) {
-      next = next.replaceAll("{{prompt}}", prompt);
-    }
-    if (next.includes("{{model}}")) {
+  const templateSepIdx = cfg.argsTemplate.indexOf("--");
+  const allowPromptSub = cfg.promptMode !== "stdin";
+  const out = cfg.argsTemplate.map((slot) =>
+    slot.replace(/\{\{(prompt|model)\}\}/g, (match, token: string) => {
+      if (token === "prompt") {
+        return allowPromptSub ? prompt : match;
+      }
       replacedModel = true;
-      next = next.replaceAll("{{model}}", model ?? cfg.defaultModel ?? "");
-    }
-    return next;
-  });
+      return model ?? cfg.defaultModel ?? "";
+    }),
+  );
   if (cfg.modelFlag && model && !replacedModel) {
-    const sepIdx = out.indexOf("--");
-    if (sepIdx !== -1) {
-      out.splice(sepIdx, 0, cfg.modelFlag, model);
+    if (templateSepIdx !== -1) {
+      out.splice(templateSepIdx, 0, cfg.modelFlag, model);
     } else {
       out.push(cfg.modelFlag, model);
     }
@@ -1070,7 +1134,10 @@ function registerConfigProviderSync(
         models: cfg.models,
         platform: ctx.discoveryOpts.platform,
       }),
-      found.realpath,
+      {
+        executableKey: buildExecutableDedupKey(found, ctx.discoveryOpts.platform),
+        allowSharedExecutable: true,
+      },
     );
     return;
   }
@@ -1098,7 +1165,10 @@ function registerConfigProviderSync(
       models: cfg.models,
       platform: ctx.discoveryOpts.platform,
     }),
-    found.realpath,
+    {
+      executableKey: buildExecutableDedupKey(found, ctx.discoveryOpts.platform),
+      allowSharedExecutable: true,
+    },
   );
 }
 
@@ -1131,21 +1201,21 @@ async function registerConfigProvidersAsync(ctx: DetectionContext): Promise<void
       if (models.length === 0) {
         registerAdapter(
           ctx,
-          createUnavailableAdapter({
-            id: provider.id,
-            label: provider.label,
-            kind: "openai-compatible",
-            available: false,
-            defaultModel: provider.defaultModel ?? "none",
-            models: [],
-            transport: "http",
-            source: "config",
-            readOnlyMode: "stateless-api",
-            supportsModelSelect: false,
-            unavailableReason: probe.reachable
-              ? "No models reported by endpoint."
-              : "Configured endpoint is unreachable.",
-          }),
+          createUnavailableAdapter(
+            createHttpApiDescriptor({
+              id: provider.id,
+              label: provider.label,
+              kind: "openai-compatible",
+              available: false,
+              defaultModel: provider.defaultModel ?? "none",
+              models: [],
+              source: "config",
+              supportsModelSelect: false,
+              unavailableReason: probe.reachable
+                ? "No models reported by endpoint."
+                : "Configured endpoint is unreachable.",
+            }),
+          ),
         );
         continue;
       }
@@ -1210,7 +1280,10 @@ function registerExplicitAcpSpecs(ctx: DetectionContext): void {
         source: "cli-flag",
         platform: ctx.discoveryOpts.platform,
       }),
-      found.realpath,
+      {
+        executableKey: buildExecutableDedupKey(found, ctx.discoveryOpts.platform),
+        allowSharedExecutable: true,
+      },
     );
   }
 }
@@ -1353,6 +1426,85 @@ function registerOllamaAdapterSync(ctx: DetectionContext): void {
   );
 }
 
+interface ProbedRuntimeSpec {
+  id: string;
+  label: string;
+  kind: "openai-compatible" | "ollama";
+  baseUrl: string;
+  explicit: boolean;
+  preferredModel?: string;
+  unreachableDefaultModel?: string;
+  unreachableReason: string;
+  emptyModelsReason: string;
+  probe: () => Promise<{ reachable: boolean; models: string[] }>;
+}
+
+async function registerProbedRuntime(
+  ctx: DetectionContext,
+  spec: ProbedRuntimeSpec,
+): Promise<void> {
+  const probe = await spec.probe();
+  if (!probe.reachable) {
+    if (spec.explicit) {
+      registerAdapter(
+        ctx,
+        createUnavailableAdapter(
+          createHttpApiDescriptor({
+            id: spec.id,
+            label: spec.label,
+            kind: spec.kind,
+            available: false,
+            defaultModel: spec.unreachableDefaultModel ?? "none",
+            models: [],
+            source: "detected-runtime",
+            supportsModelSelect: false,
+            unavailableReason: spec.unreachableReason,
+          }),
+        ),
+      );
+    }
+    return;
+  }
+  if (probe.models.length === 0) {
+    registerAdapter(
+      ctx,
+      createUnavailableAdapter(
+        createHttpApiDescriptor({
+          id: spec.id,
+          label: spec.label,
+          kind: spec.kind,
+          available: false,
+          defaultModel: "none",
+          models: [],
+          source: "detected-runtime",
+          supportsModelSelect: false,
+          unavailableReason: spec.emptyModelsReason,
+        }),
+      ),
+    );
+    return;
+  }
+  const defaultModel =
+    spec.preferredModel && probe.models.includes(spec.preferredModel)
+      ? spec.preferredModel
+      : probe.models[0];
+  registerAdapter(
+    ctx,
+    createOpenAiCompatibleAdapter({
+      id: spec.id,
+      label: spec.label,
+      kind: spec.kind,
+      baseUrl: spec.baseUrl,
+      defaultModel,
+      models: probe.models,
+      fetchImpl: ctx.fetchImpl,
+      secrets: ctx.secretValues,
+      source: "detected-runtime",
+      supportsModelSelect: probe.models.length > 1,
+    }),
+  );
+}
+
 async function registerLocalRuntimesAsync(ctx: DetectionContext): Promise<void> {
   const shouldProbe = ctx.options.autoProbeLocal !== false;
   const explicitOllama = ctx.options.ollamaUrl?.trim() || ctx.env.OLLAMA_HOST?.trim() || undefined;
@@ -1369,132 +1521,38 @@ async function registerLocalRuntimesAsync(ctx: DetectionContext): Promise<void> 
   const lmStudioTarget = normalizeHostUrl(explicitLmStudio ?? DEFAULT_LM_STUDIO_URL);
 
   const tasks: Array<Promise<void>> = [
-    (async () => {
-      const probe = await probeOllamaModels({
-        baseUrl: ollamaTarget.origin,
-        fetchImpl: ctx.fetchImpl,
-        timeoutMs: ctx.probeTimeoutMs,
-      });
-      if (!probe.reachable) {
-        if (explicitOllama) {
-          registerAdapter(
-            ctx,
-            createUnavailableAdapter({
-              id: "ollama",
-              label: "Ollama (local)",
-              kind: "ollama",
-              available: false,
-              defaultModel: ctx.env.OLLAMA_MODEL ?? "none",
-              models: [],
-              transport: "http",
-              source: "detected-runtime",
-              readOnlyMode: "stateless-api",
-              supportsModelSelect: false,
-              unavailableReason: "Local Ollama server is unreachable.",
-            }),
-          );
-        }
-        return;
-      }
-      if (probe.models.length === 0) {
-        registerAdapter(
-          ctx,
-          createUnavailableAdapter({
-            id: "ollama",
-            label: "Ollama (local)",
-            kind: "ollama",
-            available: false,
-            defaultModel: "none",
-            models: [],
-            transport: "http",
-            source: "detected-runtime",
-            readOnlyMode: "stateless-api",
-            supportsModelSelect: false,
-            unavailableReason: "No models pulled (run ollama pull <model>).",
-          }),
-        );
-        return;
-      }
-      const preferred = ctx.env.OLLAMA_MODEL?.trim();
-      const defaultModel = preferred && probe.models.includes(preferred) ? preferred : probe.models[0];
-      registerAdapter(
-        ctx,
-        createOpenAiCompatibleAdapter({
-          id: "ollama",
-          label: "Ollama (local)",
-          kind: "ollama",
-          baseUrl: `${ollamaTarget.origin}/v1`,
-          defaultModel,
-          models: probe.models,
+    registerProbedRuntime(ctx, {
+      id: "ollama",
+      label: "Ollama (local)",
+      kind: "ollama",
+      baseUrl: `${ollamaTarget.origin}/v1`,
+      explicit: Boolean(explicitOllama),
+      preferredModel: ctx.env.OLLAMA_MODEL?.trim(),
+      unreachableDefaultModel: ctx.env.OLLAMA_MODEL ?? "none",
+      unreachableReason: "Local Ollama server is unreachable.",
+      emptyModelsReason: "No models pulled (run ollama pull <model>).",
+      probe: () =>
+        probeOllamaModels({
+          baseUrl: ollamaTarget.origin,
           fetchImpl: ctx.fetchImpl,
-          secrets: ctx.secretValues,
-          source: "detected-runtime",
-          supportsModelSelect: probe.models.length > 1,
+          timeoutMs: ctx.probeTimeoutMs,
         }),
-      );
-    })(),
-    (async () => {
-      const probe = await probeOpenAiModels({
-        modelsUrl: `${lmStudioTarget.origin}/v1/models`,
-        fetchImpl: ctx.fetchImpl,
-        timeoutMs: ctx.probeTimeoutMs,
-      });
-      if (!probe.reachable) {
-        if (explicitLmStudio) {
-          registerAdapter(
-            ctx,
-            createUnavailableAdapter({
-              id: "lm-studio",
-              label: "LM Studio (local)",
-              kind: "openai-compatible",
-              available: false,
-              defaultModel: "none",
-              models: [],
-              transport: "http",
-              source: "detected-runtime",
-              readOnlyMode: "stateless-api",
-              supportsModelSelect: false,
-              unavailableReason: "Local LM Studio server is unreachable.",
-            }),
-          );
-        }
-        return;
-      }
-      if (probe.models.length === 0) {
-        registerAdapter(
-          ctx,
-          createUnavailableAdapter({
-            id: "lm-studio",
-            label: "LM Studio (local)",
-            kind: "openai-compatible",
-            available: false,
-            defaultModel: "none",
-            models: [],
-            transport: "http",
-            source: "detected-runtime",
-            readOnlyMode: "stateless-api",
-            supportsModelSelect: false,
-            unavailableReason: "No models loaded in LM Studio.",
-          }),
-        );
-        return;
-      }
-      registerAdapter(
-        ctx,
-        createOpenAiCompatibleAdapter({
-          id: "lm-studio",
-          label: "LM Studio (local)",
-          kind: "openai-compatible",
-          baseUrl: `${lmStudioTarget.origin}/v1`,
-          defaultModel: probe.models[0],
-          models: probe.models,
+    }),
+    registerProbedRuntime(ctx, {
+      id: "lm-studio",
+      label: "LM Studio (local)",
+      kind: "openai-compatible",
+      baseUrl: `${lmStudioTarget.origin}/v1`,
+      explicit: Boolean(explicitLmStudio),
+      unreachableReason: "Local LM Studio server is unreachable.",
+      emptyModelsReason: "No models loaded in LM Studio.",
+      probe: () =>
+        probeOpenAiModels({
+          modelsUrl: `${lmStudioTarget.origin}/v1/models`,
           fetchImpl: ctx.fetchImpl,
-          secrets: ctx.secretValues,
-          source: "detected-runtime",
-          supportsModelSelect: probe.models.length > 1,
+          timeoutMs: ctx.probeTimeoutMs,
         }),
-      );
-    })(),
+    }),
   ];
 
   // Explicit opt-in only for llama-server / vLLM — never blind scan ports 8080/8000.
@@ -1505,49 +1563,21 @@ async function registerLocalRuntimesAsync(ctx: DetectionContext): Promise<void> 
     if (!rawUrl) continue;
     const { baseUrl, modelsUrl } = buildModelsEndpointFromBase(rawUrl);
     tasks.push(
-      (async () => {
-        const probe = await probeOpenAiModels({
-          modelsUrl,
-          fetchImpl: ctx.fetchImpl,
-          timeoutMs: ctx.probeTimeoutMs,
-        });
-        if (!probe.reachable || probe.models.length === 0) {
-          registerAdapter(
-            ctx,
-            createUnavailableAdapter({
-              id,
-              label,
-              kind: "openai-compatible",
-              available: false,
-              defaultModel: "none",
-              models: [],
-              transport: "http",
-              source: "detected-runtime",
-              readOnlyMode: "stateless-api",
-              supportsModelSelect: false,
-              unavailableReason: probe.reachable
-                ? `No models reported by ${label}.`
-                : `${label} is unreachable.`,
-            }),
-          );
-          return;
-        }
-        registerAdapter(
-          ctx,
-          createOpenAiCompatibleAdapter({
-            id,
-            label,
-            kind: "openai-compatible",
-            baseUrl,
-            defaultModel: probe.models[0],
-            models: probe.models,
+      registerProbedRuntime(ctx, {
+        id,
+        label,
+        kind: "openai-compatible",
+        baseUrl,
+        explicit: true,
+        unreachableReason: `${label} is unreachable.`,
+        emptyModelsReason: `No models reported by ${label}.`,
+        probe: () =>
+          probeOpenAiModels({
+            modelsUrl,
             fetchImpl: ctx.fetchImpl,
-            secrets: ctx.secretValues,
-            source: "detected-runtime",
-            supportsModelSelect: probe.models.length > 1,
+            timeoutMs: ctx.probeTimeoutMs,
           }),
-        );
-      })(),
+      }),
     );
   }
 
@@ -1585,114 +1615,98 @@ interface NativeCliSpec {
   buildArgs: (prompt: string, model: string | undefined) => readonly string[];
 }
 
+function defineNativeCliSpec(
+  key: BuiltinCliKey,
+  label: string,
+  binaries: readonly string[],
+  authEnvKeys: readonly string[],
+  baseArgs: readonly string[],
+  modelFlag: string,
+  promptFlag: string,
+  modelBeforeBaseArgs = false,
+): NativeCliSpec {
+  return {
+    key,
+    id: `${key}-cli`,
+    label,
+    binaries,
+    authEnvKeys,
+    buildArgs: (prompt, model) => {
+      const modelArgs = model ? [modelFlag, model] : [];
+      return modelBeforeBaseArgs
+        ? [...modelArgs, ...baseArgs, promptFlag, prompt]
+        : [...baseArgs, ...modelArgs, promptFlag, prompt];
+    },
+  };
+}
+
 const NATIVE_READONLY_CLI_SPECS: readonly NativeCliSpec[] = [
-  {
-    key: "claude",
-    id: "claude-cli",
-    label: "Claude CLI (read-only)",
-    binaries: ["claude"],
-    authEnvKeys: ["ANTHROPIC_API_KEY"],
-    buildArgs: (prompt, model) => [
-      "-p",
-      "--output-format",
-      "text",
-      "--permission-mode",
-      "plan",
-      ...(model ? ["--model", model] : []),
-      "--",
-      prompt,
-    ],
-  },
-  {
-    key: "codex",
-    id: "codex-cli",
-    label: "Codex CLI (read-only)",
-    binaries: ["codex"],
-    authEnvKeys: ["OPENAI_API_KEY"],
-    buildArgs: (prompt, model) => [
-      "exec",
-      "--sandbox",
-      "read-only",
-      "--skip-git-repo-check",
-      ...(model ? ["-m", model] : []),
-      "--",
-      prompt,
-    ],
-  },
-  {
-    key: "gemini",
-    id: "gemini-cli",
-    label: "Gemini CLI (read-only)",
-    binaries: ["gemini"],
-    authEnvKeys: ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GEMINI_CLI_HOME"],
-    buildArgs: (prompt, model) => [
-      ...(model ? ["-m", model] : []),
-      "--approval-mode",
-      "plan",
-      "-p",
-      prompt,
-    ],
-  },
-  {
-    key: "qwen",
-    id: "qwen-cli",
-    label: "Qwen CLI (read-only)",
-    binaries: ["qwen"],
-    authEnvKeys: ["OPENAI_API_KEY", "DASHSCOPE_API_KEY", "QWEN_API_KEY"],
-    buildArgs: (prompt, model) => [
-      ...(model ? ["-m", model] : []),
-      "--approval-mode",
-      "plan",
-      "-p",
-      prompt,
-    ],
-  },
-  {
-    key: "kimi",
-    id: "kimi-cli",
-    label: "Kimi CLI (read-only)",
-    binaries: ["kimi"],
-    authEnvKeys: ["MOONSHOT_API_KEY", "KIMI_API_KEY"],
-    buildArgs: (prompt, model) => [
-      ...(model ? ["-m", model] : []),
-      "--plan",
-      "-p",
-      prompt,
-    ],
-  },
-  {
-    key: "cursor",
-    id: "cursor-cli",
-    label: "Cursor CLI (read-only)",
-    binaries: ["cursor-agent"],
-    authEnvKeys: ["CURSOR_API_KEY"],
-    buildArgs: (prompt, model) => [
-      "-p",
-      "--mode=plan",
-      "--output-format",
-      "text",
-      ...(model ? ["--model", model] : []),
-      "--",
-      prompt,
-    ],
-  },
-  {
-    key: "aider",
-    id: "aider-cli",
-    label: "Aider CLI (read-only)",
-    binaries: ["aider"],
-    authEnvKeys: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"],
-    buildArgs: (prompt, model) => [
-      "--chat-mode",
-      "ask",
-      "--no-git",
-      "--no-auto-commits",
-      "--yes",
-      ...(model ? ["--model", model] : []),
-      "--message",
-      prompt,
-    ],
-  },
+  defineNativeCliSpec(
+    "claude",
+    "Claude CLI (read-only)",
+    ["claude"],
+    ["ANTHROPIC_API_KEY"],
+    ["-p", "--output-format", "text", "--permission-mode", "plan"],
+    "--model",
+    "--",
+  ),
+  defineNativeCliSpec(
+    "codex",
+    "Codex CLI (read-only)",
+    ["codex"],
+    ["OPENAI_API_KEY"],
+    ["exec", "--sandbox", "read-only", "--skip-git-repo-check"],
+    "-m",
+    "--",
+  ),
+  defineNativeCliSpec(
+    "gemini",
+    "Gemini CLI (read-only)",
+    ["gemini"],
+    ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GEMINI_CLI_HOME"],
+    ["--approval-mode", "plan"],
+    "-m",
+    "-p",
+    true,
+  ),
+  defineNativeCliSpec(
+    "qwen",
+    "Qwen CLI (read-only)",
+    ["qwen"],
+    ["OPENAI_API_KEY", "DASHSCOPE_API_KEY", "QWEN_API_KEY"],
+    ["--approval-mode", "plan"],
+    "-m",
+    "-p",
+    true,
+  ),
+  defineNativeCliSpec(
+    "kimi",
+    "Kimi CLI (read-only)",
+    ["kimi"],
+    ["MOONSHOT_API_KEY", "KIMI_API_KEY"],
+    ["--plan"],
+    "-m",
+    "-p",
+    true,
+  ),
+  defineNativeCliSpec(
+    "cursor",
+    "Cursor CLI (read-only)",
+    ["cursor-agent"],
+    ["CURSOR_API_KEY"],
+    ["-p", "--mode=plan", "--output-format", "text"],
+    "--model",
+    "--",
+  ),
+  defineNativeCliSpec(
+    "aider",
+    "Aider CLI (read-only)",
+    ["aider"],
+    ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"],
+    ["--chat-mode", "ask", "--no-git", "--no-auto-commits", "--yes"],
+    "--model",
+    "--message",
+  ),
 ];
 
 interface BuiltinAcpCliSpec {
@@ -1761,7 +1775,9 @@ function registerNativeCliSpec(
       readOnlyMode: "enforced",
       platform: ctx.discoveryOpts.platform,
     }),
-    skipRealpathDedup ? undefined : found.realpath,
+    skipRealpathDedup
+      ? undefined
+      : { executableKey: buildExecutableDedupKey(found, ctx.discoveryOpts.platform) },
   );
 }
 
@@ -1789,7 +1805,9 @@ function registerNonReadOnlyAmp(ctx: DetectionContext): void {
       unavailableReason: unlocked ? undefined : LOCKED_CLI_REASON,
       platform: ctx.discoveryOpts.platform,
     }),
-    isOverride ? undefined : ampFound.realpath,
+    isOverride
+      ? undefined
+      : { executableKey: buildExecutableDedupKey(ampFound, ctx.discoveryOpts.platform) },
   );
 }
 
@@ -1813,7 +1831,9 @@ function registerBuiltinAcpClis(ctx: DetectionContext): void {
         source: "detected-cli",
         platform: ctx.discoveryOpts.platform,
       }),
-      isOverride ? undefined : found.realpath,
+      isOverride
+        ? undefined
+        : { executableKey: buildExecutableDedupKey(found, ctx.discoveryOpts.platform) },
     );
   }
 }
@@ -1848,6 +1868,26 @@ async function registerCliAdaptersAsync(ctx: DetectionContext): Promise<void> {
   registerNonReadOnlyAmp(ctx);
 }
 
+function registerAgUiIfConfigured(ctx: DetectionContext): void {
+  if (!ctx.options.agUiUrl) return;
+  registerAdapter(
+    ctx,
+    createAgUiUpstreamAdapter({
+      endpointUrl: ctx.options.agUiUrl,
+      fetchImpl: ctx.fetchImpl,
+      secrets: ctx.secretValues,
+    }),
+  );
+}
+
+function finalizeDetectionResult(ctx: DetectionContext): DetectedProvidersResult {
+  return {
+    adapters: ctx.adapters,
+    descriptors: ctx.adapters.map((adapter) => adapter.descriptor),
+    secretValues: ctx.secretValues,
+  };
+}
+
 /**
  * Synchronously discovers locally configured providers without probing network ports
  * or executing binaries, preserving backward compatibility.
@@ -1856,17 +1896,7 @@ export function detectLocalProviders(
   options: DetectLocalProvidersOptions = {},
 ): DetectedProvidersResult {
   const ctx = createDetectionContext(options);
-
-  if (options.agUiUrl) {
-    registerAdapter(
-      ctx,
-      createAgUiUpstreamAdapter({
-        endpointUrl: options.agUiUrl,
-        fetchImpl: ctx.fetchImpl,
-        secrets: ctx.secretValues,
-      }),
-    );
-  }
+  registerAgUiIfConfigured(ctx);
 
   const cfg = loadCompareConfig({
     configPath: options.configPath,
@@ -1884,11 +1914,7 @@ export function detectLocalProviders(
   registerOllamaAdapterSync(ctx);
   registerCliAdaptersSync(ctx);
 
-  return {
-    adapters: ctx.adapters,
-    descriptors: ctx.adapters.map((adapter) => adapter.descriptor),
-    secretValues: ctx.secretValues,
-  };
+  return finalizeDetectionResult(ctx);
 }
 
 /**
@@ -1899,17 +1925,7 @@ export async function detectLocalProvidersAsync(
   options: DetectLocalProvidersOptions = {},
 ): Promise<DetectedProvidersResult> {
   const ctx = createDetectionContext(options);
-
-  if (options.agUiUrl) {
-    registerAdapter(
-      ctx,
-      createAgUiUpstreamAdapter({
-        endpointUrl: options.agUiUrl,
-        fetchImpl: ctx.fetchImpl,
-        secrets: ctx.secretValues,
-      }),
-    );
-  }
+  registerAgUiIfConfigured(ctx);
 
   await registerConfigProvidersAsync(ctx);
   registerExplicitAcpSpecs(ctx);
@@ -1917,9 +1933,5 @@ export async function detectLocalProvidersAsync(
   await registerLocalRuntimesAsync(ctx);
   await registerCliAdaptersAsync(ctx);
 
-  return {
-    adapters: ctx.adapters,
-    descriptors: ctx.adapters.map((adapter) => adapter.descriptor),
-    secretValues: ctx.secretValues,
-  };
+  return finalizeDetectionResult(ctx);
 }
