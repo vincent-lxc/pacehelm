@@ -17,9 +17,10 @@ import {
   renderPairPageHtml,
 } from "./local-ui.ts";
 import {
-  detectLocalProviders,
+  detectLocalProvidersAsync,
   type CompareProviderAdapter,
   type CompareProviderDescriptor,
+  type DetectedProvidersResult,
   type DetectLocalProvidersOptions,
 } from "./providers.ts";
 import {
@@ -35,6 +36,7 @@ import {
   MAX_REQUEST_BODY_BYTES,
   timingSafeTokenEqual,
 } from "./security.ts";
+import { readComparePackageVersion } from "./version.ts";
 
 export interface CompareBridgeServerOptions {
   bindHost?: string;
@@ -46,6 +48,8 @@ export interface CompareBridgeServerOptions {
   secretValues?: readonly string[];
   detectOptions?: DetectLocalProvidersOptions;
   runnerOptions?: DualCompareRunnerOptions;
+  rescanProviders?: () => Promise<DetectedProvidersResult>;
+  rescanCooldownMs?: number;
 }
 
 export interface CompareBridgeServerHandle {
@@ -53,9 +57,11 @@ export interface CompareBridgeServerHandle {
   port: number;
   sessionToken: string;
   allowedOrigins: ReadonlySet<string>;
-  providers: readonly CompareProviderDescriptor[];
+  readonly providers: readonly CompareProviderDescriptor[];
   close: () => Promise<void>;
 }
+
+const DEFAULT_RESCAN_COOLDOWN_MS = 2_000;
 
 const ThreadActionSchema = z.object({
   threadId: z.string().min(1).max(160),
@@ -167,13 +173,34 @@ function isLocalAssetPath(pathname: string): boolean {
   );
 }
 
-function pickProvider(
+function selectProviderForRun(
   adapters: readonly CompareProviderAdapter[],
   providerId: string | undefined,
-): CompareProviderAdapter | null {
-  if (adapters.length === 0) return null;
-  if (!providerId) return adapters[0];
-  return adapters.find((adapter) => adapter.descriptor.id === providerId) ?? null;
+): { adapter: CompareProviderAdapter } | { status: 400 | 403; error: string } {
+  if (adapters.length === 0) {
+    return { status: 400, error: "No matching local provider is configured." };
+  }
+  if (providerId) {
+    const match = adapters.find((adapter) => adapter.descriptor.id === providerId);
+    if (!match) {
+      return { status: 400, error: "No matching local provider is configured." };
+    }
+    if (!match.descriptor.available) {
+      return {
+        status: 403,
+        error: match.descriptor.unavailableReason ?? "Selected provider is unavailable.",
+      };
+    }
+    return { adapter: match };
+  }
+  const firstAvailable = adapters.find((adapter) => adapter.descriptor.available);
+  if (firstAvailable) {
+    return { adapter: firstAvailable };
+  }
+  return {
+    status: 403,
+    error: adapters[0].descriptor.unavailableReason ?? "No available local provider is unlocked.",
+  };
 }
 
 /**
@@ -185,14 +212,23 @@ export async function startCompareBridgeServer(
   const bindHost = assertLoopbackBindHost(options.bindHost ?? DEFAULT_COMPARE_BIND_HOST);
   const requestedPort = options.port ?? DEFAULT_COMPARE_PORT;
   const sessionToken = options.sessionToken ?? generateSessionToken();
-  const detected = options.providers
+  const rescanCooldownMs = options.rescanCooldownMs ?? DEFAULT_RESCAN_COOLDOWN_MS;
+  const rescanFn =
+    options.rescanProviders ?? (() => detectLocalProvidersAsync(options.detectOptions));
+  const initial = options.providers
     ? {
         adapters: options.providers,
         descriptors: options.providers.map((p) => p.descriptor),
         secretValues: [...(options.secretValues ?? [])],
       }
-    : detectLocalProviders(options.detectOptions);
-  const secretValues = [...detected.secretValues, sessionToken];
+    : await detectLocalProvidersAsync(options.detectOptions);
+
+  let currentAdapters = [...initial.adapters];
+  let currentDescriptors = [...initial.descriptors];
+  let currentSecretValues = [...new Set([...initial.secretValues, sessionToken])];
+  let inFlightRescan: Promise<DetectedProvidersResult> | null = null;
+  let lastRescanCompletedAt = 0;
+
   const runner = new DualCompareRunner(options.runnerOptions);
   let activePort = requestedPort;
   let allowedOrigins: Set<string> = new Set();
@@ -239,11 +275,13 @@ export async function startCompareBridgeServer(
     }
 
     const lane: CompareLane = laneOverride ?? parsed.data.forwardedProps?.lane ?? "pacehelm";
-    const provider = pickProvider(detected.adapters, parsed.data.forwardedProps?.providerId);
-    if (!provider) {
-      writeJson(res, 400, { error: "No matching local provider is configured." }, corsHeaders);
+    const selected = selectProviderForRun(currentAdapters, parsed.data.forwardedProps?.providerId);
+    if (!("adapter" in selected)) {
+      writeJson(res, selected.status, { error: selected.error }, corsHeaders);
       return;
     }
+    const provider = selected.adapter;
+    const secretsSnapshot = currentSecretValues;
 
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
@@ -274,13 +312,74 @@ export async function startCompareBridgeServer(
         provider,
         signal: abortController.signal,
         onEvent: emit,
-        secrets: secretValues,
+        secrets: secretsSnapshot,
       });
     } finally {
       req.removeListener("close", onClose);
       res.removeListener("close", onClose);
       if (!res.writableEnded) {
         res.end();
+      }
+    }
+  }
+
+  async function handleRescanRoute(
+    res: http.ServerResponse,
+    corsHeaders: Record<string, string>,
+  ): Promise<void> {
+    if (inFlightRescan) {
+      try {
+        await inFlightRescan;
+        writeJson(
+          res,
+          200,
+          { ok: true, providers: currentDescriptors, rescanned: true, coalesced: true },
+          corsHeaders,
+        );
+      } catch {
+        writeJson(res, 500, { error: "Provider rescan failed." }, corsHeaders);
+      }
+      return;
+    }
+
+    const elapsed = Date.now() - lastRescanCompletedAt;
+    if (lastRescanCompletedAt > 0 && elapsed < rescanCooldownMs) {
+      const retryAfterMs = Math.max(1, rescanCooldownMs - elapsed);
+      writeJson(
+        res,
+        429,
+        {
+          error: "Provider rescan is cooling down.",
+          retryAfterMs,
+          providers: currentDescriptors,
+        },
+        {
+          ...corsHeaders,
+          "retry-after": String(Math.ceil(retryAfterMs / 1000)),
+        },
+      );
+      return;
+    }
+
+    const scanPromise = rescanFn();
+    inFlightRescan = scanPromise;
+    try {
+      const next = await scanPromise;
+      currentAdapters = [...next.adapters];
+      currentDescriptors = [...next.descriptors];
+      currentSecretValues = [...new Set([...next.secretValues, sessionToken])];
+      lastRescanCompletedAt = Date.now();
+      writeJson(
+        res,
+        200,
+        { ok: true, providers: currentDescriptors, rescanned: true },
+        corsHeaders,
+      );
+    } catch {
+      writeJson(res, 500, { error: "Provider rescan failed." }, corsHeaders);
+    } finally {
+      if (inFlightRescan === scanPromise) {
+        inFlightRescan = null;
       }
     }
   }
@@ -338,8 +437,9 @@ export async function startCompareBridgeServer(
       {
         ok: true,
         contractVersion: AG_UI_COMPARE_CONTRACT_VERSION,
-        packageVersion: "0.4.0",
-        providers: detected.descriptors,
+        packageVersion: readComparePackageVersion(),
+        capabilities: { rescan: true },
+        providers: currentDescriptors,
         replayScenarios: COMPARE_REPLAY_SCENARIOS,
       },
       corsHeaders,
@@ -405,6 +505,10 @@ export async function startCompareBridgeServer(
     }
     if (pathname === "/ag-ui/pacehelm") {
       await handleAuthenticatedSse(req, res, "pacehelm", corsHeaders);
+      return true;
+    }
+    if (pathname === "/ag-ui/providers/rescan") {
+      await handleRescanRoute(res, corsHeaders);
       return true;
     }
     if (pathname === "/ag-ui/undo" || pathname === "/ag-ui/reset") {
@@ -483,7 +587,9 @@ export async function startCompareBridgeServer(
     port: activePort,
     sessionToken,
     allowedOrigins,
-    providers: detected.descriptors,
+    get providers() {
+      return currentDescriptors;
+    },
     close,
   };
 }

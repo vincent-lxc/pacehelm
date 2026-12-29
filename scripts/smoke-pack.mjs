@@ -37,6 +37,14 @@ const REQUIRED_TAR_ENTRIES = [
   "package/dist/ag-ui/index.d.ts",
   "package/dist/compare/index.js",
   "package/dist/compare/index.d.ts",
+  "package/dist/compare/acp-client.js",
+  "package/dist/compare/acp-client.d.ts",
+  "package/dist/compare/config.js",
+  "package/dist/compare/config.d.ts",
+  "package/dist/compare/discovery.js",
+  "package/dist/compare/discovery.d.ts",
+  "package/dist/compare/version.js",
+  "package/dist/compare/version.d.ts",
   "package/dist/compare/cli.js",
 ];
 
@@ -390,7 +398,9 @@ import {
   parseAgUiSseChunk,
 } from ${JSON.stringify(`${pkgName}/ag-ui`)};
 import {
+  detectLocalProvidersAsync,
   parseCompareCliArgs,
+  runAcpPrompt,
   startCompareBridgeServer,
 } from ${JSON.stringify(`${pkgName}/compare`)};
 
@@ -412,6 +422,8 @@ assert.equal(typeof encodeAgUiSseEvent, "function");
 assert.equal(typeof parseAgUiSseChunk, "function");
 assert.equal(typeof parseCompareCliArgs, "function");
 assert.equal(typeof startCompareBridgeServer, "function");
+assert.equal(typeof detectLocalProvidersAsync, "function");
+assert.equal(typeof runAcpPrompt, "function");
 assert.equal(normalizeLifecycleLocale("zh-TW"), "zh-Hant");
 assert.equal(normalizeLifecycleLocale("zh-CN"), "zh-Hans");
 assert.equal(normalizeLifecycleLocale("en-US"), "en");
@@ -440,7 +452,14 @@ console.log("ESM runtime smoke PASSED:", {
     if (!cliHelpOut.includes("pacehelm compare")) {
       throw new Error(`Unexpected CLI --help output: ${cliHelpOut}`);
     }
-    console.log("CLI bin smoke PASSED (compare --help).");
+    const cliVersionOut = execFileSync(process.execPath, [extractedCliPath, "--version"], {
+      cwd: consumerDir,
+      encoding: "utf8",
+    }).trim();
+    if (cliVersionOut !== String(pkg.version)) {
+      throw new Error(`Expected CLI --version ${JSON.stringify(pkg.version)}, got ${JSON.stringify(cliVersionOut)}`);
+    }
+    console.log("CLI bin smoke PASSED (compare --help & --version).");
 
     // 2. Consumer TypeScript check under both NodeNext and bundler moduleResolution across all 6 entrypoints.
     const tsCheckSource = `
@@ -463,6 +482,8 @@ import {
   type CompareLaneState,
 } from ${JSON.stringify(`${pkgName}/ag-ui`)};
 import {
+  detectLocalProvidersAsync,
+  runAcpPrompt,
   startCompareBridgeServer,
   type CompareBridgeServerHandle,
 } from ${JSON.stringify(`${pkgName}/compare`)};
@@ -485,6 +506,8 @@ export const _badge = ClarifyingBadge;
 export const _menuRow = PaceHelmModelMenuRow;
 export const _scenarios = COMPARE_REPLAY_SCENARIOS;
 export const _startBridge = startCompareBridgeServer;
+export const _detectAsync = detectLocalProvidersAsync;
+export const _runAcp = runAcpPrompt;
 `;
     fs.writeFileSync(path.join(consumerDir, "smoke-types.tsx"), tsCheckSource, "utf8");
 

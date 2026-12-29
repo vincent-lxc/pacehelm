@@ -3,13 +3,29 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  isValidForwardedModelId,
   PROVIDER_USAGE_SOURCE_NOTE,
   parseAgUiSseChunk,
   type AgUiMessage,
   type AgUiRunInput,
   type CompareProviderUsage,
 } from "../ag-ui/events.ts";
+import { runAcpPrompt } from "./acp-client.ts";
+import { loadCompareConfig, type CompareConfigProvider } from "./config.ts";
 import {
+  findExecutable,
+  probeOllamaModels,
+  probeOpenAiModels,
+  readBoundedResponseText,
+  resolveExecutableForSpawn,
+  verifyCursorAgentFingerprint,
+  type DiscoveredExecutable,
+  type ExecutableDiscoveryOptions,
+} from "./discovery.ts";
+import {
+  buildMinimalCliEnv,
+  createStreamingSecretRedactor,
+  extractProxyCredentialSecrets,
   MAX_CLI_STREAM_BYTES,
   MAX_UPSTREAM_RESPONSE_BYTES,
   redactBridgeSecrets,
@@ -25,6 +41,35 @@ export type CompareProviderKind =
   | "cli-agent"
   | "ag-ui-upstream";
 
+export type CompareProviderTransport = "http" | "cli-oneshot" | "acp-stdio" | "ag-ui-sse";
+
+export type CompareProviderSource =
+  | "detected-cli"
+  | "detected-runtime"
+  | "env-api-key"
+  | "config"
+  | "cli-flag";
+
+export type CompareProviderReadOnlyMode =
+  | "enforced"
+  | "best-effort"
+  | "unrestricted"
+  | "stateless-api";
+
+export type BuiltinCliKey =
+  | "claude"
+  | "codex"
+  | "gemini"
+  | "qwen"
+  | "kimi"
+  | "cursor"
+  | "aider"
+  | "opencode"
+  | "copilot"
+  | "kiro"
+  | "goose"
+  | "amp";
+
 export interface CompareProviderDescriptor {
   id: string;
   label: string;
@@ -32,6 +77,11 @@ export interface CompareProviderDescriptor {
   available: boolean;
   defaultModel: string;
   models: readonly string[];
+  transport?: CompareProviderTransport;
+  source?: CompareProviderSource;
+  readOnlyMode?: CompareProviderReadOnlyMode;
+  supportsModelSelect?: boolean;
+  unavailableReason?: string;
 }
 
 export interface ProviderTurnInput {
@@ -58,16 +108,28 @@ export interface CompareProviderAdapter {
   runTurn(input: ProviderTurnInput): Promise<ProviderTurnResult>;
 }
 
+export interface AcpCliSpec {
+  id: string;
+  binary: string;
+}
+
 export interface DetectLocalProvidersOptions {
   env?: NodeJS.ProcessEnv;
   agUiUrl?: string;
   ollamaUrl?: string;
   fetchImpl?: typeof fetch;
-  cliBinaryOverrides?: {
-    claude?: string | null;
-    codex?: string | null;
-  };
+  cliBinaryOverrides?: Partial<Record<BuiltinCliKey, string | null>>;
   cliTimeoutMs?: number;
+  allowNonReadOnlyCli?: boolean;
+  autoProbeLocal?: boolean;
+  probeTimeoutMs?: number;
+  configPath?: string;
+  acpSpecs?: readonly AcpCliSpec[];
+  scanCommonDirs?: boolean;
+  extraBinDirs?: readonly string[];
+  platform?: NodeJS.Platform;
+  execPath?: string;
+  verifyAgentFingerprint?: (binaryPath: string) => Promise<boolean>;
 }
 
 export interface DetectedProvidersResult {
@@ -78,65 +140,39 @@ export interface DetectedProvidersResult {
 
 const DEFAULT_HTTP_TIMEOUT_MS = 60_000;
 const DEFAULT_CLI_TIMEOUT_MS = 90_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 500;
 const DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434";
-const MINIMAL_ENV_KEYS = ["PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "NO_COLOR"] as const;
+const DEFAULT_LM_STUDIO_URL = "http://127.0.0.1:1234";
+const LOCKED_CLI_REASON =
+  "No native read-only flag; restart in terminal with --allow-non-readonly-cli to enable (runs in temp cwd only).";
 
-function buildMinimalCliEnv(
+function addUniqueSecret(secretValues: string[], value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  if (!secretValues.includes(trimmed)) {
+    secretValues.push(trimmed);
+  }
+  return trimmed;
+}
+
+function trackEnvKeysAsSecrets(
   sourceEnv: NodeJS.ProcessEnv,
-  allowedExtraKeys: readonly string[],
-): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = {};
-  for (const key of MINIMAL_ENV_KEYS) {
-    if (sourceEnv[key] !== undefined) out[key] = sourceEnv[key];
+  keys: readonly string[],
+  secretValues: string[],
+): void {
+  for (const key of keys) {
+    if (/(?:KEY|TOKEN|SECRET|PASSWORD)/i.test(key)) {
+      addUniqueSecret(secretValues, sourceEnv[key]);
+    }
   }
-  for (const key of allowedExtraKeys) {
-    if (sourceEnv[key] !== undefined) out[key] = sourceEnv[key];
-  }
-  return out;
 }
 
-function findExecutableOnPath(binaryName: string, pathVar: string | undefined): string | null {
-  if (!pathVar) return null;
-  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
-  for (const dir of pathVar.split(path.delimiter)) {
-    if (!dir) continue;
-    for (const ext of exts) {
-      const candidate = path.join(dir, `${binaryName}${ext}`);
-      try {
-        fs.accessSync(candidate, fs.constants.X_OK);
-        if (fs.statSync(candidate).isFile()) {
-          return candidate;
-        }
-      } catch {
-        // Continue scanning PATH entries.
-      }
-    }
+function assertValidRequestedModel(model: string | undefined): string | undefined {
+  if (model === undefined) return undefined;
+  if (!isValidForwardedModelId(model)) {
+    throw new Error("Invalid model identifier.");
   }
-  return null;
-}
-
-async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
-  if (!response.body) {
-    const text = await response.text();
-    if (Buffer.byteLength(text, "utf8") > maxBytes) {
-      throw new Error(`Upstream response exceeded ${maxBytes} byte limit.`);
-    }
-    return text;
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error(`Upstream response exceeded ${maxBytes} byte limit.`);
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
+  return model;
 }
 
 function combineSignal(signal: AbortSignal, timeoutMs: number): AbortSignal {
@@ -194,6 +230,95 @@ function buildCliPrompt(messages: readonly AgUiMessage[], systemInstruction?: st
   return parts.join("\n\n");
 }
 
+function createUnavailableAdapter(descriptor: CompareProviderDescriptor): CompareProviderAdapter {
+  const lockedDescriptor: CompareProviderDescriptor = { ...descriptor, available: false };
+  return {
+    descriptor: lockedDescriptor,
+    async runTurn() {
+      throw new Error(lockedDescriptor.unavailableReason ?? "Selected provider is unavailable.");
+    },
+  };
+}
+
+function createHttpApiDescriptor(params: {
+  id: string;
+  label: string;
+  kind: "openai-compatible" | "anthropic" | "gemini" | "ollama";
+  defaultModel: string;
+  models?: readonly string[];
+  source: CompareProviderSource;
+  available?: boolean;
+  supportsModelSelect?: boolean;
+  unavailableReason?: string;
+}): CompareProviderDescriptor {
+  const models = params.models ?? [params.defaultModel];
+  return {
+    id: params.id,
+    label: params.label,
+    kind: params.kind,
+    available: params.available ?? true,
+    defaultModel: params.defaultModel,
+    models,
+    transport: "http",
+    source: params.source,
+    readOnlyMode: "stateless-api",
+    supportsModelSelect: params.supportsModelSelect ?? models.length > 1,
+    ...(params.unavailableReason ? { unavailableReason: params.unavailableReason } : {}),
+  };
+}
+
+function splitSystemAndConversationMessages(
+  messages: readonly AgUiMessage[],
+  systemInstruction?: string,
+): { systemText: string; conversation: AgUiMessage[] } {
+  const systemParts: string[] = [];
+  const conversation: AgUiMessage[] = [];
+  for (const msg of messages) {
+    if (msg.role === "system") {
+      systemParts.push(msg.content);
+    } else {
+      conversation.push(msg);
+    }
+  }
+  if (systemInstruction) systemParts.push(systemInstruction);
+  return {
+    systemText: systemParts.join("\n\n"),
+    conversation,
+  };
+}
+
+async function postJsonApi<T>(params: {
+  fetchImpl: typeof fetch;
+  url: string;
+  headers?: Record<string, string>;
+  body: unknown;
+  signal: AbortSignal;
+  timeoutMs: number;
+  errorPrefix: string;
+  secrets: readonly string[];
+}): Promise<T> {
+  const response = await params.fetchImpl(params.url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...params.headers,
+    },
+    redirect: "error",
+    signal: combineSignal(params.signal, params.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
+    body: JSON.stringify(params.body),
+  });
+  const rawBody = await readBoundedResponseText(response, MAX_UPSTREAM_RESPONSE_BYTES);
+  if (!response.ok) {
+    throw new Error(
+      redactBridgeSecrets(
+        `${params.errorPrefix} HTTP ${response.status}: ${rawBody.slice(0, 300)}`,
+        params.secrets,
+      ),
+    );
+  }
+  return JSON.parse(rawBody) as T;
+}
+
 function createOpenAiCompatibleAdapter(params: {
   id: string;
   label: string;
@@ -204,43 +329,28 @@ function createOpenAiCompatibleAdapter(params: {
   models: readonly string[];
   fetchImpl: typeof fetch;
   secrets: readonly string[];
+  source: CompareProviderSource;
+  supportsModelSelect?: boolean;
 }): CompareProviderAdapter {
   const endpoint = `${trimTrailingSlashes(params.baseUrl)}/chat/completions`;
   return {
-    descriptor: {
+    descriptor: createHttpApiDescriptor({
       id: params.id,
       label: params.label,
       kind: params.kind,
-      available: true,
       defaultModel: params.defaultModel,
       models: params.models,
-    },
+      source: params.source,
+      supportsModelSelect: params.supportsModelSelect,
+    }),
     async runTurn(input) {
       const started = Date.now();
-      const model = input.model ?? params.defaultModel;
-      const headers: Record<string, string> = {
-        "content-type": "application/json",
-      };
+      const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
+      const headers: Record<string, string> = {};
       if (params.apiKey) {
         headers.authorization = `Bearer ${params.apiKey}`;
       }
-      const response = await params.fetchImpl(endpoint, {
-        method: "POST",
-        headers,
-        redirect: "error",
-        signal: combineSignal(input.signal, input.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
-        body: JSON.stringify({
-          model,
-          messages: extractChatMessages(input.messages, input.systemInstruction),
-        }),
-      });
-      const rawBody = await readBoundedText(response, MAX_UPSTREAM_RESPONSE_BYTES);
-      if (!response.ok) {
-        throw new Error(
-          redactBridgeSecrets(`${params.label} HTTP ${response.status}: ${rawBody.slice(0, 300)}`, params.secrets),
-        );
-      }
-      const data = JSON.parse(rawBody) as {
+      const data = await postJsonApi<{
         model?: string;
         choices?: Array<{ message?: { content?: string } }>;
         usage?: {
@@ -249,7 +359,19 @@ function createOpenAiCompatibleAdapter(params: {
           total_tokens?: number;
           prompt_tokens_details?: { cached_tokens?: number };
         };
-      };
+      }>({
+        fetchImpl: params.fetchImpl,
+        url: endpoint,
+        headers,
+        body: {
+          model,
+          messages: extractChatMessages(input.messages, input.systemInstruction),
+        },
+        signal: input.signal,
+        timeoutMs: input.timeoutMs,
+        errorPrefix: params.label,
+        secrets: params.secrets,
+      });
       const text = data.choices?.[0]?.message?.content ?? "";
       if (text) input.onDelta?.(text);
       return {
@@ -274,51 +396,43 @@ function createAnthropicAdapter(params: {
   secrets: readonly string[];
 }): CompareProviderAdapter {
   return {
-    descriptor: {
+    descriptor: createHttpApiDescriptor({
       id: "anthropic",
       label: "Anthropic API",
       kind: "anthropic",
-      available: true,
       defaultModel: params.defaultModel,
-      models: [params.defaultModel],
-    },
+      source: "env-api-key",
+      supportsModelSelect: false,
+    }),
     async runTurn(input) {
       const started = Date.now();
-      const model = input.model ?? params.defaultModel;
-      const nonSystem = input.messages
-        .filter((msg) => msg.role !== "system")
-        .map((msg) => ({ role: msg.role, content: msg.content }));
-      const systemParts = input.messages
-        .filter((msg) => msg.role === "system")
-        .map((msg) => msg.content);
-      if (input.systemInstruction) systemParts.push(input.systemInstruction);
-      const response = await params.fetchImpl("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-api-key": params.apiKey,
-          "anthropic-version": "2023-06-01",
-        },
-        redirect: "error",
-        signal: combineSignal(input.signal, input.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
-        body: JSON.stringify({
-          model,
-          max_tokens: 1024,
-          ...(systemParts.length > 0 ? { system: systemParts.join("\n\n") } : {}),
-          messages: nonSystem,
-        }),
-      });
-      const rawBody = await readBoundedText(response, MAX_UPSTREAM_RESPONSE_BYTES);
-      if (!response.ok) {
-        throw new Error(
-          redactBridgeSecrets(`Anthropic HTTP ${response.status}: ${rawBody.slice(0, 300)}`, params.secrets),
-        );
-      }
-      const data = JSON.parse(rawBody) as {
+      const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
+      const { systemText, conversation } = splitSystemAndConversationMessages(
+        input.messages,
+        input.systemInstruction,
+      );
+      const data = await postJsonApi<{
         model?: string;
         content?: Array<{ type?: string; text?: string }>;
         usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number };
-      };
+      }>({
+        fetchImpl: params.fetchImpl,
+        url: "https://api.anthropic.com/v1/messages",
+        headers: {
+          "x-api-key": params.apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: {
+          model,
+          max_tokens: 1024,
+          ...(systemText ? { system: systemText } : {}),
+          messages: conversation.map((msg) => ({ role: msg.role, content: msg.content })),
+        },
+        signal: input.signal,
+        timeoutMs: input.timeoutMs,
+        errorPrefix: "Anthropic",
+        secrets: params.secrets,
+      });
       const text = (data.content ?? [])
         .filter((block) => block.type === "text" && typeof block.text === "string")
         .map((block) => block.text ?? "")
@@ -350,49 +464,23 @@ function createGeminiAdapter(params: {
   secrets: readonly string[];
 }): CompareProviderAdapter {
   return {
-    descriptor: {
+    descriptor: createHttpApiDescriptor({
       id: "gemini",
       label: "Gemini API",
       kind: "gemini",
-      available: true,
       defaultModel: params.defaultModel,
-      models: [params.defaultModel],
-    },
+      source: "env-api-key",
+      supportsModelSelect: false,
+    }),
     async runTurn(input) {
       const started = Date.now();
-      const model = input.model ?? params.defaultModel;
+      const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-      const contents = input.messages
-        .filter((msg) => msg.role !== "system")
-        .map((msg) => ({
-          role: msg.role === "assistant" ? "model" : "user",
-          parts: [{ text: msg.content }],
-        }));
-      const sysParts = input.messages.filter((m) => m.role === "system").map((m) => m.content);
-      if (input.systemInstruction) sysParts.push(input.systemInstruction);
-      const response = await params.fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          // Pass API key via header instead of query string to prevent URL/log exposure.
-          "x-goog-api-key": params.apiKey,
-        },
-        redirect: "error",
-        signal: combineSignal(input.signal, input.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
-        body: JSON.stringify({
-          ...(sysParts.length > 0
-            ? { system_instruction: { parts: [{ text: sysParts.join("\n\n") }] } }
-            : {}),
-          contents,
-        }),
-      });
-      const rawBody = await readBoundedText(response, MAX_UPSTREAM_RESPONSE_BYTES);
-      if (!response.ok) {
-        throw new Error(
-          redactBridgeSecrets(`Gemini HTTP ${response.status}: ${rawBody.slice(0, 300)}`, params.secrets),
-        );
-      }
-      const data = JSON.parse(rawBody) as {
+      const { systemText, conversation } = splitSystemAndConversationMessages(
+        input.messages,
+        input.systemInstruction,
+      );
+      const data = await postJsonApi<{
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
         usageMetadata?: {
           promptTokenCount?: number;
@@ -400,7 +488,25 @@ function createGeminiAdapter(params: {
           totalTokenCount?: number;
           cachedContentTokenCount?: number;
         };
-      };
+      }>({
+        fetchImpl: params.fetchImpl,
+        url: endpoint,
+        headers: {
+          // Pass API key via header instead of query string to prevent URL/log exposure.
+          "x-goog-api-key": params.apiKey,
+        },
+        body: {
+          ...(systemText ? { system_instruction: { parts: [{ text: systemText }] } } : {}),
+          contents: conversation.map((msg) => ({
+            role: msg.role === "assistant" ? "model" : "user",
+            parts: [{ text: msg.content }],
+          })),
+        },
+        signal: input.signal,
+        timeoutMs: input.timeoutMs,
+        errorPrefix: "Gemini",
+        secrets: params.secrets,
+      });
       const text = (data.candidates?.[0]?.content?.parts ?? [])
         .map((p) => p.text ?? "")
         .join("");
@@ -511,6 +617,10 @@ function createAgUiUpstreamAdapter(params: {
       available: true,
       defaultModel: validated.host,
       models: [validated.host],
+      transport: "ag-ui-sse",
+      source: "cli-flag",
+      readOnlyMode: "stateless-api",
+      supportsModelSelect: false,
     },
     async runTurn(input) {
       const started = Date.now();
@@ -530,7 +640,7 @@ function createAgUiUpstreamAdapter(params: {
         body: JSON.stringify(payload),
       });
       if (!response.ok) {
-        const errBody = await readBoundedText(response, MAX_UPSTREAM_RESPONSE_BYTES);
+        const errBody = await readBoundedResponseText(response, MAX_UPSTREAM_RESPONSE_BYTES);
         throw new Error(
           redactBridgeSecrets(`AG-UI upstream HTTP ${response.status}: ${errBody.slice(0, 300)}`, params.secrets),
         );
@@ -563,6 +673,10 @@ export interface RunCliSubprocessOptions {
   secrets?: readonly string[];
   maxStreamBytes?: number;
   killGraceMs?: number;
+  stdinText?: string;
+  onDelta?: (delta: string) => void;
+  platform?: NodeJS.Platform;
+  nodeExecPath?: string;
 }
 
 function safeRemoveDir(dirPath: string): void {
@@ -575,17 +689,23 @@ function safeRemoveDir(dirPath: string): void {
 
 /**
  * Runs a local CLI agent strictly with shell: false, an isolated temp cwd removed on exit,
- * explicit timeout termination (SIGTERM -> SIGKILL), and bounded stdout/stderr buffers.
+ * static .cmd shim resolution on Windows, explicit timeout termination (SIGTERM -> SIGKILL),
+ * and bounded stdout/stderr buffers.
  */
 export async function runCliSubprocess(options: RunCliSubprocessOptions): Promise<string> {
   if (options.signal.aborted) {
     throw new Error("CLI execution aborted.");
   }
 
+  const target = resolveExecutableForSpawn(options.binaryPath, {
+    platform: options.platform,
+    nodeExecPath: options.nodeExecPath,
+  });
   const maxBytes = options.maxStreamBytes ?? MAX_CLI_STREAM_BYTES;
   const secrets = options.secrets ?? [];
   const killGraceMs = options.killGraceMs ?? 2_000;
   const tempCwd = fs.mkdtempSync(path.join(os.tmpdir(), "pacehelm-compare-cli-"));
+  fs.chmodSync(tempCwd, 0o700);
 
   try {
     return await new Promise<string>((resolve, reject) => {
@@ -598,12 +718,23 @@ export async function runCliSubprocess(options: RunCliSubprocessOptions): Promis
       let killTimer: ReturnType<typeof setTimeout> | null = null;
       let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
-      const child = spawn(options.binaryPath, [...options.args], {
+      const streamRedactor = options.onDelta
+        ? createStreamingSecretRedactor(secrets, options.onDelta)
+        : null;
+
+      const child = spawn(target.command, [...target.prefixArgs, ...options.args], {
         shell: false,
         cwd: tempCwd,
         env: options.env,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: options.stdinText !== undefined ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
       });
+
+      if (options.stdinText !== undefined && child.stdin) {
+        child.stdin.on("error", () => {
+          // Ignore broken pipe when child exits early without reading stdin.
+        });
+        child.stdin.end(options.stdinText, "utf8");
+      }
 
       const clearKillTimer = () => {
         if (killTimer) {
@@ -670,6 +801,7 @@ export async function runCliSubprocess(options: RunCliSubprocessOptions): Promis
             terminateChild(`CLI stdout exceeded ${maxBytes} byte limit.`);
             return;
           }
+          streamRedactor?.push(chunk.toString("utf8"));
         } else {
           stderrBytes += chunk.byteLength;
           if (stderrBytes > maxBytes) {
@@ -699,6 +831,7 @@ export async function runCliSubprocess(options: RunCliSubprocessOptions): Promis
         const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
         const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
         if (code === 0) {
+          streamRedactor?.flush();
           resolve(redactBridgeSecrets(stdoutText, secrets));
           return;
         }
@@ -712,39 +845,65 @@ export async function runCliSubprocess(options: RunCliSubprocessOptions): Promis
 }
 
 function createCliAdapter(params: {
-  id: "claude-cli" | "codex-cli";
+  id: string;
   label: string;
   binaryPath: string;
   sourceEnv: NodeJS.ProcessEnv;
   authEnvKeys: readonly string[];
-  buildArgs: (prompt: string) => readonly string[];
+  buildArgs: (prompt: string, model: string | undefined) => readonly string[];
+  stdinPrompt?: boolean;
   timeoutMs: number;
   secrets: readonly string[];
+  source: CompareProviderSource;
+  readOnlyMode: CompareProviderReadOnlyMode;
+  available?: boolean;
+  unavailableReason?: string;
+  defaultModel?: string;
+  models?: readonly string[];
+  platform?: NodeJS.Platform;
 }): CompareProviderAdapter {
+  const defaultModel = params.defaultModel ?? params.id;
+  const models = params.models && params.models.length > 0 ? params.models : [defaultModel];
+  const available = params.available ?? true;
+  const descriptor: CompareProviderDescriptor = {
+    id: params.id,
+    label: params.label,
+    kind: "cli-agent",
+    available,
+    defaultModel,
+    models,
+    transport: "cli-oneshot",
+    source: params.source,
+    readOnlyMode: params.readOnlyMode,
+    supportsModelSelect: models.length > 1,
+    ...(params.unavailableReason ? { unavailableReason: params.unavailableReason } : {}),
+  };
+
+  if (!available) {
+    return createUnavailableAdapter(descriptor);
+  }
+
   return {
-    descriptor: {
-      id: params.id,
-      label: params.label,
-      kind: "cli-agent",
-      available: true,
-      defaultModel: params.id,
-      models: [params.id],
-    },
+    descriptor,
     async runTurn(input) {
       const started = Date.now();
+      const requestedModel = assertValidRequestedModel(input.model);
+      const effectiveModel = requestedModel && requestedModel !== params.id ? requestedModel : undefined;
       const prompt = buildCliPrompt(input.messages, input.systemInstruction);
       const output = await runCliSubprocess({
         binaryPath: params.binaryPath,
-        args: params.buildArgs(prompt),
+        args: params.buildArgs(prompt, effectiveModel),
         env: buildMinimalCliEnv(params.sourceEnv, params.authEnvKeys),
         timeoutMs: input.timeoutMs || params.timeoutMs,
         signal: input.signal,
         secrets: params.secrets,
+        ...(params.stdinPrompt ? { stdinText: prompt } : {}),
+        ...(input.onDelta ? { onDelta: input.onDelta } : {}),
+        platform: params.platform,
       });
-      if (output) input.onDelta?.(output);
       return {
         text: output,
-        modelLabel: params.id,
+        modelLabel: effectiveModel ?? defaultModel,
         durationMs: Date.now() - started,
         providerUsage: null,
       };
@@ -752,31 +911,394 @@ function createCliAdapter(params: {
   };
 }
 
-function trackOptionalSecret(
-  value: string | undefined,
-  secretValues: string[],
-): string | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed) return undefined;
-  secretValues.push(trimmed);
-  return trimmed;
+function createAcpAdapter(params: {
+  id: string;
+  label: string;
+  binaryPath: string;
+  args: readonly string[];
+  sourceEnv: NodeJS.ProcessEnv;
+  authEnvKeys: readonly string[];
+  timeoutMs: number;
+  secrets: readonly string[];
+  source: CompareProviderSource;
+  defaultModel?: string;
+  models?: readonly string[];
+  platform?: NodeJS.Platform;
+}): CompareProviderAdapter {
+  const defaultModel = params.defaultModel ?? params.id;
+  const models = params.models && params.models.length > 0 ? params.models : [defaultModel];
+  return {
+    descriptor: {
+      id: params.id,
+      label: params.label,
+      kind: "cli-agent",
+      available: true,
+      defaultModel,
+      models,
+      transport: "acp-stdio",
+      source: params.source,
+      readOnlyMode: "enforced",
+      supportsModelSelect: models.length > 1,
+    },
+    async runTurn(input) {
+      const started = Date.now();
+      const requestedModel = assertValidRequestedModel(input.model);
+      const effectiveModel = requestedModel && requestedModel !== params.id ? requestedModel : undefined;
+      const prompt = buildCliPrompt(input.messages, input.systemInstruction);
+      const result = await runAcpPrompt({
+        binaryPath: params.binaryPath,
+        args: params.args,
+        env: buildMinimalCliEnv(params.sourceEnv, params.authEnvKeys),
+        prompt,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        timeoutMs: input.timeoutMs || params.timeoutMs,
+        signal: input.signal,
+        secrets: params.secrets,
+        onDelta: input.onDelta,
+        platform: params.platform,
+      });
+      return {
+        text: result.text,
+        modelLabel: result.modelLabel ?? effectiveModel ?? defaultModel,
+        durationMs: Date.now() - started,
+        providerUsage: null,
+      };
+    },
+  };
 }
 
-function registerApiAdapters(params: {
+interface DetectionContext {
+  options: DetectLocalProvidersOptions;
   env: NodeJS.ProcessEnv;
   fetchImpl: typeof fetch;
+  cliTimeoutMs: number;
+  probeTimeoutMs: number;
+  discoveryOpts: ExecutableDiscoveryOptions;
   secretValues: string[];
   adapters: CompareProviderAdapter[];
-}): void {
-  const { env, fetchImpl, secretValues, adapters } = params;
-  const openaiKey = trackOptionalSecret(env.OPENAI_API_KEY, secretValues);
+  seenIds: Set<string>;
+  seenExecutableKeys: Set<string>;
+}
+
+function createDetectionContext(options: DetectLocalProvidersOptions): DetectionContext {
+  const env = options.env ?? process.env;
+  const secretValues: string[] = [...extractProxyCredentialSecrets(env)];
+  const discoveryOpts: ExecutableDiscoveryOptions = {
+    env,
+    platform: options.platform ?? process.platform,
+    execPath: options.execPath ?? process.execPath,
+    scanCommonDirs: options.scanCommonDirs ?? (options.env === undefined),
+    extraBinDirs: options.extraBinDirs,
+  };
+  return {
+    options,
+    env,
+    fetchImpl: options.fetchImpl ?? globalThis.fetch,
+    cliTimeoutMs: options.cliTimeoutMs ?? DEFAULT_CLI_TIMEOUT_MS,
+    probeTimeoutMs: options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
+    discoveryOpts,
+    secretValues,
+    adapters: [],
+    seenIds: new Set(),
+    seenExecutableKeys: new Set(),
+  };
+}
+
+interface RegisterAdapterOptions {
+  executableKey?: string;
+  allowSharedExecutable?: boolean;
+}
+
+function buildExecutableDedupKey(
+  found: DiscoveredExecutable,
+  platform: NodeJS.Platform | undefined,
+): string {
+  const base = path.basename(found.path);
+  if (platform === "win32") {
+    return `${base.toLowerCase()}\0${found.realpath.toLowerCase()}`;
+  }
+  return `${base}\0${found.realpath}`;
+}
+
+function registerAdapter(
+  ctx: DetectionContext,
+  adapter: CompareProviderAdapter,
+  options?: RegisterAdapterOptions,
+): boolean {
+  if (ctx.seenIds.has(adapter.descriptor.id)) return false;
+  const key = options?.executableKey;
+  if (key && !options?.allowSharedExecutable && ctx.seenExecutableKeys.has(key)) {
+    return false;
+  }
+  ctx.seenIds.add(adapter.descriptor.id);
+  if (key) ctx.seenExecutableKeys.add(key);
+  ctx.adapters.push(adapter);
+  return true;
+}
+
+function buildConfigArgs(
+  cfg: Extract<CompareConfigProvider, { type: "cli" }>,
+  prompt: string,
+  model: string | undefined,
+): string[] {
+  let replacedModel = false;
+  const templateSepIdx = cfg.argsTemplate.indexOf("--");
+  const allowPromptSub = cfg.promptMode !== "stdin";
+  const out = cfg.argsTemplate.map((slot) =>
+    slot.replace(/\{\{(prompt|model)\}\}/g, (match, token: string) => {
+      if (token === "prompt") {
+        return allowPromptSub ? prompt : match;
+      }
+      replacedModel = true;
+      return model ?? cfg.defaultModel ?? "";
+    }),
+  );
+  if (cfg.modelFlag && model && !replacedModel) {
+    if (templateSepIdx !== -1) {
+      out.splice(templateSepIdx, 0, cfg.modelFlag, model);
+    } else {
+      out.push(cfg.modelFlag, model);
+    }
+  }
+  return out;
+}
+
+function registerConfigProviderSync(
+  ctx: DetectionContext,
+  cfg: CompareConfigProvider,
+): void {
+  if (cfg.type === "openai-compatible") {
+    const apiKey = cfg.apiKeyEnv ? addUniqueSecret(ctx.secretValues, ctx.env[cfg.apiKeyEnv]) : undefined;
+    const models = cfg.models && cfg.models.length > 0
+      ? cfg.models
+      : cfg.defaultModel
+        ? [cfg.defaultModel]
+        : ["default"];
+    const defaultModel = cfg.defaultModel ?? models[0];
+    registerAdapter(
+      ctx,
+      createOpenAiCompatibleAdapter({
+        id: cfg.id,
+        label: cfg.label,
+        kind: "openai-compatible",
+        baseUrl: cfg.baseUrl,
+        apiKey,
+        defaultModel,
+        models,
+        fetchImpl: ctx.fetchImpl,
+        secrets: ctx.secretValues,
+        source: "config",
+        supportsModelSelect: models.length > 1,
+      }),
+    );
+    return;
+  }
+
+  const found = findExecutable(cfg.command, ctx.discoveryOpts);
+  if (!found) {
+    registerAdapter(
+      ctx,
+      createUnavailableAdapter({
+        id: cfg.id,
+        label: cfg.label,
+        kind: "cli-agent",
+        available: false,
+        defaultModel: cfg.defaultModel ?? cfg.id,
+        models: cfg.models ?? [cfg.defaultModel ?? cfg.id],
+        transport: cfg.type === "acp" ? "acp-stdio" : "cli-oneshot",
+        source: "config",
+        readOnlyMode: cfg.type === "acp" ? "enforced" : cfg.readOnlyMode,
+        unavailableReason: "Configured executable not found on host.",
+      }),
+    );
+    return;
+  }
+
+  const envKeys = cfg.envKeys ?? [];
+  trackEnvKeysAsSecrets(ctx.env, envKeys, ctx.secretValues);
+
+  if (cfg.type === "acp") {
+    registerAdapter(
+      ctx,
+      createAcpAdapter({
+        id: cfg.id,
+        label: cfg.label,
+        binaryPath: found.path,
+        args: cfg.args ?? [],
+        sourceEnv: ctx.env,
+        authEnvKeys: envKeys,
+        timeoutMs: ctx.cliTimeoutMs,
+        secrets: ctx.secretValues,
+        source: "config",
+        defaultModel: cfg.defaultModel,
+        models: cfg.models,
+        platform: ctx.discoveryOpts.platform,
+      }),
+      {
+        executableKey: buildExecutableDedupKey(found, ctx.discoveryOpts.platform),
+        allowSharedExecutable: true,
+      },
+    );
+    return;
+  }
+
+  const unlocked =
+    cfg.readOnlyMode === "enforced" ||
+    Boolean(cfg.allowNonReadOnly || ctx.options.allowNonReadOnlyCli);
+  registerAdapter(
+    ctx,
+    createCliAdapter({
+      id: cfg.id,
+      label: cfg.label,
+      binaryPath: found.path,
+      sourceEnv: ctx.env,
+      authEnvKeys: envKeys,
+      buildArgs: (prompt, model) => buildConfigArgs(cfg, prompt, model),
+      stdinPrompt: cfg.promptMode === "stdin",
+      timeoutMs: ctx.cliTimeoutMs,
+      secrets: ctx.secretValues,
+      source: "config",
+      readOnlyMode: cfg.readOnlyMode,
+      available: unlocked,
+      unavailableReason: unlocked ? undefined : LOCKED_CLI_REASON,
+      defaultModel: cfg.defaultModel,
+      models: cfg.models,
+      platform: ctx.discoveryOpts.platform,
+    }),
+    {
+      executableKey: buildExecutableDedupKey(found, ctx.discoveryOpts.platform),
+      allowSharedExecutable: true,
+    },
+  );
+}
+
+async function registerConfigProvidersAsync(ctx: DetectionContext): Promise<void> {
+  const cfg = loadCompareConfig({
+    configPath: ctx.options.configPath,
+    env: ctx.env,
+    platform: ctx.discoveryOpts.platform,
+  });
+  if (!cfg) return;
+
+  for (const provider of cfg.providers) {
+    if (provider.type === "openai-compatible" && provider.discoverModels) {
+      const apiKey = provider.apiKeyEnv
+        ? addUniqueSecret(ctx.secretValues, ctx.env[provider.apiKeyEnv])
+        : undefined;
+      const modelsUrl = `${trimTrailingSlashes(provider.baseUrl)}/models`;
+      const probe = await probeOpenAiModels({
+        modelsUrl,
+        apiKey,
+        fetchImpl: ctx.fetchImpl,
+        timeoutMs: ctx.probeTimeoutMs,
+      });
+      const fallbackModels = provider.models && provider.models.length > 0
+        ? provider.models
+        : provider.defaultModel
+          ? [provider.defaultModel]
+          : [];
+      const models = probe.models.length > 0 ? probe.models : fallbackModels;
+      if (models.length === 0) {
+        registerAdapter(
+          ctx,
+          createUnavailableAdapter(
+            createHttpApiDescriptor({
+              id: provider.id,
+              label: provider.label,
+              kind: "openai-compatible",
+              available: false,
+              defaultModel: provider.defaultModel ?? "none",
+              models: [],
+              source: "config",
+              supportsModelSelect: false,
+              unavailableReason: probe.reachable
+                ? "No models reported by endpoint."
+                : "Configured endpoint is unreachable.",
+            }),
+          ),
+        );
+        continue;
+      }
+      const defaultModel =
+        provider.defaultModel && models.includes(provider.defaultModel)
+          ? provider.defaultModel
+          : models[0];
+      registerAdapter(
+        ctx,
+        createOpenAiCompatibleAdapter({
+          id: provider.id,
+          label: provider.label,
+          kind: "openai-compatible",
+          baseUrl: provider.baseUrl,
+          apiKey,
+          defaultModel,
+          models,
+          fetchImpl: ctx.fetchImpl,
+          secrets: ctx.secretValues,
+          source: "config",
+          supportsModelSelect: models.length > 1,
+        }),
+      );
+      continue;
+    }
+    registerConfigProviderSync(ctx, provider);
+  }
+}
+
+function registerExplicitAcpSpecs(ctx: DetectionContext): void {
+  for (const spec of ctx.options.acpSpecs ?? []) {
+    const found = findExecutable(spec.binary, ctx.discoveryOpts);
+    if (!found) {
+      registerAdapter(
+        ctx,
+        createUnavailableAdapter({
+          id: spec.id,
+          label: `ACP (${spec.id})`,
+          kind: "cli-agent",
+          available: false,
+          defaultModel: spec.id,
+          models: [spec.id],
+          transport: "acp-stdio",
+          source: "cli-flag",
+          readOnlyMode: "enforced",
+          unavailableReason: "Specified ACP executable not found on host.",
+        }),
+      );
+      continue;
+    }
+    registerAdapter(
+      ctx,
+      createAcpAdapter({
+        id: spec.id,
+        label: `ACP (${spec.id})`,
+        binaryPath: found.path,
+        args: [],
+        sourceEnv: ctx.env,
+        authEnvKeys: [],
+        timeoutMs: ctx.cliTimeoutMs,
+        secrets: ctx.secretValues,
+        source: "cli-flag",
+        platform: ctx.discoveryOpts.platform,
+      }),
+      {
+        executableKey: buildExecutableDedupKey(found, ctx.discoveryOpts.platform),
+        allowSharedExecutable: true,
+      },
+    );
+  }
+}
+
+function registerApiAdapters(ctx: DetectionContext): void {
+  const { env, fetchImpl, secretValues } = ctx;
+  const openaiKey = addUniqueSecret(secretValues, env.OPENAI_API_KEY);
   if (openaiKey) {
     const rawOpenAiBase = env.OPENAI_BASE_URL?.trim();
     const baseUrl = rawOpenAiBase
       ? validateUpstreamAgUiUrl(rawOpenAiBase).toString()
       : "https://api.openai.com/v1";
     const model = env.OPENAI_MODEL ?? "gpt-4.1-mini";
-    adapters.push(
+    registerAdapter(
+      ctx,
       createOpenAiCompatibleAdapter({
         id: "openai",
         label: "OpenAI API",
@@ -787,13 +1309,16 @@ function registerApiAdapters(params: {
         models: [model],
         fetchImpl,
         secrets: secretValues,
+        source: "env-api-key",
+        supportsModelSelect: false,
       }),
     );
   }
 
-  const anthropicKey = trackOptionalSecret(env.ANTHROPIC_API_KEY, secretValues);
+  const anthropicKey = addUniqueSecret(secretValues, env.ANTHROPIC_API_KEY);
   if (anthropicKey) {
-    adapters.push(
+    registerAdapter(
+      ctx,
       createAnthropicAdapter({
         apiKey: anthropicKey,
         defaultModel: env.ANTHROPIC_MODEL ?? "claude-sonnet-4-20250514",
@@ -803,9 +1328,10 @@ function registerApiAdapters(params: {
     );
   }
 
-  const geminiKey = trackOptionalSecret(env.GEMINI_API_KEY ?? env.GOOGLE_API_KEY, secretValues);
+  const geminiKey = addUniqueSecret(secretValues, env.GEMINI_API_KEY ?? env.GOOGLE_API_KEY);
   if (geminiKey) {
-    adapters.push(
+    registerAdapter(
+      ctx,
       createGeminiAdapter({
         apiKey: geminiKey,
         defaultModel: env.GEMINI_MODEL ?? "gemini-2.5-flash",
@@ -815,10 +1341,11 @@ function registerApiAdapters(params: {
     );
   }
 
-  const openRouterKey = trackOptionalSecret(env.OPENROUTER_API_KEY, secretValues);
+  const openRouterKey = addUniqueSecret(secretValues, env.OPENROUTER_API_KEY);
   if (openRouterKey) {
     const model = env.OPENROUTER_MODEL ?? "openai/gpt-4.1-mini";
-    adapters.push(
+    registerAdapter(
+      ctx,
       createOpenAiCompatibleAdapter({
         id: "openrouter",
         label: "OpenRouter API",
@@ -829,16 +1356,19 @@ function registerApiAdapters(params: {
         models: [model],
         fetchImpl,
         secrets: secretValues,
+        source: "env-api-key",
+        supportsModelSelect: false,
       }),
     );
   }
 
   const compatBaseUrl = env.OPENAI_COMPAT_BASE_URL?.trim();
-  const compatKey = trackOptionalSecret(env.OPENAI_COMPAT_API_KEY, secretValues);
+  const compatKey = addUniqueSecret(secretValues, env.OPENAI_COMPAT_API_KEY);
   if (compatBaseUrl && compatKey) {
     const validated = validateUpstreamAgUiUrl(compatBaseUrl);
     const model = env.OPENAI_COMPAT_MODEL ?? "default";
-    adapters.push(
+    registerAdapter(
+      ctx,
       createOpenAiCompatibleAdapter({
         id: "openai-compatible",
         label: `OpenAI-compatible (${validated.host})`,
@@ -849,26 +1379,38 @@ function registerApiAdapters(params: {
         models: [model],
         fetchImpl,
         secrets: secretValues,
+        source: "env-api-key",
+        supportsModelSelect: false,
       }),
     );
   }
 }
 
-function registerOllamaAdapter(params: {
-  ollamaUrl?: string;
-  env: NodeJS.ProcessEnv;
-  fetchImpl: typeof fetch;
-  secretValues: string[];
-  adapters: CompareProviderAdapter[];
-}): void {
-  const { ollamaUrl, env, fetchImpl, secretValues, adapters } = params;
+function normalizeHostUrl(raw: string): URL {
+  return validateUpstreamAgUiUrl(raw.includes("://") ? raw : `http://${raw}`);
+}
+
+function buildModelsEndpointFromBase(rawUrl: string): { baseUrl: string; modelsUrl: string } {
+  const validated = normalizeHostUrl(rawUrl);
+  const trimmed = trimTrailingSlashes(validated.toString());
+  if (trimmed.endsWith("/models")) {
+    return { baseUrl: trimTrailingSlashes(trimmed.slice(0, -"/models".length)), modelsUrl: trimmed };
+  }
+  if (trimmed.endsWith("/v1")) {
+    return { baseUrl: trimmed, modelsUrl: `${trimmed}/models` };
+  }
+  return { baseUrl: `${trimmed}/v1`, modelsUrl: `${trimmed}/v1/models` };
+}
+
+function registerOllamaAdapterSync(ctx: DetectionContext): void {
+  const { ollamaUrl } = ctx.options;
+  const { env, fetchImpl, secretValues } = ctx;
   if (!ollamaUrl && !env.OLLAMA_HOST) return;
   const rawOllama = ollamaUrl ?? env.OLLAMA_HOST ?? DEFAULT_OLLAMA_URL;
-  const validatedOllama = validateUpstreamAgUiUrl(
-    rawOllama.includes("://") ? rawOllama : `http://${rawOllama}`,
-  );
+  const validatedOllama = normalizeHostUrl(rawOllama);
   const model = env.OLLAMA_MODEL ?? "llama3.2";
-  adapters.push(
+  registerAdapter(
+    ctx,
     createOpenAiCompatibleAdapter({
       id: "ollama",
       label: "Ollama (local)",
@@ -878,91 +1420,518 @@ function registerOllamaAdapter(params: {
       models: [model],
       fetchImpl,
       secrets: secretValues,
+      source: "detected-runtime",
+      supportsModelSelect: false,
     }),
   );
 }
 
-function resolveCliBinary(
-  overrides: DetectLocalProvidersOptions["cliBinaryOverrides"],
-  key: "claude" | "codex",
-  pathVar: string | undefined,
-): string | null {
-  if (overrides && key in overrides) {
-    return overrides[key] ?? null;
-  }
-  return findExecutableOnPath(key, pathVar);
+interface ProbedRuntimeSpec {
+  id: string;
+  label: string;
+  kind: "openai-compatible" | "ollama";
+  baseUrl: string;
+  explicit: boolean;
+  preferredModel?: string;
+  unreachableDefaultModel?: string;
+  unreachableReason: string;
+  emptyModelsReason: string;
+  probe: () => Promise<{ reachable: boolean; models: string[] }>;
 }
 
-function registerCliAdapters(params: {
-  options: DetectLocalProvidersOptions;
-  env: NodeJS.ProcessEnv;
-  cliTimeoutMs: number;
-  secretValues: string[];
-  adapters: CompareProviderAdapter[];
-}): void {
-  const { options, env, cliTimeoutMs, secretValues, adapters } = params;
-  const claudeBin = resolveCliBinary(options.cliBinaryOverrides, "claude", env.PATH);
-  if (claudeBin) {
-    adapters.push(
-      createCliAdapter({
-        id: "claude-cli",
-        label: "Claude CLI (read-only)",
-        binaryPath: claudeBin,
-        sourceEnv: env,
-        authEnvKeys: ["ANTHROPIC_API_KEY"],
-        buildArgs: (prompt) => ["-p", "--output-format", "text", "--permission-mode", "plan", "--", prompt],
-        timeoutMs: cliTimeoutMs,
-        secrets: secretValues,
+async function registerProbedRuntime(
+  ctx: DetectionContext,
+  spec: ProbedRuntimeSpec,
+): Promise<void> {
+  const probe = await spec.probe();
+  if (!probe.reachable) {
+    if (spec.explicit) {
+      registerAdapter(
+        ctx,
+        createUnavailableAdapter(
+          createHttpApiDescriptor({
+            id: spec.id,
+            label: spec.label,
+            kind: spec.kind,
+            available: false,
+            defaultModel: spec.unreachableDefaultModel ?? "none",
+            models: [],
+            source: "detected-runtime",
+            supportsModelSelect: false,
+            unavailableReason: spec.unreachableReason,
+          }),
+        ),
+      );
+    }
+    return;
+  }
+  if (probe.models.length === 0) {
+    registerAdapter(
+      ctx,
+      createUnavailableAdapter(
+        createHttpApiDescriptor({
+          id: spec.id,
+          label: spec.label,
+          kind: spec.kind,
+          available: false,
+          defaultModel: "none",
+          models: [],
+          source: "detected-runtime",
+          supportsModelSelect: false,
+          unavailableReason: spec.emptyModelsReason,
+        }),
+      ),
+    );
+    return;
+  }
+  const defaultModel =
+    spec.preferredModel && probe.models.includes(spec.preferredModel)
+      ? spec.preferredModel
+      : probe.models[0];
+  registerAdapter(
+    ctx,
+    createOpenAiCompatibleAdapter({
+      id: spec.id,
+      label: spec.label,
+      kind: spec.kind,
+      baseUrl: spec.baseUrl,
+      defaultModel,
+      models: probe.models,
+      fetchImpl: ctx.fetchImpl,
+      secrets: ctx.secretValues,
+      source: "detected-runtime",
+      supportsModelSelect: probe.models.length > 1,
+    }),
+  );
+}
+
+async function registerLocalRuntimesAsync(ctx: DetectionContext): Promise<void> {
+  const shouldProbe = ctx.options.autoProbeLocal !== false;
+  const explicitOllama = ctx.options.ollamaUrl?.trim() || ctx.env.OLLAMA_HOST?.trim() || undefined;
+  const explicitLmStudio = ctx.env.LM_STUDIO_HOST?.trim() || undefined;
+  const explicitLlamaServer = ctx.env.LLAMA_SERVER_URL?.trim() || undefined;
+  const explicitVllm = ctx.env.VLLM_BASE_URL?.trim() || undefined;
+
+  if (!shouldProbe) {
+    registerOllamaAdapterSync(ctx);
+    return;
+  }
+
+  const ollamaTarget = normalizeHostUrl(explicitOllama ?? DEFAULT_OLLAMA_URL);
+  const lmStudioTarget = normalizeHostUrl(explicitLmStudio ?? DEFAULT_LM_STUDIO_URL);
+
+  const tasks: Array<Promise<void>> = [
+    registerProbedRuntime(ctx, {
+      id: "ollama",
+      label: "Ollama (local)",
+      kind: "ollama",
+      baseUrl: `${ollamaTarget.origin}/v1`,
+      explicit: Boolean(explicitOllama),
+      preferredModel: ctx.env.OLLAMA_MODEL?.trim(),
+      unreachableDefaultModel: ctx.env.OLLAMA_MODEL ?? "none",
+      unreachableReason: "Local Ollama server is unreachable.",
+      emptyModelsReason: "No models pulled (run ollama pull <model>).",
+      probe: () =>
+        probeOllamaModels({
+          baseUrl: ollamaTarget.origin,
+          fetchImpl: ctx.fetchImpl,
+          timeoutMs: ctx.probeTimeoutMs,
+        }),
+    }),
+    registerProbedRuntime(ctx, {
+      id: "lm-studio",
+      label: "LM Studio (local)",
+      kind: "openai-compatible",
+      baseUrl: `${lmStudioTarget.origin}/v1`,
+      explicit: Boolean(explicitLmStudio),
+      unreachableReason: "Local LM Studio server is unreachable.",
+      emptyModelsReason: "No models loaded in LM Studio.",
+      probe: () =>
+        probeOpenAiModels({
+          modelsUrl: `${lmStudioTarget.origin}/v1/models`,
+          fetchImpl: ctx.fetchImpl,
+          timeoutMs: ctx.probeTimeoutMs,
+        }),
+    }),
+  ];
+
+  // Explicit opt-in only for llama-server / vLLM — never blind scan ports 8080/8000.
+  for (const [id, label, rawUrl] of [
+    ["llama-server", "llama.cpp server (local)", explicitLlamaServer],
+    ["vllm", "vLLM (local)", explicitVllm],
+  ] as const) {
+    if (!rawUrl) continue;
+    const { baseUrl, modelsUrl } = buildModelsEndpointFromBase(rawUrl);
+    tasks.push(
+      registerProbedRuntime(ctx, {
+        id,
+        label,
+        kind: "openai-compatible",
+        baseUrl,
+        explicit: true,
+        unreachableReason: `${label} is unreachable.`,
+        emptyModelsReason: `No models reported by ${label}.`,
+        probe: () =>
+          probeOpenAiModels({
+            modelsUrl,
+            fetchImpl: ctx.fetchImpl,
+            timeoutMs: ctx.probeTimeoutMs,
+          }),
       }),
     );
   }
 
-  const codexBin = resolveCliBinary(options.cliBinaryOverrides, "codex", env.PATH);
-  if (codexBin) {
-    adapters.push(
-      createCliAdapter({
-        id: "codex-cli",
-        label: "Codex CLI (read-only)",
-        binaryPath: codexBin,
-        sourceEnv: env,
-        authEnvKeys: ["OPENAI_API_KEY"],
-        buildArgs: (prompt) => ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--", prompt],
-        timeoutMs: cliTimeoutMs,
-        secrets: secretValues,
+  await Promise.all(tasks);
+}
+
+function resolveBuiltinCli(
+  ctx: DetectionContext,
+  key: BuiltinCliKey,
+  binaryNames: readonly string[],
+): DiscoveredExecutable | null {
+  const overrides = ctx.options.cliBinaryOverrides;
+  if (overrides && key in overrides) {
+    const val = overrides[key];
+    if (!val) return null;
+    try {
+      return { path: val, realpath: fs.realpathSync(val) };
+    } catch {
+      return { path: val, realpath: val };
+    }
+  }
+  for (const name of binaryNames) {
+    const found = findExecutable(name, ctx.discoveryOpts);
+    if (found) return found;
+  }
+  return null;
+}
+
+interface NativeCliSpec {
+  key: BuiltinCliKey;
+  id: string;
+  label: string;
+  binaries: readonly string[];
+  authEnvKeys: readonly string[];
+  buildArgs: (prompt: string, model: string | undefined) => readonly string[];
+}
+
+function defineNativeCliSpec(
+  key: BuiltinCliKey,
+  label: string,
+  binaries: readonly string[],
+  authEnvKeys: readonly string[],
+  baseArgs: readonly string[],
+  modelFlag: string,
+  promptFlag: string,
+  modelBeforeBaseArgs = false,
+): NativeCliSpec {
+  return {
+    key,
+    id: `${key}-cli`,
+    label,
+    binaries,
+    authEnvKeys,
+    buildArgs: (prompt, model) => {
+      const modelArgs = model ? [modelFlag, model] : [];
+      return modelBeforeBaseArgs
+        ? [...modelArgs, ...baseArgs, promptFlag, prompt]
+        : [...baseArgs, ...modelArgs, promptFlag, prompt];
+    },
+  };
+}
+
+const NATIVE_READONLY_CLI_SPECS: readonly NativeCliSpec[] = [
+  defineNativeCliSpec(
+    "claude",
+    "Claude CLI (read-only)",
+    ["claude"],
+    ["ANTHROPIC_API_KEY"],
+    ["-p", "--output-format", "text", "--permission-mode", "plan"],
+    "--model",
+    "--",
+  ),
+  defineNativeCliSpec(
+    "codex",
+    "Codex CLI (read-only)",
+    ["codex"],
+    ["OPENAI_API_KEY"],
+    ["exec", "--sandbox", "read-only", "--skip-git-repo-check"],
+    "-m",
+    "--",
+  ),
+  defineNativeCliSpec(
+    "gemini",
+    "Gemini CLI (read-only)",
+    ["gemini"],
+    ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GEMINI_CLI_HOME"],
+    ["--approval-mode", "plan"],
+    "-m",
+    "-p",
+    true,
+  ),
+  defineNativeCliSpec(
+    "qwen",
+    "Qwen CLI (read-only)",
+    ["qwen"],
+    ["OPENAI_API_KEY", "DASHSCOPE_API_KEY", "QWEN_API_KEY"],
+    ["--approval-mode", "plan"],
+    "-m",
+    "-p",
+    true,
+  ),
+  defineNativeCliSpec(
+    "kimi",
+    "Kimi CLI (read-only)",
+    ["kimi"],
+    ["MOONSHOT_API_KEY", "KIMI_API_KEY"],
+    ["--plan"],
+    "-m",
+    "-p",
+    true,
+  ),
+  defineNativeCliSpec(
+    "cursor",
+    "Cursor CLI (read-only)",
+    ["cursor-agent"],
+    ["CURSOR_API_KEY"],
+    ["-p", "--mode=plan", "--output-format", "text"],
+    "--model",
+    "--",
+  ),
+  defineNativeCliSpec(
+    "aider",
+    "Aider CLI (read-only)",
+    ["aider"],
+    ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"],
+    ["--chat-mode", "ask", "--no-git", "--no-auto-commits", "--yes"],
+    "--model",
+    "--message",
+  ),
+];
+
+interface BuiltinAcpCliSpec {
+  key: BuiltinCliKey;
+  id: string;
+  label: string;
+  binary: string;
+  args: readonly string[];
+  authEnvKeys: readonly string[];
+}
+
+const BUILTIN_ACP_CLI_SPECS: readonly BuiltinAcpCliSpec[] = [
+  {
+    key: "opencode",
+    id: "opencode-acp",
+    label: "OpenCode CLI (ACP read-only)",
+    binary: "opencode",
+    args: ["acp"],
+    authEnvKeys: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "OPENCODE_API_KEY"],
+  },
+  {
+    key: "copilot",
+    id: "copilot-acp",
+    label: "Copilot CLI (ACP read-only)",
+    binary: "copilot",
+    args: ["--acp", "--stdio"],
+    authEnvKeys: ["GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "GH_TOKEN"],
+  },
+  {
+    key: "kiro",
+    id: "kiro-acp",
+    label: "Kiro CLI (ACP read-only)",
+    binary: "kiro-cli",
+    args: ["acp"],
+    authEnvKeys: ["AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "KIRO_API_KEY"],
+  },
+  {
+    key: "goose",
+    id: "goose-acp",
+    label: "Goose CLI (ACP read-only)",
+    binary: "goose",
+    args: ["acp"],
+    authEnvKeys: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "GOOSE_PROVIDER", "GOOSE_MODEL"],
+  },
+];
+
+function registerNativeCliSpec(
+  ctx: DetectionContext,
+  spec: NativeCliSpec,
+  found: DiscoveredExecutable,
+  skipRealpathDedup = false,
+): void {
+  trackEnvKeysAsSecrets(ctx.env, spec.authEnvKeys, ctx.secretValues);
+  registerAdapter(
+    ctx,
+    createCliAdapter({
+      id: spec.id,
+      label: spec.label,
+      binaryPath: found.path,
+      sourceEnv: ctx.env,
+      authEnvKeys: spec.authEnvKeys,
+      buildArgs: spec.buildArgs,
+      timeoutMs: ctx.cliTimeoutMs,
+      secrets: ctx.secretValues,
+      source: "detected-cli",
+      readOnlyMode: "enforced",
+      platform: ctx.discoveryOpts.platform,
+    }),
+    skipRealpathDedup
+      ? undefined
+      : { executableKey: buildExecutableDedupKey(found, ctx.discoveryOpts.platform) },
+  );
+}
+
+function registerNonReadOnlyAmp(ctx: DetectionContext): void {
+  const ampFound = resolveBuiltinCli(ctx, "amp", ["amp"]);
+  if (!ampFound) return;
+  const isOverride = Boolean(ctx.options.cliBinaryOverrides && "amp" in ctx.options.cliBinaryOverrides);
+  const authEnvKeys = ["AMP_API_KEY"];
+  trackEnvKeysAsSecrets(ctx.env, authEnvKeys, ctx.secretValues);
+  const unlocked = Boolean(ctx.options.allowNonReadOnlyCli);
+  registerAdapter(
+    ctx,
+    createCliAdapter({
+      id: "amp-cli",
+      label: "Amp CLI",
+      binaryPath: ampFound.path,
+      sourceEnv: ctx.env,
+      authEnvKeys,
+      buildArgs: (prompt) => ["-x", prompt],
+      timeoutMs: ctx.cliTimeoutMs,
+      secrets: ctx.secretValues,
+      source: "detected-cli",
+      readOnlyMode: "best-effort",
+      available: unlocked,
+      unavailableReason: unlocked ? undefined : LOCKED_CLI_REASON,
+      platform: ctx.discoveryOpts.platform,
+    }),
+    isOverride
+      ? undefined
+      : { executableKey: buildExecutableDedupKey(ampFound, ctx.discoveryOpts.platform) },
+  );
+}
+
+function registerBuiltinAcpClis(ctx: DetectionContext): void {
+  for (const spec of BUILTIN_ACP_CLI_SPECS) {
+    const found = resolveBuiltinCli(ctx, spec.key, [spec.binary]);
+    if (!found) continue;
+    const isOverride = Boolean(ctx.options.cliBinaryOverrides && spec.key in ctx.options.cliBinaryOverrides);
+    trackEnvKeysAsSecrets(ctx.env, spec.authEnvKeys, ctx.secretValues);
+    registerAdapter(
+      ctx,
+      createAcpAdapter({
+        id: spec.id,
+        label: spec.label,
+        binaryPath: found.path,
+        args: spec.args,
+        sourceEnv: ctx.env,
+        authEnvKeys: spec.authEnvKeys,
+        timeoutMs: ctx.cliTimeoutMs,
+        secrets: ctx.secretValues,
+        source: "detected-cli",
+        platform: ctx.discoveryOpts.platform,
       }),
+      isOverride
+        ? undefined
+        : { executableKey: buildExecutableDedupKey(found, ctx.discoveryOpts.platform) },
     );
   }
+}
+
+function registerCliAdaptersSync(ctx: DetectionContext): void {
+  for (const spec of NATIVE_READONLY_CLI_SPECS) {
+    const found = resolveBuiltinCli(ctx, spec.key, spec.binaries);
+    const isOverride = Boolean(ctx.options.cliBinaryOverrides && spec.key in ctx.options.cliBinaryOverrides);
+    if (found) registerNativeCliSpec(ctx, spec, found, isOverride);
+  }
+  registerBuiltinAcpClis(ctx);
+  registerNonReadOnlyAmp(ctx);
+}
+
+async function registerCliAdaptersAsync(ctx: DetectionContext): Promise<void> {
+  const verifyFn =
+    ctx.options.verifyAgentFingerprint ??
+    ((binaryPath: string) => verifyCursorAgentFingerprint(binaryPath, ctx.env));
+
+  for (const spec of NATIVE_READONLY_CLI_SPECS) {
+    const isOverride = Boolean(ctx.options.cliBinaryOverrides && spec.key in ctx.options.cliBinaryOverrides);
+    let found = resolveBuiltinCli(ctx, spec.key, spec.binaries);
+    if (!found && spec.key === "cursor" && !isOverride) {
+      const genericAgent = findExecutable("agent", ctx.discoveryOpts);
+      if (genericAgent && (await verifyFn(genericAgent.path))) {
+        found = genericAgent;
+      }
+    }
+    if (found) registerNativeCliSpec(ctx, spec, found, isOverride);
+  }
+  registerBuiltinAcpClis(ctx);
+  registerNonReadOnlyAmp(ctx);
+}
+
+function registerAgUiIfConfigured(ctx: DetectionContext): void {
+  if (!ctx.options.agUiUrl) return;
+  registerAdapter(
+    ctx,
+    createAgUiUpstreamAdapter({
+      endpointUrl: ctx.options.agUiUrl,
+      fetchImpl: ctx.fetchImpl,
+      secrets: ctx.secretValues,
+    }),
+  );
+}
+
+function finalizeDetectionResult(ctx: DetectionContext): DetectedProvidersResult {
+  return {
+    adapters: ctx.adapters,
+    descriptors: ctx.adapters.map((adapter) => adapter.descriptor),
+    secretValues: ctx.secretValues,
+  };
 }
 
 /**
- * Discovers locally configured providers without exposing secret values in descriptors.
+ * Synchronously discovers locally configured providers without probing network ports
+ * or executing binaries, preserving backward compatibility.
  */
 export function detectLocalProviders(
   options: DetectLocalProvidersOptions = {},
 ): DetectedProvidersResult {
-  const env = options.env ?? process.env;
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  const cliTimeoutMs = options.cliTimeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
-  const secretValues: string[] = [];
-  const adapters: CompareProviderAdapter[] = [];
+  const ctx = createDetectionContext(options);
+  registerAgUiIfConfigured(ctx);
 
-  if (options.agUiUrl) {
-    adapters.push(
-      createAgUiUpstreamAdapter({
-        endpointUrl: options.agUiUrl,
-        fetchImpl,
-        secrets: secretValues,
-      }),
-    );
+  const cfg = loadCompareConfig({
+    configPath: options.configPath,
+    env: ctx.env,
+    platform: ctx.discoveryOpts.platform,
+  });
+  if (cfg) {
+    for (const provider of cfg.providers) {
+      registerConfigProviderSync(ctx, provider);
+    }
   }
 
-  registerApiAdapters({ env, fetchImpl, secretValues, adapters });
-  registerOllamaAdapter({ ollamaUrl: options.ollamaUrl, env, fetchImpl, secretValues, adapters });
-  registerCliAdapters({ options, env, cliTimeoutMs, secretValues, adapters });
+  registerExplicitAcpSpecs(ctx);
+  registerApiAdapters(ctx);
+  registerOllamaAdapterSync(ctx);
+  registerCliAdaptersSync(ctx);
 
-  return {
-    adapters,
-    descriptors: adapters.map((adapter) => adapter.descriptor),
-    secretValues,
-  };
+  return finalizeDetectionResult(ctx);
+}
+
+/**
+ * Asynchronously discovers local CLIs (including fingerprinted `agent`), host config,
+ * API keys, and local model runtimes (Ollama & LM Studio; never blind-scanning 8080/8000).
+ */
+export async function detectLocalProvidersAsync(
+  options: DetectLocalProvidersOptions = {},
+): Promise<DetectedProvidersResult> {
+  const ctx = createDetectionContext(options);
+  registerAgUiIfConfigured(ctx);
+
+  await registerConfigProvidersAsync(ctx);
+  registerExplicitAcpSpecs(ctx);
+  registerApiAdapters(ctx);
+  await registerLocalRuntimesAsync(ctx);
+  await registerCliAdaptersAsync(ctx);
+
+  return finalizeDetectionResult(ctx);
 }
