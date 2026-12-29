@@ -7,6 +7,167 @@ export const DEFAULT_ALLOWED_ORIGIN = "https://pacehelm.org";
 export const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 export const MAX_UPSTREAM_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const MAX_CLI_STREAM_BYTES = 1 * 1024 * 1024;
+export const MAX_PROBE_RESPONSE_BYTES = 256 * 1024;
+
+export const MINIMAL_CLI_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "TMPDIR",
+  "NO_COLOR",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_STATE_HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "SystemRoot",
+  "SYSTEMROOT",
+  "PATHEXT",
+  "TEMP",
+  "TMP",
+  "Path",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "all_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+] as const;
+
+export const BLOCKED_CLI_ENV_KEYS: ReadonlySet<string> = new Set([
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "NODE_REPL_EXTERNAL_MODULE",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "LD_AUDIT",
+  "LD_DEBUG",
+  "LD_ORIGIN_PATH",
+  "PYTHONPATH",
+  "PYTHONSTARTUP",
+  "PYTHONHOME",
+  "PYTHONUSERBASE",
+  "RUBYOPT",
+  "RUBYLIB",
+  "PERL5OPT",
+  "PERL5LIB",
+  "PERLLIB",
+  "BASH_ENV",
+  "ENV",
+  "CDPATH",
+  "IFS",
+  "PROMPT_COMMAND",
+  "ZDOTDIR",
+  "GIT_SSH_COMMAND",
+  "GIT_EXEC_PATH",
+  "GIT_EXTERNAL_DIFF",
+  "GIT_ASKPASS",
+  "SSH_ASKPASS",
+  "JAVA_TOOL_OPTIONS",
+  "_JAVA_OPTIONS",
+  "MAVEN_OPTS",
+  "GRADLE_OPTS",
+  "COMSPEC",
+  "SHELL",
+]);
+
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+] as const;
+
+/** Returns true when an environment variable name is blocked to prevent subprocess hijacking. */
+export function isBlockedCliEnvKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  return (
+    BLOCKED_CLI_ENV_KEYS.has(upper) ||
+    upper.startsWith("DYLD_") ||
+    upper.startsWith("LD_") ||
+    upper.startsWith("BASH_FUNC_")
+  );
+}
+
+/** Builds a minimal allowlisted subprocess env while unconditionally dropping hijack variables. */
+export function buildMinimalCliEnv(
+  sourceEnv: NodeJS.ProcessEnv,
+  allowedExtraKeys: readonly string[] = [],
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const key of MINIMAL_CLI_ENV_KEYS) {
+    if (isBlockedCliEnvKey(key)) continue;
+    if (sourceEnv[key] !== undefined) out[key] = sourceEnv[key];
+  }
+  for (const key of allowedExtraKeys) {
+    if (isBlockedCliEnvKey(key)) continue;
+    if (sourceEnv[key] !== undefined) out[key] = sourceEnv[key];
+  }
+  return out;
+}
+
+function safeDecodeComponent(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+function addIfLongEnough(set: Set<string>, value: string | null | undefined): void {
+  if (typeof value === "string" && value.length >= 6) {
+    set.add(value);
+  }
+}
+
+/** Extracts proxy URLs and embedded credentials from proxy environment variables for redaction. */
+export function extractProxyCredentialSecrets(env: NodeJS.ProcessEnv): string[] {
+  const collected = new Set<string>();
+  for (const key of PROXY_ENV_KEYS) {
+    const raw = env[key]?.trim();
+    if (!raw) continue;
+    try {
+      const parsed = new URL(raw);
+      if (!parsed.username && !parsed.password) continue;
+      addIfLongEnough(collected, raw);
+      if (parsed.password) {
+        addIfLongEnough(collected, parsed.password);
+        addIfLongEnough(collected, safeDecodeComponent(parsed.password));
+      }
+      const userPass = `${parsed.username}:${parsed.password}`;
+      addIfLongEnough(collected, userPass);
+      const decodedUser = safeDecodeComponent(parsed.username);
+      const decodedPass = safeDecodeComponent(parsed.password);
+      if (decodedUser !== null && decodedPass !== null) {
+        addIfLongEnough(collected, `${decodedUser}:${decodedPass}`);
+      }
+    } catch {
+      const fallbackMatch = /:\/\/([^/\s:@]{1,128}):([^/\s@]{1,256})@/.exec(raw);
+      if (fallbackMatch) {
+        addIfLongEnough(collected, raw);
+        addIfLongEnough(collected, fallbackMatch[2]);
+        addIfLongEnough(collected, `${fallbackMatch[1]}:${fallbackMatch[2]}`);
+      }
+    }
+  }
+  return [...collected];
+}
 
 const LOCALHOST_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}$/i;
 const HOST_HEADER_PORT_RE = /^(127\.0\.0\.1|localhost):(\d{1,5})$/i;

@@ -59,11 +59,23 @@ export const AgUiMessageSchema = z.object({
 });
 export type AgUiMessage = z.infer<typeof AgUiMessageSchema>;
 
+export const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,127}$/;
+
+/** Returns true when a forwarded model identifier is safe to pass to APIs or CLI flags. */
+export function isValidForwardedModelId(value: string): boolean {
+  return SAFE_MODEL_ID_RE.test(value);
+}
+
 export const AgUiForwardedPropsSchema = z
   .object({
     lane: CompareLaneSchema.optional(),
     providerId: z.string().min(1).optional(),
-    model: z.string().min(1).optional(),
+    model: z
+      .string()
+      .min(1)
+      .max(128)
+      .regex(SAFE_MODEL_ID_RE, "Invalid model identifier.")
+      .optional(),
     scenarioId: z.string().min(1).optional(),
   })
   .strict();

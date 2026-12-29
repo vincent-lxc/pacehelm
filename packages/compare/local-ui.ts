@@ -52,11 +52,15 @@ export function renderLocalUiHtml(): string {
     </div>
     <div class="controls-inline">
       <select id="provider-select" aria-label="Provider"></select>
+      <select id="model-select" aria-label="Model" hidden></select>
+      <span id="provider-badge" class="badge" hidden></span>
+      <button id="rescan-btn" type="button" class="btn btn-secondary" hidden>Rescan</button>
       <button id="reset-btn" type="button" class="btn btn-secondary">Reset thread</button>
     </div>
   </header>
 
   <main class="workspace">
+    <p id="provider-hint" class="provider-hint" hidden></p>
     <section class="toolbar">
       <div class="mode-row">
         <button id="mode-replay" type="button" class="btn btn-secondary" aria-pressed="true">Example replay · no model was called</button>
@@ -190,6 +194,17 @@ body {
   background: #e2e8f0;
   color: var(--ink);
 }
+.badge-ok { background: #ccfbf1; color: #115e59; }
+.badge-warn { background: #fef3c7; color: #92400e; }
+.provider-hint {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border: 1px solid #f59e0b;
+  border-radius: 8px;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 13px;
+}
 .prompt-form {
   display: flex;
   gap: 8px;
@@ -251,6 +266,11 @@ body {
 
 export const LOCAL_UI_JS = String.raw`const statusBadge = document.getElementById("status-badge");
 const providerSelect = document.getElementById("provider-select");
+const modelSelect = document.getElementById("model-select");
+const providerBadge = document.getElementById("provider-badge");
+const providerHint = document.getElementById("provider-hint");
+const rescanBtn = document.getElementById("rescan-btn");
+const sendBtn = document.getElementById("send-btn");
 const resetBtn = document.getElementById("reset-btn");
 const modeReplayBtn = document.getElementById("mode-replay");
 const modeLiveBtn = document.getElementById("mode-live");
@@ -273,7 +293,94 @@ if (window.location.hash) {
 let mode = "replay";
 let threadId = "local-ui-thread-1";
 let scenarios = [];
+let providers = [];
 let runCounter = 0;
+
+function labelForProviderBadge(provider) {
+  if (!provider) return "";
+  if (!provider.available) return "Unavailable";
+  if (provider.transport === "acp-stdio") return "ACP read-only";
+  if (provider.readOnlyMode === "enforced") return "Read-only";
+  if (provider.readOnlyMode === "best-effort") return "Temp-dir only";
+  if (provider.readOnlyMode === "unrestricted") return "Unrestricted";
+  if (provider.source === "detected-runtime") return "Local model";
+  return "API";
+}
+
+function getSelectedProvider() {
+  const id = providerSelect.value;
+  return providers.find((item) => item.id === id) || null;
+}
+
+function updateProviderControls() {
+  const selected = getSelectedProvider();
+  if (!selected) {
+    providerBadge.hidden = true;
+    modelSelect.hidden = true;
+    clearNode(modelSelect);
+    providerHint.hidden = true;
+    sendBtn.disabled = true;
+    return;
+  }
+
+  providerBadge.textContent = labelForProviderBadge(selected);
+  providerBadge.className = "badge " + (selected.available ? "badge-ok" : "badge-warn");
+  providerBadge.hidden = false;
+
+  const models = Array.isArray(selected.models) ? selected.models : [];
+  clearNode(modelSelect);
+  if (selected.available && models.length > 1) {
+    for (const modelId of models) {
+      const opt = document.createElement("option");
+      opt.value = modelId;
+      opt.textContent = modelId;
+      modelSelect.appendChild(opt);
+    }
+    if (selected.defaultModel && models.includes(selected.defaultModel)) {
+      modelSelect.value = selected.defaultModel;
+    }
+    modelSelect.hidden = false;
+  } else {
+    modelSelect.hidden = true;
+  }
+
+  if (!selected.available) {
+    providerHint.textContent =
+      selected.unavailableReason || "Provider unavailable. Restart with --allow-non-readonly-cli if applicable.";
+    providerHint.hidden = false;
+    sendBtn.disabled = true;
+  } else {
+    providerHint.hidden = true;
+    providerHint.textContent = "";
+    sendBtn.disabled = false;
+  }
+}
+
+function renderProviders(list, previousId) {
+  providers = Array.isArray(list) ? list : [];
+  clearNode(providerSelect);
+  for (const p of providers) {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.disabled = !p.available;
+    opt.textContent = p.available
+      ? p.label + " (" + p.defaultModel + ")"
+      : p.label + " [Locked]";
+    providerSelect.appendChild(opt);
+  }
+  const prevMatch = previousId
+    ? providers.find((item) => item.id === previousId && item.available)
+    : null;
+  const firstAvailable = providers.find((item) => item.available) || null;
+  if (prevMatch) {
+    providerSelect.value = prevMatch.id;
+  } else if (firstAvailable) {
+    providerSelect.value = firstAvailable.id;
+  } else if (providers[0]) {
+    providerSelect.value = providers[0].id;
+  }
+  updateProviderControls();
+}
 
 function clearNode(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
@@ -411,6 +518,7 @@ async function streamLiveLane(endpoint, prompt, metaEl, logEl, isPaceHelm) {
       messages: [{ role: "user", content: prompt }],
       forwardedProps: {
         providerId: providerSelect.value || undefined,
+        ...(!modelSelect.hidden && modelSelect.value ? { model: modelSelect.value } : {}),
       },
     }),
   });
@@ -456,6 +564,39 @@ function setMode(nextMode) {
 
 modeReplayBtn.addEventListener("click", () => setMode("replay"));
 modeLiveBtn.addEventListener("click", () => setMode("live"));
+providerSelect.addEventListener("change", () => updateProviderControls());
+rescanBtn.addEventListener("click", async () => {
+  if (!sessionToken) return;
+  rescanBtn.disabled = true;
+  try {
+    const prevId = providerSelect.value;
+    const res = await fetch("/ag-ui/providers/rescan", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer " + sessionToken,
+      },
+      body: "{}",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      renderProviders(data.providers || [], prevId);
+      const anyAvailable = providers.some((item) => item.available);
+      statusBadge.textContent = anyAvailable ? "Paired · Ready" : "No available provider";
+    } else if (res.status === 429) {
+      providerHint.textContent = data.error || "Rescan cooling down. Try again shortly.";
+      providerHint.hidden = false;
+    } else {
+      providerHint.textContent = data.error || "Rescan failed.";
+      providerHint.hidden = false;
+    }
+  } catch {
+    providerHint.textContent = "Rescan request failed.";
+    providerHint.hidden = false;
+  } finally {
+    rescanBtn.disabled = false;
+  }
+});
 resetBtn.addEventListener("click", async () => {
   clearNode(rawLog);
   clearNode(phLog);
@@ -498,13 +639,8 @@ async function bootstrap() {
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
     scenarios = Array.isArray(data.replayScenarios) ? data.replayScenarios : [];
-    clearNode(providerSelect);
-    for (const p of data.providers || []) {
-      const opt = document.createElement("option");
-      opt.value = p.id;
-      opt.textContent = p.label + " (" + p.defaultModel + ")";
-      providerSelect.appendChild(opt);
-    }
+    renderProviders(data.providers || [], "");
+    rescanBtn.hidden = !(data.capabilities && data.capabilities.rescan && sessionToken);
     clearNode(scenarioRow);
     for (const sc of scenarios) {
       const btn = document.createElement("button");
@@ -520,9 +656,10 @@ async function bootstrap() {
     if (scenarios[0]) {
       playReplayScenario(scenarios[0]);
     }
-    statusBadge.textContent = (data.providers || []).length > 0
+    const anyAvailable = providers.some((item) => item.available);
+    statusBadge.textContent = anyAvailable
       ? (sessionToken ? "Paired · Ready" : "Read-only (open /pair)")
-      : "No local provider detected";
+      : (providers.length > 0 ? "Providers locked (check CLI flags)" : "No local provider detected");
   } catch {
     statusBadge.textContent = "Disconnected";
   }

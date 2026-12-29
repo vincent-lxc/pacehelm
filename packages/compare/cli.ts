@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AcpCliSpec } from "./providers.ts";
 import {
   buildAllowedOrigins,
   DEFAULT_COMPARE_PORT,
   validateUpstreamAgUiUrl,
 } from "./security.ts";
 import { startCompareBridgeServer } from "./server.ts";
+import { readComparePackageVersion } from "./version.ts";
 
 export interface CompareCliArgs {
   command: "compare" | "help" | "version";
@@ -15,6 +16,10 @@ export interface CompareCliArgs {
   agUiUrl?: string;
   ollamaUrl?: string;
   extraOrigins: string[];
+  configPath?: string;
+  acpSpecs: AcpCliSpec[];
+  allowNonReadOnlyCli: boolean;
+  autoProbeLocal: boolean;
 }
 
 export interface CompareCliIo {
@@ -23,18 +28,24 @@ export interface CompareCliIo {
   waitForShutdown?: boolean;
 }
 
+const ACP_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+
 const HELP_TEXT = `pacehelm compare — Local AG-UI bridge for comparing Raw AI vs +PaceHelm
 
 Usage:
   npx @pacehelm/core compare [options]
 
 Options:
-  --port <number>          Loopback port on 127.0.0.1 (default: ${DEFAULT_COMPARE_PORT})
-  --ag-ui-url <url>        Connect an existing AG-UI HTTP/SSE endpoint (http/https only)
-  --ollama-url <url>       Connect a local Ollama server (e.g. http://127.0.0.1:11434)
-  --allow-origin <origin>  Extra allowed browser origin (loopback or https://pacehelm.org only)
-  -h, --help               Show this help message
-  -v, --version            Show package version
+  --port <number>            Loopback port on 127.0.0.1 (default: ${DEFAULT_COMPARE_PORT})
+  --ag-ui-url <url>          Connect an existing AG-UI HTTP/SSE endpoint (http/https only)
+  --ollama-url <url>         Connect a local Ollama server (e.g. http://127.0.0.1:11434)
+  --config <path>            Path to host compare.json config file
+  --acp <id>=<binary>        Register an ACP-compatible local CLI (repeatable)
+  --allow-non-readonly-cli   Unlock discovered CLIs lacking native read-only flags
+  --no-auto-probe-local      Skip probing local Ollama / LM Studio runtimes
+  --allow-origin <origin>    Extra allowed browser origin (loopback or https://pacehelm.org only)
+  -h, --help                 Show this help message
+  -v, --version              Show package version
 `;
 
 const DEFAULT_CLI_IO: CompareCliIo = {
@@ -59,6 +70,22 @@ function parsePortValue(raw: string): number {
   return parsed;
 }
 
+function parseAcpSpecValue(raw: string): AcpCliSpec {
+  const eqIdx = raw.indexOf("=");
+  if (eqIdx <= 0 || eqIdx === raw.length - 1) {
+    throw new Error(`Invalid --acp value "${raw}". Expected <id>=<binary>.`);
+  }
+  const id = raw.slice(0, eqIdx).trim();
+  const binary = raw.slice(eqIdx + 1).trim();
+  if (!ACP_ID_RE.test(id)) {
+    throw new Error(`Invalid ACP provider id "${id}".`);
+  }
+  if (!binary) {
+    throw new Error(`Missing ACP binary for provider "${id}".`);
+  }
+  return { id, binary };
+}
+
 function applyCompareFlag(
   args: readonly string[],
   index: number,
@@ -77,6 +104,22 @@ function applyCompareFlag(
     state.ollamaUrl = validateUpstreamAgUiUrl(requireFlagValue(args, index + 1, "--ollama-url")).toString();
     return index + 1;
   }
+  if (flag === "--config") {
+    state.configPath = requireFlagValue(args, index + 1, "--config");
+    return index + 1;
+  }
+  if (flag === "--acp") {
+    state.acpSpecs.push(parseAcpSpecValue(requireFlagValue(args, index + 1, "--acp")));
+    return index + 1;
+  }
+  if (flag === "--allow-non-readonly-cli") {
+    state.allowNonReadOnlyCli = true;
+    return index;
+  }
+  if (flag === "--no-auto-probe-local") {
+    state.autoProbeLocal = false;
+    return index;
+  }
   if (flag === "--allow-origin") {
     const val = requireFlagValue(args, index + 1, "--allow-origin");
     buildAllowedOrigins(DEFAULT_COMPARE_PORT, [val]);
@@ -90,10 +133,24 @@ function applyCompareFlag(
 export function parseCompareCliArgs(argv: readonly string[]): CompareCliArgs {
   const args = [...argv];
   if (args.length === 0 || args.includes("-h") || args.includes("--help")) {
-    return { command: "help", port: DEFAULT_COMPARE_PORT, extraOrigins: [] };
+    return {
+      command: "help",
+      port: DEFAULT_COMPARE_PORT,
+      extraOrigins: [],
+      acpSpecs: [],
+      allowNonReadOnlyCli: false,
+      autoProbeLocal: true,
+    };
   }
   if (args.includes("-v") || args.includes("--version")) {
-    return { command: "version", port: DEFAULT_COMPARE_PORT, extraOrigins: [] };
+    return {
+      command: "version",
+      port: DEFAULT_COMPARE_PORT,
+      extraOrigins: [],
+      acpSpecs: [],
+      allowNonReadOnlyCli: false,
+      autoProbeLocal: true,
+    };
   }
   const first = args[0];
   if (first !== "compare") {
@@ -104,6 +161,9 @@ export function parseCompareCliArgs(argv: readonly string[]): CompareCliArgs {
     command: "compare",
     port: DEFAULT_COMPARE_PORT,
     extraOrigins: [],
+    acpSpecs: [],
+    allowNonReadOnlyCli: false,
+    autoProbeLocal: true,
   };
   let idx = 1;
   while (idx < args.length) {
@@ -112,17 +172,7 @@ export function parseCompareCliArgs(argv: readonly string[]): CompareCliArgs {
   return state;
 }
 
-function readPackageVersion(): string {
-  try {
-    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "package.json");
-    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
-    return parsed.version ?? "0.4.0";
-  } catch {
-    return "0.4.0";
-  }
-}
-
-/** Executes the compare CLI command without printing session tokens or API keys to stdout/stderr. */
+/** Executes the compare CLI command without printing session tokens, API keys, or local paths. */
 export async function runCompareCli(
   argv: readonly string[],
   io: CompareCliIo = DEFAULT_CLI_IO,
@@ -140,7 +190,7 @@ export async function runCompareCli(
     return { exitCode: 0 };
   }
   if (parsed.command === "version") {
-    io.stdout(readPackageVersion());
+    io.stdout(readComparePackageVersion());
     return { exitCode: 0 };
   }
 
@@ -151,15 +201,21 @@ export async function runCompareCli(
     detectOptions: {
       ...(parsed.agUiUrl ? { agUiUrl: parsed.agUiUrl } : {}),
       ...(parsed.ollamaUrl ? { ollamaUrl: parsed.ollamaUrl } : {}),
+      ...(parsed.configPath ? { configPath: parsed.configPath } : {}),
+      ...(parsed.acpSpecs.length > 0 ? { acpSpecs: parsed.acpSpecs } : {}),
+      allowNonReadOnlyCli: parsed.allowNonReadOnlyCli,
+      autoProbeLocal: parsed.autoProbeLocal,
     },
   });
 
   io.stdout(`PaceHelm local compare bridge listening on ${handle.url} (loopback only)`);
   if (handle.providers.length === 0) {
-    io.stdout("Detected providers: none (set an API key env var, --ollama-url, --ag-ui-url, or install claude/codex CLI).");
+    io.stdout(
+      "Detected providers: none (set an API key env var, start Ollama/LM Studio, pass --ag-ui-url/--acp, or install a supported CLI).",
+    );
   } else {
     const providerSummary = handle.providers
-      .map((p) => `${p.label} [${p.defaultModel}]`)
+      .map((p) => (p.available ? `${p.label} [${p.defaultModel}]` : `${p.label} [unavailable]`))
       .join(", ");
     io.stdout(`Detected providers: ${providerSummary}`);
   }

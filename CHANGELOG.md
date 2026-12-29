@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). His
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-29
+
+### Added
+- **Cross-platform AI CLI discovery & Windows `.cmd` shim resolution (`packages/compare/discovery.ts`)**: Scans `PATH`, `path.dirname(process.execPath)`, and common user install directories with `realpath` deduplication while rejecting relative and non-sticky world-writable POSIX directories. Statically parses npm/pnpm Windows `.cmd`/`.bat` shims to their JS entrypoint and runs them via Node strictly with `shell: false`. Fingerprints generic `agent` binaries via `--version` before registering Cursor CLI.
+- **7 native read-only CLIs & zero-dependency ACP stdio client (`packages/compare/acp-client.ts`, `packages/compare/providers.ts`)**: Adds native read-only/plan CLI adapters for `claude`, `codex`, `gemini`, `qwen`, `kimi`, `cursor-agent`/`agent`, and `aider` plus a zero-dependency JSON-RPC 2.0 ACP stdio bridge covering `opencode`, `copilot`, `kiro-cli`, `goose`, and repeatable `--acp <id>=<binary>`. Declares zero `fs`/`terminal` capabilities and deterministically rejects all `session/request_permission` requests. Discovered CLIs lacking native read-only flags and not using ACP (e.g., `amp`) default to `available: false` until unlocked with `--allow-non-readonly-cli`.
+- **Bounded async local runtime probing (`detectLocalProvidersAsync`)**: Concurrently probes Ollama (`127.0.0.1:11434/api/tags`) and LM Studio (`127.0.0.1:1234/v1/models`) with short timeout, `redirect: "error"`, and `256 KiB` response caps to populate installed model lists dynamically; never blind-scans generic ports (`8080`/`8000`). Supports `--no-auto-probe-local` and explicit `LLAMA_SERVER_URL` / `VLLM_BASE_URL`.
+- **Strict host config (`packages/compare/config.ts`)**: Loads `~/.config/pacehelm/compare.json` (`%APPDATA%\pacehelm\compare.json`, `--config`, or `PACEHELM_COMPARE_CONFIG`) validated with strict Zod schemas for `acp`, `cli`, and `openai-compatible` providers, accepting `apiKeyEnv` only (rejecting plaintext keys, embedded URL credentials, and blocked hijack env vars).
+- **Backward-compatible `ag-ui-compare-v1` extensions & `/ui` upgrades**: Adds optional descriptor fields (`transport`, `source`, `readOnlyMode`, `supportsModelSelect`, `unavailableReason`), `/health` `capabilities.rescan`, authenticated single-flight cooldown-gated `POST /ag-ui/providers/rescan`, and `/ui` model selector, read-only/locked badges with `--allow-non-readonly-cli` hint, and rescan button under strict non-inline CSP.
+
+### Security
+- **Minimal safe subprocess `env` & proxy credential redaction (`packages/compare/security.ts`)**: Extends allowlisted keys to cover XDG, Windows user directories, proxy, and CA certificate variables; unconditionally blocks execution-hijack variables (`NODE_OPTIONS`, `LD_*`, `DYLD_*`, `PYTHONPATH`, `RUBYOPT`, `PERL5OPT`, `BASH_ENV`, `GIT_SSH_COMMAND`, etc.); and registers credentials embedded in proxy URLs into `secretValues` for split-chunk redaction across stdout/stderr/SSE/errors.
+- **Server-side unavailable-provider enforcement & `forwardedProps.model` validation**: Rejects direct `POST /ag-ui/{run,raw,pacehelm}` calls targeting `available: false` providers with `403`, and restricts `forwardedProps.model` in `packages/ag-ui/events.ts` to `/^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,127}$/` to block CLI flag injection.
+
+### Changed
+- **Dynamic package version & release alignment**: Added `packages/compare/version.ts` (`readComparePackageVersion`) to replace hardcoded version literals in `server.ts` and `cli.ts`, bumped `@pacehelm/core` and `@pacehelm/cloud` from `0.4.0` to `0.5.0`, aligned `packages/ag-ui/replay-scenarios.ts`, `tests/ag-ui/events-and-replay.test.ts`, `docs/ag-ui-compare-contract.md`, `README.md`, `README.zh-CN.md`, and `llms.txt` to `@pacehelm/core@0.5.0` (`v0.5.0`), and extended `scripts/smoke-pack.mjs` to cover new compare modules and `--version`.
+
 ## [0.4.0] — 2026-12-27
 
 ### Added

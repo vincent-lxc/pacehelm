@@ -67,6 +67,45 @@ describe("packages/ag-ui event codec and JSON patch", () => {
     ).toBe(false);
   });
 
+  it("validates forwardedProps.model against CLI flag injection and invalid characters", () => {
+    for (const validModel of [
+      "gpt-4.1-mini",
+      "openai/gpt-4.1-mini",
+      "qwen2.5-coder:7b",
+      "hf.co/org/model:Q4_K_M",
+      "claude-sonnet-4-20250514",
+    ]) {
+      expect(
+        AgUiRunInputSchema.safeParse({
+          threadId: "t1",
+          runId: "r1",
+          messages: [{ role: "user", content: "hello" }],
+          forwardedProps: { lane: "raw", providerId: "openai", model: validModel },
+        }).success,
+      ).toBe(true);
+    }
+
+    for (const badModel of [
+      "--permission-mode=bypass",
+      "-m",
+      "gpt 4",
+      "gpt-4\n--flag",
+      "foo;id",
+      "a$(b)",
+      "a|b",
+      "m".repeat(129),
+    ]) {
+      expect(
+        AgUiRunInputSchema.safeParse({
+          threadId: "t1",
+          runId: "r1",
+          messages: [{ role: "user", content: "hello" }],
+          forwardedProps: { lane: "raw", providerId: "openai", model: badModel },
+        }).success,
+      ).toBe(false);
+    }
+  });
+
   it("applies RFC 6902 patch ops immutably and blocks prototype pollution keys", () => {
     const initial = { modelCalled: false, nested: { tier: "fast" }, removeMe: 1 };
     const next = applyJsonPatch(initial, [
@@ -102,7 +141,7 @@ describe("packages/ag-ui synthetic replay scenarios", () => {
     for (const scenario of COMPARE_REPLAY_SCENARIOS) {
       expect(scenario.provenance).toBe("synthetic");
       expect(scenario.modelCalled).toBe(false);
-      expect(scenario.packageVersion).toBe("0.4.0");
+      expect(scenario.packageVersion).toBe("0.5.0");
       expect(scenario.badge.en).toBe("Example replay · no model was called");
       expect(scenario.badge.zhHans).toBe("预置回放 · 未调用模型");
       expect(scenario.turns).toHaveLength(2);
