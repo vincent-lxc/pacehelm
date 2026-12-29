@@ -48,7 +48,7 @@
 
 PaceHelm 的核心目标，是让有状态、多轮工具调用的 AI Agent 自动在**完成质量、推理成本、响应速度与工作区安全**之间达到最优平衡：
 
-- **提高共享额度下的团队完成量**：比较每次额度恢复前正确完成的任务数，优先保障关键工作。离线额度回放（`pnpm replay`）与多周期额度窗口在线 pacing 及关键任务预留保护（`RouteQuotaWindow[]`）已在 `@pacehelm/core@0.5.0`（`v0.5.0`）提供，跨智能体协同在线预算预留仍在规划中。
+- **提高共享额度下的团队完成量**：比较每次额度恢复前正确完成的任务数，优先保障关键工作。离线额度回放（`pnpm replay`）与多周期额度窗口在线 pacing 及关键任务预留保护（`RouteQuotaWindow[]`）已在 `@pacehelm/core@0.5.1`（`v0.5.1`）提供，跨智能体协同在线预算预留仍在规划中。
 - **控成本而不损复杂任务质量**：根据任务难度与工作类型（`executionKind`）动态匹配推理强度与模型档位——避免在简单问答、寒暄与流程协调上过度思考（`overthinking`），同时为复杂多步工程任务保留足够算力，防止欠思考（`underthinking`）。
 - **在保护 Prompt KV-Cache 的前提下路由**：会话内保持主模型与稳定系统前缀逐字节不变，只在干净会话边界（临时隔离 Worker 或新开会话）执行模型档位升级。
 - **保护工作区，让有副作用的执行可收敛、可验收**：宽泛目标先在只读规划阶段澄清再动文件，多步构建隔离在临时 Worker 中执行，并用基于工作区差异的 L1/L2 验证、人工决策门禁和原地增量返工替代盲目整轮重跑。
@@ -109,7 +109,7 @@ pnpm check
 
 依次执行 `oxlint --deny-warnings`、TypeScript 类型检查（`tsconfig.server.json`、`tsconfig.ui.json` 与 `@pacehelm/cloud`）、Vitest 测试套件（`tests/` 与 `cloud/test/`）、`pnpm build`、`pnpm pack:smoke`（发包清单与 ESM / NodeNext / bundler 声明检查）、独立示例（`pnpm example`）、额度回放（`pnpm replay`）与合成轨迹基准流水线（`pnpm bench:traces`）。
 
-> **版本口径说明**：`@pacehelm/core@0.5.0`（`v0.5.0`）在 `0.4.0`（AG-UI 协议适配器、本地回环对比桥接 CLI 与 `FeatureEvalModal` 焦点/`Escape` 隔离）及 `0.3.x` 生命周期基线之上，新增跨平台 CLI 扫描与 Windows `.cmd` shim 静态解析、7 个原生只读 CLI（`claude`、`codex`、`gemini`、`qwen`、`kimi`、`cursor-agent`/`agent`、`aider`）、零依赖 ACP stdio 客户端（`opencode`、`copilot`、`kiro-cli`、`goose` 与 `--acp`）、Ollama / LM Studio 有界异步自动探测（禁扫 `8080`/`8000`）、严格校验的宿主机 `compare.json` 配置、最小安全环境变量与代理凭据脱敏、服务端对 `available: false` 的 `403` 强制拦截、`forwardedProps.model` 注入护栏、鉴权 `POST /ag-ui/providers/rescan` 与 `/ui` 模型下拉框及重扫按钮。
+> **版本口径说明**：`@pacehelm/core@0.5.1`（`v0.5.1`）在 `0.5.0` 基础上将 `/pair` 升级为通过纯静态 `/ui/pair.js`（`script-src 'self'`，零内联脚本，保留 `?manual=1` 手动停留兜底）自动跳转至 `https://pacehelm.org/compare/#...` 并完善窄屏卡片排版；同时继承 `0.5.0` 的跨平台 CLI 扫描与 Windows `.cmd` shim 静态解析、7 个原生只读 CLI、零依赖 ACP stdio 客户端、Ollama / LM Studio 有界异步自动探测、严格宿主机 `compare.json` 配置、最小安全环境变量与代理凭据脱敏、`available: false` 强制 `403` 拦截、`forwardedProps.model` 注入护栏、鉴权 `POST /ag-ui/providers/rescan` 与 `/ui` 模型下拉框及重扫按钮，以及 `0.4.0` / `0.3.x` 既有基线。
 
 ### 接入你自己的 Agent Host
 
@@ -315,7 +315,7 @@ PaceHelm 的路由策略、验证升级机制与评测体系建立在以下五�
 - **`v0.2`（核心能力已落地，实测校准持续推进）**：已提供离线共享额度回放与 `Gain@R` / `Gain@B` / `Gap@O` 准确率基线（`routing-benchmark.ts`）、支持三档策略与互斥组过滤的无状态多目标打分器（`route-scoring.ts`）、分组托管继承与单 Agent 三态覆写（`managed-routing.ts`）、脱敏执行追踪与只读重试门禁（`execution-trace.ts`）、合规本机调用量与 429 冷却契约/组件（`local-usage.ts`），以及扩展三语 React 组件；待补充多厂商实测追踪与阈值校准。
 - **`v0.3`（`v0.3.0`–`v0.3.2` 已发布）**：已实现离线 `headroom` 额度分流与关键任务预留、仓库级 `examples/trace-benchmark/` 基准流水线（含 Codex JSONL 轨迹转换器）、`examples/host-adapter-http/` 本地 HTTP 嵌入示例，并已上线**有状态级联（Stateful Cascade）**核心（面向编程 Agent 改造的 FrugalGPT：当 `fast`/`balanced` Worker 在 L1/L2 质量失败后，构造继承原始基线的脱敏交接包干净升级至 `flagship` 隔离 Worker，不破坏主会话 Prompt KV-Cache，且不与 `infraFailed` 混计）。`v0.3.1`（`@pacehelm/core@0.3.1`）进一步落地多周期 `RouteQuotaWindow[]` 在线 pacing、无状态 `quota-pacing` 与 Stage 1 `rankLogicalModels`、可插拔 `SignalProvider` / `StructuredLayer0RuleSet` 信号层解耦与可配置 Worker `planLimits`、`spawnEphemeralWorker` `resolvedRoute` 透传、默认常显回复执行徽标、`auto_fresh` 门控与有界历史优化，以及只读规划 `clarifying` / `requireDiff` / 外部异步等待生命周期加固。`v0.3.2`（`@pacehelm/core@0.3.2`）进一步加固提示词级不可信数据证据边界与交付形态守卫，覆盖自动验收返工（`buildVerificationReworkPrompt`）、有界 fenced JSON 直连 `/verify`（`buildDirectSlashVerifyInstruction`）、`formatCascadeHandoffBrief`（不可变安全头前置与 `2,048 B` 保底）与 `buildExecutionBrief`（`workspace_build` 交付形态约束及首行兼容），同时保持主线程稳定前缀逐字节不变。跨智能体协同在线预算预留仍在规划中。
 - **`v0.4`（`v0.4.0` 已发布）**：上线运行时无关的 AG-UI 协议适配器（`packages/ag-ui/`、`@pacehelm/core/ag-ui`）及 3 个中英双语合成同构回放场景、带 4 道安全护栏的本地回环对比桥接 CLI（`packages/compare/`、`@pacehelm/core/compare`、`npx @pacehelm/core compare`）与冻结的 `ag-ui-compare-v1` 契约（[`docs/ag-ui-compare-contract.md`](docs/ag-ui-compare-contract.md)），并合入社区贡献的 `FeatureEvalModal` 非模态焦点与 `Escape` 隔离修复（`#42`，感谢 `@Pybsama`）。
-- **`v0.5`（`v0.5.0` 已发布）**：扩展 `packages/compare/`，新增跨平台 CLI 扫描与 Windows `.cmd` shim 静态解析、7 个原生只读 CLI、零依赖 ACP stdio 客户端（`opencode`、`copilot`、`kiro-cli`、`goose`、`--acp`）、Ollama / LM Studio 有界自动探测（禁扫 `8080`/`8000`）、严格宿主机 `compare.json` 配置、最小安全环境与代理凭据脱敏、服务端 `available: false` 强制 `403` 拦截、`forwardedProps.model` 注入护栏、鉴权 `POST /ag-ui/providers/rescan`、动态 `packageVersion` 及 `/ui` 模型选择与重扫按钮。
+- **`v0.5`（`v0.5.0`–`v0.5.1` 已发布）**：扩展 `packages/compare/`，新增跨平台 CLI 扫描与 Windows `.cmd` shim 静态解析、7 个原生只读 CLI、零依赖 ACP stdio 客户端（`opencode`、`copilot`、`kiro-cli`、`goose`、`--acp`）、Ollama / LM Studio 有界自动探测（禁扫 `8080`/`8000`）、严格宿主机 `compare.json` 配置、最小安全环境与代理凭据脱敏、服务端 `available: false` 强制 `403` 拦截、`forwardedProps.model` 注入护栏、鉴权 `POST /ag-ui/providers/rescan`、动态 `packageVersion` 及 `/ui` 模型选择与重扫按钮；`v0.5.1`（`@pacehelm/core@0.5.1`）新增 `/pair` 纯静态 `/ui/pair.js` 自动跳转（`script-src 'self'`、零 `'unsafe-inline'`、`?manual=1` 手动停留兜底）与响应式 `.pair-card` 排版优化。
 - **`v0.5.x–v1.0`（规划中）**：在线跨智能体预算预留、基于验收结果学习任务偏好，以及评估上下文多臂老虎机。
 
 ---

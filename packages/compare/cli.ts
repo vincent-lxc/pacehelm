@@ -221,7 +221,7 @@ export async function runCompareCli(
   }
   io.stdout(`Pair in browser: ${handle.url}/pair`);
   io.stdout(`Local fallback UI: ${handle.url}/ui`);
-  io.stdout("Session token is passed exclusively via URL #hash on /pair and never printed here.");
+  io.stdout("Opening /pair redirects to pacehelm.org/compare via URL #hash (never printed here); use /pair?manual=1 to stay on the interstitial.");
 
   if (io.waitForShutdown !== false) {
     const shutdown = () => {

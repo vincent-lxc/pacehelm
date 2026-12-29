@@ -13,6 +13,7 @@ import { DualCompareRunner, type DualCompareRunnerOptions } from "./dual-runner.
 import {
   LOCAL_UI_CSS,
   LOCAL_UI_JS,
+  PAIR_UI_JS,
   renderLocalUiHtml,
   renderPairPageHtml,
 } from "./local-ui.ts";
@@ -117,6 +118,7 @@ function sendPairPage(
   port: number,
   sessionToken: string,
   publicBaseUrl: string | undefined,
+  manual: boolean,
 ): void {
   const fetchSite = typeof req.headers["sec-fetch-site"] === "string"
     ? req.headers["sec-fetch-site"]
@@ -125,7 +127,7 @@ function sendPairPage(
     writeJson(res, 403, { error: "Cross-site access to /pair is forbidden." });
     return;
   }
-  const html = renderPairPageHtml({ port, sessionToken, publicBaseUrl });
+  const html = renderPairPageHtml({ port, sessionToken, publicBaseUrl, manual });
   res.writeHead(200, {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
@@ -133,7 +135,7 @@ function sendPairPage(
     "x-content-type-options": "nosniff",
     "x-frame-options": "DENY",
     "content-security-policy":
-      "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      "default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   });
   res.end(html);
 }
@@ -169,7 +171,8 @@ function isLocalAssetPath(pathname: string): boolean {
     pathname === "/ui" ||
     pathname === "/ui/" ||
     pathname === "/ui/compare.css" ||
-    pathname === "/ui/compare.js"
+    pathname === "/ui/compare.js" ||
+    pathname === "/ui/pair.js"
   );
 }
 
@@ -401,22 +404,27 @@ export async function startCompareBridgeServer(
   function tryHandleLocalAssetRoute(
     req: http.IncomingMessage,
     res: http.ServerResponse,
-    pathname: string,
+    url: URL,
   ): boolean {
-    if (pathname === "/pair") {
-      sendPairPage(req, res, activePort, sessionToken, options.publicBaseUrl);
+    if (url.pathname === "/pair") {
+      const manual = url.searchParams.get("manual") === "1";
+      sendPairPage(req, res, activePort, sessionToken, options.publicBaseUrl, manual);
       return true;
     }
-    if (pathname === "/ui" || pathname === "/ui/") {
+    if (url.pathname === "/ui" || url.pathname === "/ui/") {
       sendLocalUiAsset(res, "text/html; charset=utf-8", renderLocalUiHtml());
       return true;
     }
-    if (pathname === "/ui/compare.css") {
+    if (url.pathname === "/ui/compare.css") {
       sendLocalUiAsset(res, "text/css; charset=utf-8", LOCAL_UI_CSS);
       return true;
     }
-    if (pathname === "/ui/compare.js") {
+    if (url.pathname === "/ui/compare.js") {
       sendLocalUiAsset(res, "application/javascript; charset=utf-8", LOCAL_UI_JS);
+      return true;
+    }
+    if (url.pathname === "/ui/pair.js") {
+      sendLocalUiAsset(res, "application/javascript; charset=utf-8", PAIR_UI_JS);
       return true;
     }
     return false;
@@ -543,7 +551,7 @@ export async function startCompareBridgeServer(
       handleOptionsRequest(res, url.pathname, corsHeaders);
       return;
     }
-    if (method === "GET" && tryHandleLocalAssetRoute(req, res, url.pathname)) {
+    if (method === "GET" && tryHandleLocalAssetRoute(req, res, url)) {
       return;
     }
     if (method === "GET" && url.pathname === "/health") {
