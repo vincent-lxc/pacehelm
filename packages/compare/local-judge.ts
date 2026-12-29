@@ -55,7 +55,7 @@ const FOLLOW_UP_RE =
   /^(?:continue|more details?|elaborate|why|what about|follow[- ]?up|for example|go on|and then|expand on|could you explain|继续|展开|详细(?:说|讲|一点)?|再举个?例(?:子)?|为什么|那(?:个|么|如果)?|上面|刚才|进一步|接着|补充)/i;
 
 const EXPLICIT_TOPIC_SHIFT_RE =
-  /(?:new topic|unrelated question|change the subject|switching gears|different topic|off[- ]topic|something else|换个话题|换一个话题|另外问个无关|无关的问题|不说这个了|聊点别的)/i;
+  /(?:new topic|unrelated question|change the subject|switching gears|different topic|off[- ]topic|something else|换个话题|换一个话题|换个[^。！？\n]{0,8}(?:话题|主题|问题|任务)|另外问个无关|无关的(?:新)?(?:任务|话题|问题)|不说这个了|聊点别的)/i;
 
 const NO_EDIT_CUE_RE =
   /(?:don'?t|do not|never|avoid|without)\s+(?:edit|modify|change|touch|write|update)\s+(?:any\s+)?(?:code|files?)|just\s+(?:explain|outline|propose|give\s+(?:me\s+)?steps)|plan\s+only|(?:不要|别|不用|无需|暂不|先不要)(?:直接)?(?:改|修改|动|编辑|写)(?:代码|文件)|只(?:给|要|需|列)(?:出)?(?:最小)?(?:排查)?(?:步骤|方案|建议|解释|思路)/i;
@@ -401,8 +401,19 @@ export function classifyCompareTurnDeterministically(
   return classifyDirectPhase(trimmed, topicShiftP, noEdit);
 }
 
+function stripModelTag(id: string): string {
+  const lastSlash = id.lastIndexOf("/");
+  const colonIdx = id.indexOf(":", lastSlash + 1);
+  return colonIdx > lastSlash + 1 ? id.slice(0, colonIdx) : id;
+}
+
 function resolveModelTier(id: string) {
-  return findPolicyProfile(DEFAULT_HARNESS_POLICY, id)?.tier ?? inferTierFromName(id);
+  const untagged = stripModelTag(id);
+  return (
+    findPolicyProfile(DEFAULT_HARNESS_POLICY, id)?.tier ??
+    findPolicyProfile(DEFAULT_HARNESS_POLICY, untagged)?.tier ??
+    inferTierFromName(untagged)
+  );
 }
 
 /** Picks the best lightweight model in the provider pool for short JSON pre-turn judging. */

@@ -71,6 +71,27 @@ describe("packages/compare local-judge helpers", () => {
     expect(catalog.find((m) => m.id === "gpt-5-mini")?.tier).toBe("fast");
     expect(catalog.find((m) => m.id === "gpt-4.1")?.tier).toBe("balanced");
     expect(catalog.find((m) => m.id === "gpt-5")?.effortLevels).toEqual(["low", "medium", "high"]);
+
+    const taggedDesc = {
+      id: "gateway-pool",
+      label: "Tagged Pool",
+      kind: "openai-compatible" as const,
+      available: true,
+      defaultModel: "ollama/deepseek-v4-pro:0813",
+      models: [
+        "ollama/deepseek-v4-pro:0813",
+        "ollama/deepseek-v4.1-flash:1214",
+        "qwen4:35b-a3b-nvfp4",
+      ],
+      transport: "http" as const,
+    };
+    expect(pickFastJudgeModel(taggedDesc, "ollama/deepseek-v4-pro:0813")).toBe(
+      "ollama/deepseek-v4.1-flash:1214",
+    );
+    const taggedCatalog = buildCompareCatalogModels(taggedDesc, "ollama/deepseek-v4-pro:0813");
+    expect(taggedCatalog.find((m) => m.id === "ollama/deepseek-v4-pro:0813")?.tier).toBe("flagship");
+    expect(taggedCatalog.find((m) => m.id === "ollama/deepseek-v4.1-flash:1214")?.tier).toBe("fast");
+    expect(taggedCatalog.find((m) => m.id === "qwen4:35b-a3b-nvfp4")?.tier).toBe("balanced");
   });
 
   it("scores topic shift and bilingual clarifying transitions deterministically", () => {
@@ -115,6 +136,18 @@ describe("packages/compare local-judge helpers", () => {
     });
     expect(confirmEn.clarifyAction).toBe("confirm_and_execute");
     expect(confirmEn.needsIsolatedExecP).toBeGreaterThanOrEqual(0.8);
+
+    const zhShiftSnippet = classifyCompareTurnDeterministically({
+      message: "换个完全无关的新任务：写一个 10 行以内的 Python 函数，把 CSV 字符串转成 JSON 列表。",
+      phase: "direct",
+      recentExchanges: [
+        { role: "user", text: "HTTP 429 和 503 有什么区别？用两句话回答。" },
+        { role: "assistant", text: "429 是限流，503 是服务暂时不可用。" },
+      ],
+    });
+    expect(zhShiftSnippet.topicShiftP).toBeGreaterThanOrEqual(0.9);
+    expect(zhShiftSnippet.intentClarity).toBe("clear_actionable");
+    expect(zhShiftSnippet.executionKind).not.toBe("workspace_build");
   });
 });
 
