@@ -1,0 +1,708 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { PROVIDER_USAGE_SOURCE_NOTE, type AgUiEvent } from "../../packages/ag-ui/index.ts";
+import {
+  buildCompareCatalogModels,
+  classifyCompareTurnDeterministically,
+  computeTopicShiftProbability,
+  detectLocalProviders,
+  DualCompareRunner,
+  extractValidJudgeJsonText,
+  parseJudgeStateFromPrompt,
+  pickFastJudgeModel,
+  type CompareProviderAdapter,
+} from "../../packages/compare/index.ts";
+
+interface CapturedTurnCall {
+  threadId: string;
+  model?: string;
+  effort?: string | null;
+  maxTokens?: number;
+  systemInstruction?: string;
+  messagesCount: number;
+  hasOnDelta: boolean;
+}
+
+function findSnapshot(events: readonly AgUiEvent[]) {
+  const snap = events.find((e) => e.type === "STATE_SNAPSHOT");
+  if (!snap || snap.type !== "STATE_SNAPSHOT") {
+    throw new Error("Missing STATE_SNAPSHOT event");
+  }
+  return snap.snapshot;
+}
+
+describe("packages/compare local-judge helpers", () => {
+  it("parses judge state prompts, extracts fenced JSON, picks fast models, and builds catalog entries", () => {
+    const prompt =
+      'Return strict JSON only.\n{"phase":"direct","turnsSinceFreshOrCompact":2,"recentExchanges":[{"role":"user","text":"hello"},{"role":"assistant","text":"hi"}],"currentMessage":"fix login 500"}';
+    const parsed = parseJudgeStateFromPrompt(prompt);
+    expect(parsed).toEqual({
+      message: "fix login 500",
+      phase: "direct",
+      recentExchanges: [
+        { role: "user", text: "hello" },
+        { role: "assistant", text: "hi" },
+      ],
+      turnsSinceFreshOrCompact: 2,
+    });
+    expect(parseJudgeStateFromPrompt("no json here")).toBeNull();
+
+    const extracted = extractValidJudgeJsonText(
+      '```json\n{"intentClarity":"ambiguous_needs_plan","clarityP":0.9}\n```',
+    );
+    expect(extracted).toBe('{"intentClarity":"ambiguous_needs_plan","clarityP":0.9}');
+    expect(extractValidJudgeJsonText('{"intentClarity":"invalid"}')).toBeNull();
+    expect(extractValidJudgeJsonText("plain text")).toBeNull();
+
+    const desc = {
+      id: "openai-compatible",
+      label: "Test Pool",
+      kind: "openai-compatible" as const,
+      available: true,
+      defaultModel: "gpt-5",
+      models: ["gpt-5", "gpt-4.1", "gpt-5-mini", "claude-haiku-4-5"],
+      transport: "http" as const,
+    };
+    expect(pickFastJudgeModel(desc, "gpt-5")).toBe("gpt-5-mini");
+    const catalog = buildCompareCatalogModels(desc, "gpt-5");
+    expect(catalog.find((m) => m.id === "gpt-5")?.tier).toBe("flagship");
+    expect(catalog.find((m) => m.id === "gpt-5-mini")?.tier).toBe("fast");
+    expect(catalog.find((m) => m.id === "gpt-4.1")?.tier).toBe("balanced");
+    expect(catalog.find((m) => m.id === "gpt-5")?.effortLevels).toEqual(["low", "medium", "high"]);
+  });
+
+  it("scores topic shift and bilingual clarifying transitions deterministically", () => {
+    const authHistory = [
+      { role: "user" as const, text: "What is the capital of France?" },
+      { role: "assistant" as const, text: "The capital of France is Paris." },
+    ];
+    expect(computeTopicShiftProbability("Why is it famous for art?", authHistory)).toBeLessThan(0.2);
+    expect(
+      computeTopicShiftProbability(
+        "Explain how PostgreSQL MVCC vacuum prevents transaction ID wraparound.",
+        authHistory,
+      ),
+    ).toBeGreaterThanOrEqual(0.82);
+
+    const ambiguousZh = classifyCompareTurnDeterministically({
+      message: "我们的登录接口偶尔返回 500，帮我排查并修一下",
+      phase: "direct",
+      recentExchanges: [],
+    });
+    expect(ambiguousZh.intentClarity).toBe("ambiguous_needs_plan");
+    expect(ambiguousZh.executionKind).toBe("workspace_build");
+
+    const noEditZh = classifyCompareTurnDeterministically({
+      message: "先不要改代码，给出最小排查步骤和修复方案即可",
+      phase: "clarifying",
+      recentExchanges: [
+        { role: "user", text: "我们的登录接口偶尔返回 500，帮我排查并修一下" },
+        { role: "assistant", text: "请先确认报错日志和复现条件。" },
+      ],
+    });
+    expect(noEditZh.clarifyAction).toBe("exit_to_direct");
+    expect(noEditZh.executionKind).toBe("research_or_audit");
+
+    const confirmEn = classifyCompareTurnDeterministically({
+      message: "Looks good, proceed and start implementing now.",
+      phase: "clarifying",
+      recentExchanges: [
+        { role: "user", text: "Build me a web app with auth and billing" },
+        { role: "assistant", text: "Proposed plan and acceptance criteria." },
+      ],
+    });
+    expect(confirmEn.clarifyAction).toBe("confirm_and_execute");
+    expect(confirmEn.needsIsolatedExecP).toBeGreaterThanOrEqual(0.8);
+  });
+});
+
+describe("DualCompareRunner zero-config effectiveness & dual-axis routing", () => {
+  it("triggers clarifying with empty-workspace protocol, no-edit exit, confirm spawn, and auto_fresh with undo without localDecide", async () => {
+    const calls: CapturedTurnCall[] = [];
+    const cliProvider: CompareProviderAdapter = {
+      descriptor: {
+        id: "mock-cli",
+        label: "Mock CLI",
+        kind: "cli-agent",
+        available: true,
+        defaultModel: "mock-cli",
+        models: ["mock-cli"],
+        transport: "cli-oneshot",
+      },
+      async runTurn(input) {
+        calls.push({
+          threadId: input.threadId,
+          model: input.model,
+          effort: input.effort,
+          maxTokens: input.maxTokens,
+          systemInstruction: input.systemInstruction,
+          messagesCount: input.messages.length,
+          hasOnDelta: Boolean(input.onDelta),
+        });
+        const text = "reply";
+        input.onDelta?.(text);
+        return { text, modelLabel: "mock-cli", durationMs: 5, providerUsage: null };
+      },
+    };
+
+    const runner = new DualCompareRunner();
+    try {
+      // Thread A: ambiguous ZH bug -> clarifying (empty workspace protocol, zero host paths) -> no-edit exit.
+      const a1: AgUiEvent[] = [];
+      await runner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "zero-a",
+          runId: "a1",
+          messages: [{ role: "user", content: "我们的登录接口偶尔返回 500，帮我排查并修一下" }],
+        },
+        provider: cliProvider,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: (ev) => a1.push(ev),
+        secrets: [],
+      });
+      const a1Snap = findSnapshot(a1);
+      expect(a1Snap.phase).toBe("clarifying");
+      expect(a1Snap.readOnly).toBe(true);
+      expect(a1Snap.effort).not.toBeNull();
+      expect(calls).toHaveLength(1);
+      expect(calls[0].systemInstruction).toContain("no existing project files");
+      expect(calls[0].systemInstruction).not.toContain(os.tmpdir());
+      expect(a1Snap.summaryNote).not.toContain(os.tmpdir());
+
+      const a2: AgUiEvent[] = [];
+      await runner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "zero-a",
+          runId: "a2",
+          messages: [{ role: "user", content: "先不要改代码，给出最小排查步骤和修复方案即可" }],
+        },
+        provider: cliProvider,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: (ev) => a2.push(ev),
+        secrets: [],
+      });
+      const a2Snap = findSnapshot(a2);
+      expect(a2Snap.phase).toBe("direct");
+      expect(a2Snap.action).toBe("exit_clarifying_direct");
+      expect(a2Snap.readOnly).toBe(false);
+      expect(calls).toHaveLength(2);
+
+      // Thread B: ambiguous -> confirm -> spawn_isolated on clean boundary.
+      const b1: AgUiEvent[] = [];
+      await runner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "zero-b",
+          runId: "b1",
+          messages: [{ role: "user", content: "Build me a web app with auth and billing" }],
+        },
+        provider: cliProvider,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: (ev) => b1.push(ev),
+        secrets: [],
+      });
+      expect(findSnapshot(b1).phase).toBe("clarifying");
+
+      const b2: AgUiEvent[] = [];
+      await runner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "zero-b",
+          runId: "b2",
+          messages: [{ role: "user", content: "Looks good, proceed and start implementing now." }],
+        },
+        provider: cliProvider,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: (ev) => b2.push(ev),
+        secrets: [],
+      });
+      const b2Snap = findSnapshot(b2);
+      expect(b2Snap.action).toBe("spawn_isolated");
+      expect(b2Snap.contextBoundary).toBe("isolated_workspace");
+      expect(calls.at(-1)?.messagesCount).toBe(1);
+
+      // Thread C: trivia -> follow-up (same thread) -> unrelated shift (auto_fresh + undo).
+      const c1: AgUiEvent[] = [];
+      await runner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "zero-c",
+          runId: "c1",
+          messages: [{ role: "user", content: "What is the capital of France?" }],
+        },
+        provider: cliProvider,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: (ev) => c1.push(ev),
+        secrets: [],
+      });
+      expect(findSnapshot(c1).freshStarted).toBe(false);
+
+      const c2: AgUiEvent[] = [];
+      await runner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "zero-c",
+          runId: "c2",
+          messages: [{ role: "user", content: "Why is it famous for art?" }],
+        },
+        provider: cliProvider,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: (ev) => c2.push(ev),
+        secrets: [],
+      });
+      expect(findSnapshot(c2).freshStarted).toBe(false);
+
+      const c3: AgUiEvent[] = [];
+      await runner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "zero-c",
+          runId: "c3",
+          messages: [
+            {
+              role: "user",
+              content: "Explain how PostgreSQL MVCC vacuum prevents transaction ID wraparound.",
+            },
+          ],
+        },
+        provider: cliProvider,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: (ev) => c3.push(ev),
+        secrets: [],
+      });
+      const c3Snap = findSnapshot(c3);
+      expect(c3Snap.action).toBe("auto_fresh");
+      expect(c3Snap.freshStarted).toBe(true);
+      expect(c3Snap.canUndoFresh).toBe(true);
+
+      const undone = await runner.undoAutoFresh("zero-c");
+      expect(undone).toEqual({ ok: true, canUndoFresh: false });
+      expect(calls).toHaveLength(7);
+    } finally {
+      runner.dispose();
+    }
+  });
+
+  it("uses HTTP fast judge without leaking deltas/secrets, cools down after failure, and applies KV-cache-safe dual-axis routing", async () => {
+    const secret = "sk-judge-secret-1234567890";
+    const calls: CapturedTurnCall[] = [];
+    let judgeMode: "valid" | "fail" = "valid";
+
+    const httpPoolProvider: CompareProviderAdapter = {
+      descriptor: {
+        id: "openai-pool",
+        label: "OpenAI Pool",
+        kind: "openai-compatible",
+        available: true,
+        defaultModel: "gpt-5",
+        models: ["gpt-5", "gpt-4.1", "gpt-5-mini"],
+        transport: "http",
+      },
+      async runTurn(input) {
+        calls.push({
+          threadId: input.threadId,
+          model: input.model,
+          effort: input.effort,
+          maxTokens: input.maxTokens,
+          systemInstruction: input.systemInstruction,
+          messagesCount: input.messages.length,
+          hasOnDelta: Boolean(input.onDelta),
+        });
+        if (input.threadId.endsWith("-judge")) {
+          if (judgeMode === "fail") {
+            throw new Error(`judge boom ${secret}`);
+          }
+          const promptText = input.messages[0]?.content ?? "";
+          if (promptText.includes("secret-check")) {
+            expect(promptText).not.toContain(secret);
+          }
+          return {
+            text: JSON.stringify({
+              intentClarity: "clear_small",
+              clarityP: 0.92,
+              topicShiftP: promptText.includes("PostgreSQL") ? 0.9 : 0.05,
+              planConfirmedP: 0,
+              needsIsolatedExecP: 0.02,
+              taskDifficulty: promptText.includes("PostgreSQL") ? "standard" : "trivial",
+              taskDifficultyP: 0.9,
+              executionKind: "interactive_or_coordination",
+              executionKindP: 0.85,
+              verificationTier: "none",
+              verificationTierP: 0.95,
+            }),
+            modelLabel: input.model ?? "gpt-5-mini",
+            durationMs: 3,
+            providerUsage: null,
+          };
+        }
+        const reply = "ok";
+        input.onDelta?.(reply);
+        return {
+          text: reply,
+          modelLabel: input.model ?? "gpt-5",
+          durationMs: 10,
+          providerUsage: {
+            inputTokens: 12,
+            outputTokens: 4,
+            totalTokens: 16,
+            sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
+          },
+        };
+      },
+    };
+
+    const runner = new DualCompareRunner({ httpJudgeTimeoutMs: 500 });
+    try {
+      // Turn 0 (trivial): fast judge uses gpt-5-mini without onDelta; main turn routes cleanly to gpt-5-mini + low effort.
+      const t1: AgUiEvent[] = [];
+      await runner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "http-t1",
+          runId: "r1",
+          messages: [{ role: "user", content: `hi secret-check ${secret}` }],
+          forwardedProps: { model: "gpt-5" },
+        },
+        provider: httpPoolProvider,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: (ev) => t1.push(ev),
+        secrets: [secret],
+      });
+      expect(calls[0].threadId).toBe("http-t1-judge");
+      expect(calls[0].model).toBe("gpt-5-mini");
+      expect(calls[0].effort).toBe("low");
+      expect(calls[0].hasOnDelta).toBe(false);
+      expect(calls[1].model).toBe("gpt-5-mini");
+      expect(calls[1].effort).toBe("low");
+      expect(findSnapshot(t1).tier).toBe("fast");
+      expect(findSnapshot(t1).effort).toBe("low");
+
+      // Turn 1 (follow-up intra-thread): preserves activePacehelmModel (gpt-5-mini) for KV-cache.
+      const beforeT2 = calls.length;
+      await runner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "http-t1",
+          runId: "r2",
+          messages: [{ role: "user", content: "thanks, tell me one more tiny fact" }],
+          forwardedProps: { model: "gpt-5" },
+        },
+        provider: httpPoolProvider,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: () => {},
+        secrets: [secret],
+      });
+      expect(calls[beforeT2 + 1].model).toBe("gpt-5-mini");
+
+      // Turn 2 (topic shift -> auto_fresh): judge failure triggers deterministic fallback + cooldown.
+      judgeMode = "fail";
+      const beforeT3 = calls.length;
+      const t3: AgUiEvent[] = [];
+      await runner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "http-t1",
+          runId: "r3",
+          messages: [
+            {
+              role: "user",
+              content: "Explain how PostgreSQL MVCC vacuum prevents transaction ID wraparound.",
+            },
+          ],
+          forwardedProps: { model: "gpt-5" },
+        },
+        provider: httpPoolProvider,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: (ev) => t3.push(ev),
+        secrets: [secret],
+      });
+      expect(findSnapshot(t3).action).toBe("auto_fresh");
+      expect(findSnapshot(t3).freshStarted).toBe(true);
+      expect(calls[beforeT3].threadId).toBe("http-t1-judge");
+      expect(calls[beforeT3 + 1].model).toBe("gpt-4.1");
+
+      // Turn 3: cooldown skips HTTP judge completely (only 1 runTurn call).
+      const beforeT4 = calls.length;
+      await runner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "http-t1",
+          runId: "r4",
+          messages: [{ role: "user", content: "Please elaborate on autovacuum freeze limits." }],
+          forwardedProps: { model: "gpt-5" },
+        },
+        provider: httpPoolProvider,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: () => {},
+        secrets: [secret],
+      });
+      expect(calls.length - beforeT4).toBe(1);
+      expect(calls[beforeT4].threadId).toBe("http-t1");
+    } finally {
+      runner.dispose();
+    }
+  });
+
+  it("removes both state dataDir and isolated emptyWorkspaceDir on dispose()", () => {
+    const tmpRoot = os.tmpdir();
+    const before = new Set(fs.readdirSync(tmpRoot));
+    const runner = new DualCompareRunner();
+    const created = fs
+      .readdirSync(tmpRoot)
+      .filter((name) => !before.has(name) && name.startsWith("pacehelm-compare-"));
+    expect(created.some((n) => n.startsWith("pacehelm-compare-state-"))).toBe(true);
+    expect(created.some((n) => n.startsWith("pacehelm-compare-workspace-"))).toBe(true);
+    runner.dispose();
+    for (const name of created) {
+      expect(fs.existsSync(path.join(tmpRoot, name))).toBe(false);
+    }
+  });
+});
+
+describe("providers.ts effort mapping and single-retry 400/422 downgrade", () => {
+  it("maps effort for OpenAI-compatible, Anthropic, and Gemini, caches unsupported 400/422 per model, filters Gemini thought parts, and never retries 401/500", async () => {
+    const openAiBodies: Array<Record<string, unknown>> = [];
+    const anthropicBodies: Array<Record<string, unknown>> = [];
+    const geminiBodies: Array<Record<string, unknown>> = [];
+    let openAiMode: "downgrade" | "unauthorized" | "server_err" = "downgrade";
+
+    const detected = detectLocalProviders({
+      env: {
+        OPENAI_API_KEY: "sk-openai-test-123456",
+        OPENAI_MODEL: "gpt-5",
+        ANTHROPIC_API_KEY: "sk-ant-test-123456",
+        GEMINI_API_KEY: "AIzaGeminiTest123456",
+      },
+      cliBinaryOverrides: { claude: null, codex: null },
+      fetchImpl: async (url, init) => {
+        const target = String(url);
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        if (target.includes("api.openai.com")) {
+          openAiBodies.push(body);
+          if (openAiMode === "unauthorized") {
+            return new Response('{"error":"bad key sk-openai-test-123456"}', { status: 401 });
+          }
+          if (openAiMode === "server_err") {
+            return new Response('{"error":"internal error"}', { status: 500 });
+          }
+          if ("reasoning_effort" in body) {
+            return new Response(
+              JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning_effort'" } }),
+              { status: 400 },
+            );
+          }
+          return new Response(
+            JSON.stringify({ model: body.model, choices: [{ message: { content: "openai-ok" } }] }),
+            { status: 200 },
+          );
+        }
+        if (target.includes("api.anthropic.com")) {
+          anthropicBodies.push(body);
+          if ("thinking" in body) {
+            return new Response(
+              JSON.stringify({ error: { message: "thinking is not supported for this model" } }),
+              { status: 400 },
+            );
+          }
+          return new Response(
+            JSON.stringify({ model: body.model, content: [{ type: "text", text: "anth-ok" }] }),
+            { status: 200 },
+          );
+        }
+        geminiBodies.push(body);
+        const genCfg = body.generationConfig as Record<string, unknown> | undefined;
+        if (genCfg && "thinkingConfig" in genCfg && body.contents && JSON.stringify(body.contents).includes("downgrade-me")) {
+          return new Response(
+            JSON.stringify({ error: { message: "Unknown name thinkingConfig" } }),
+            { status: 422 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { text: "internal reasoning", thought: true },
+                    { text: "visible answer" },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const openai = detected.adapters.find((a) => a.descriptor.id === "openai")!;
+    // First call sends reasoning_effort, gets 400, retries once without.
+    const oa1 = await openai.runTurn({
+      threadId: "t1",
+      runId: "r1",
+      messages: [{ role: "user", content: "hi" }],
+      effort: "high",
+      signal: AbortSignal.timeout(5_000),
+      timeoutMs: 5_000,
+    });
+    expect(oa1.text).toBe("openai-ok");
+    expect(openAiBodies[0].reasoning_effort).toBe("high");
+    expect(openAiBodies[1].reasoning_effort).toBeUndefined();
+    // Second call skips reasoning_effort due to negative cache.
+    await openai.runTurn({
+      threadId: "t1",
+      runId: "r2",
+      messages: [{ role: "user", content: "hi again" }],
+      effort: "medium",
+      signal: AbortSignal.timeout(5_000),
+      timeoutMs: 5_000,
+    });
+    expect(openAiBodies).toHaveLength(3);
+    expect(openAiBodies[2].reasoning_effort).toBeUndefined();
+
+    // 401 and 500 must NOT retry and must redact secrets.
+    openAiMode = "unauthorized";
+    const before401 = openAiBodies.length;
+    await expect(
+      openai.runTurn({
+        threadId: "t1",
+        runId: "r3",
+        model: "gpt-4.1",
+        messages: [{ role: "user", content: "hi" }],
+        effort: "low",
+        signal: AbortSignal.timeout(5_000),
+        timeoutMs: 5_000,
+      }),
+    ).rejects.toThrow(/401/);
+    expect(openAiBodies.length - before401).toBe(1);
+
+    openAiMode = "server_err";
+    const before500 = openAiBodies.length;
+    await expect(
+      openai.runTurn({
+        threadId: "t1",
+        runId: "r4",
+        model: "gpt-4.1-mini",
+        messages: [{ role: "user", content: "hi" }],
+        effort: "medium",
+        signal: AbortSignal.timeout(5_000),
+        timeoutMs: 5_000,
+      }),
+    ).rejects.toThrow(/500/);
+    expect(openAiBodies.length - before500).toBe(1);
+
+    // Anthropic: medium/high enable thinking budget, retry once on 400.
+    const anthropic = detected.adapters.find((a) => a.descriptor.id === "anthropic")!;
+    const aRes = await anthropic.runTurn({
+      threadId: "t1",
+      runId: "a1",
+      messages: [{ role: "user", content: "analyze" }],
+      effort: "high",
+      signal: AbortSignal.timeout(5_000),
+      timeoutMs: 5_000,
+    });
+    expect(aRes.text).toBe("anth-ok");
+    expect(anthropicBodies[0].thinking).toEqual({ type: "enabled", budget_tokens: 4096 });
+    expect(anthropicBodies[0].max_tokens).toBe(6144);
+    expect(anthropicBodies[1].thinking).toBeUndefined();
+
+    // Gemini: thinkingBudget + thought part filtering + 422 downgrade.
+    const gemini = detected.adapters.find((a) => a.descriptor.id === "gemini")!;
+    const g1 = await gemini.runTurn({
+      threadId: "t1",
+      runId: "g1",
+      messages: [{ role: "user", content: "hello" }],
+      effort: "medium",
+      signal: AbortSignal.timeout(5_000),
+      timeoutMs: 5_000,
+    });
+    expect(g1.text).toBe("visible answer");
+    expect((geminiBodies[0].generationConfig as Record<string, unknown>).thinkingConfig).toEqual({
+      thinkingBudget: 1024,
+    });
+    await gemini.runTurn({
+      threadId: "t1",
+      runId: "g2",
+      messages: [{ role: "user", content: "downgrade-me" }],
+      effort: "low",
+      signal: AbortSignal.timeout(5_000),
+      timeoutMs: 5_000,
+    });
+    expect(geminiBodies).toHaveLength(3);
+    expect((geminiBodies[2].generationConfig as Record<string, unknown> | undefined)?.thinkingConfig).toBeUndefined();
+  });
+
+  it("passes Claude and Codex CLI effort flags before -- and downgrades once when rejected", async () => {
+    const tmpBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacehelm-cli-effort-"));
+    const argsLog = path.join(tmpBinDir, "calls.jsonl");
+    const fakeCli = path.join(tmpBinDir, "fake-cli");
+    fs.writeFileSync(
+      fakeCli,
+      [
+        "#!/usr/bin/env node",
+        "const fs = require('node:fs');",
+        "const args = process.argv.slice(2);",
+        `fs.appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args) + '\\n');`,
+        "if (args.includes('--effort')) { console.error('error: unknown option --effort'); process.exit(1); }",
+        "console.log('cli-ok');",
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+
+    try {
+      const detected = detectLocalProviders({
+        env: { PATH: process.env.PATH },
+        cliBinaryOverrides: { claude: fakeCli, codex: fakeCli },
+      });
+      const codex = detected.adapters.find((a) => a.descriptor.id === "codex-cli")!;
+      await codex.runTurn({
+        threadId: "t1",
+        runId: "c1",
+        messages: [{ role: "user", content: "check" }],
+        effort: "high",
+        signal: AbortSignal.timeout(5_000),
+        timeoutMs: 5_000,
+      });
+
+      const claude = detected.adapters.find((a) => a.descriptor.id === "claude-cli")!;
+      await claude.runTurn({
+        threadId: "t1",
+        runId: "l1",
+        messages: [{ role: "user", content: "check" }],
+        effort: "medium",
+        signal: AbortSignal.timeout(5_000),
+        timeoutMs: 5_000,
+      });
+      await claude.runTurn({
+        threadId: "t1",
+        runId: "l2",
+        messages: [{ role: "user", content: "check again" }],
+        effort: "low",
+        signal: AbortSignal.timeout(5_000),
+        timeoutMs: 5_000,
+      });
+
+      const logged = fs
+        .readFileSync(argsLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      expect(logged).toHaveLength(4);
+      const codexSep = logged[0].indexOf("--");
+      expect(logged[0].indexOf("model_reasoning_effort=high")).toBeGreaterThan(-1);
+      expect(logged[0].indexOf("model_reasoning_effort=high")).toBeLessThan(codexSep);
+
+      const claudeSep1 = logged[1].indexOf("--");
+      expect(logged[1].indexOf("--effort")).toBeGreaterThan(-1);
+      expect(logged[1].indexOf("--effort")).toBeLessThan(claudeSep1);
+      expect(logged[2].indexOf("--effort")).toBe(-1);
+      expect(logged[3].indexOf("--effort")).toBe(-1);
+    } finally {
+      fs.rmSync(tmpBinDir, { recursive: true, force: true });
+    }
+  });
+});

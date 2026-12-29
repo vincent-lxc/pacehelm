@@ -141,7 +141,7 @@ describe("packages/ag-ui synthetic replay scenarios", () => {
     for (const scenario of COMPARE_REPLAY_SCENARIOS) {
       expect(scenario.provenance).toBe("synthetic");
       expect(scenario.modelCalled).toBe(false);
-      expect(scenario.packageVersion).toBe("0.5.1");
+      expect(scenario.packageVersion).toBe("0.5.2");
       expect(scenario.badge.en).toBe("Example replay · no model was called");
       expect(scenario.badge.zhHans).toBe("预置回放 · 未调用模型");
       expect(scenario.turns).toHaveLength(2);

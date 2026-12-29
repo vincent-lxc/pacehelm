@@ -3,6 +3,7 @@ export * from "./cli.ts";
 export * from "./config.ts";
 export * from "./discovery.ts";
 export * from "./dual-runner.ts";
+export * from "./local-judge.ts";
 export * from "./providers.ts";
 export * from "./security.ts";
 export * from "./server.ts";

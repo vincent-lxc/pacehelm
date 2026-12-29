@@ -43,6 +43,8 @@ const REQUIRED_TAR_ENTRIES = [
   "package/dist/compare/config.d.ts",
   "package/dist/compare/discovery.js",
   "package/dist/compare/discovery.d.ts",
+  "package/dist/compare/local-judge.js",
+  "package/dist/compare/local-judge.d.ts",
   "package/dist/compare/version.js",
   "package/dist/compare/version.d.ts",
   "package/dist/compare/cli.js",

@@ -1,7 +1,7 @@
 # PaceHelm AG-UI Compare Contract (`ag-ui-compare-v1`)
 
 > Contract version: `ag-ui-compare-v1`  
-> Baseline package version: `@pacehelm/core@0.5.1`
+> Baseline package version: `@pacehelm/core@0.5.2`
 
 This document defines the wire contract between the `pacehelm.org/compare` client (and the local fallback UI served at `/ui`) and the local loopback bridge CLI:
 
@@ -54,7 +54,7 @@ npx @pacehelm/core compare [--port 4789] [--ag-ui-url <url>] [--ollama-url <url>
 | `POST` | `/ag-ui/providers/rescan` | `Bearer` token | Single-flight, cooldown-gated provider rescan atomically refreshing adapters, descriptors, and `secretValues` (`429` during cooldown). |
 | `POST` | `/ag-ui/run` | `Bearer` token | Dispatches lane from `forwardedProps.lane` (`"raw" \| "pacehelm"`). Rejects `available: false` providers with `403`. Returns `text/event-stream`. |
 | `POST` | `/ag-ui/raw` | `Bearer` token | Direct unrouted call to selected local provider (`403` if unavailable). Returns `text/event-stream`. |
-| `POST` | `/ag-ui/pacehelm` | `Bearer` token | Runs unmodified `SessionLifecycleEngine` from `@pacehelm/core` around the selected provider (`403` if unavailable). Returns `text/event-stream`. |
+| `POST` | `/ag-ui/pacehelm` | `Bearer` token | Runs unmodified `SessionLifecycleEngine` from `@pacehelm/core` around the selected provider with local/optional fast-model pre-turn judging, KV-cache-safe dual-axis routing (with per-model `400`/`422` effort downgrade), and an isolated empty workspace directory (`403` if unavailable). Returns `text/event-stream`. |
 | `POST` | `/ag-ui/undo` | `Bearer` token | Calls `undoAutoFresh` for `{ threadId }`. Returns `{ ok, canUndoFresh }`. |
 | `POST` | `/ag-ui/reset` | `Bearer` token | Clears both lanes' history and lifecycle snapshot for `{ threadId }`. Returns `{ ok: true }`. |
 
@@ -127,7 +127,7 @@ Supported event types: `RUN_STARTED`, `TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTEN
 ## 5. Provenance & Replay Rules
 
 - Preset scenarios exported by `COMPARE_REPLAY_SCENARIOS` (`@pacehelm/core/ag-ui`) and returned in `/health` are **isomorphic** to live SSE event streams.
-- Every preset scenario carries `provenance: "synthetic"`, `modelCalled: false`, `fixtureId`, `packageVersion: "0.5.1"`, and the badge `"Example replay · no model was called"` (`"预置回放 · 未调用模型"`).
+- Every preset scenario carries `provenance: "synthetic"`, `modelCalled: false`, `fixtureId`, `packageVersion: "0.5.2"`, and the badge `"Example replay · no model was called"` (`"预置回放 · 未调用模型"`).
 - Replay scenarios never include fabricated savings percentages, speedup multipliers, or win/loss scores.
 - Live runs carry `provenance: "live"` and report token counts only when returned by the provider, labeled `"as reported by the provider for this run"`.
 - Scenario order:

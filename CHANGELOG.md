@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). His
 
 ## [Unreleased]
 
+## [0.5.2] — 2026-12-29
+
+### Fixed
+- **Live pre-turn decision brain in `DualCompareRunner` (`packages/compare/local-judge.ts`, `packages/compare/dual-runner.ts`)**: Wired `ownEngineJudge` (`lightweight: true`) with a zero-dependency bilingual deterministic classifier covering underspecified build/fix clarifying gates, no-edit exits, plan confirmations, and mid-thread topic shifts (`auto_fresh` + undo), plus an optional bounded fast-model HTTP judge (cascaded `AbortSignal`, redacted prompt, zero `onDelta` leakage, 120s cooldown fallback on timeout/error/invalid JSON). Non-HTTP/CLI providers skip the extra judge call entirely.
+- **Dual-axis runtime routing (`getThreadRuntime`, Axis A `effort`, Axis B `modelOverride`)**: Wired `getThreadRuntime` with normalized `buildCompareCatalogModels()` entries so `selectTurnExecutionPolicy` computes real `tier` and `effort` overrides instead of returning `null`. Consumes `modelOverride` only at cache-clean boundaries (turn 0, `auto_fresh`, `isolated_workspace`) while pinning the active thread model intra-thread for KV-Cache preservation.
+- **Provider `effort` mapping with single-retry downgrade (`packages/compare/providers.ts`)**: Mapped `effort` safely to OpenAI-compatible `reasoning_effort`, Anthropic `thinking` budget (with `max_tokens > budget_tokens`), Gemini `generationConfig.thinkingConfig.thinkingBudget` (filtering `thought: true` parts), and Claude/Codex CLI flags inserted strictly before the `--` separator. Unsupported-parameter `400`/`422` responses and CLI unknown-flag errors trigger a single retry without effort and populate a per-model/per-adapter negative cache; auth/rate-limit/5xx errors never retry.
+- **Isolated empty-workspace clarifying protocol**: Provided a per-runner `0o700` empty temp workspace directory via `getWorkspaceDir` (removed on `dispose()`, never exposed in SSE/errors) so `+PaceHelm` activates `VOLATILE_CLARIFYING_PROTOCOL_EMPTY_WORKSPACE` instead of probing nonexistent files.
+
+### Changed
+- **`0.5.2` release alignment**: Bumped `@pacehelm/core` and `@pacehelm/cloud` from `0.5.1` to `0.5.2`; added `packages/compare/local-judge.ts` to `scripts/smoke-pack.mjs`; and aligned `packages/compare/version.ts`, `packages/ag-ui/replay-scenarios.ts`, `docs/ag-ui-compare-contract.md`, `README.md`, `README.zh-CN.md`, `llms.txt`, and tests to `@pacehelm/core@0.5.2` (`v0.5.2`).
+
 ## [0.5.1] — 2026-12-29
 
 ### Added

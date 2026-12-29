@@ -91,6 +91,7 @@ export interface ProviderTurnInput {
   systemInstruction?: string;
   model?: string;
   effort?: string | null;
+  maxTokens?: number;
   signal: AbortSignal;
   timeoutMs: number;
   onDelta?: (delta: string) => void;
@@ -287,6 +288,66 @@ function splitSystemAndConversationMessages(
   };
 }
 
+class HttpApiError extends Error {
+  readonly status: number;
+  readonly safeDetail: string;
+
+  constructor(status: number, prefix: string, safeDetail: string) {
+    super(`${prefix} HTTP ${status}: ${safeDetail}`);
+    this.name = "HttpApiError";
+    this.status = status;
+    this.safeDetail = safeDetail;
+  }
+}
+
+type ThreeLevelEffort = "low" | "medium" | "high";
+
+const UNSUPPORTED_EFFORT_PARAM_RE =
+  /reasoning_effort|thinkingconfig|thinkingbudget|budget_tokens|thinking|effort|unsupported parameter|unrecognized request argument|unknown field|unknown name|additional properties|extra inputs|extra_forbidden|not supported/i;
+
+const UNSUPPORTED_CLI_EFFORT_RE =
+  /unknown option|unexpected argument|unrecognized|invalid option|invalid.*reasoning_effort|--effort|model_reasoning_effort/i;
+
+function mapThreeLevelEffort(raw: string | null | undefined): ThreeLevelEffort | undefined {
+  if (typeof raw !== "string") return undefined;
+  const norm = raw.trim().toLowerCase();
+  if (norm === "minimal" || norm === "low") return "low";
+  if (norm === "medium") return "medium";
+  if (norm === "high" || norm === "xhigh" || norm === "max") return "high";
+  return undefined;
+}
+
+function isUnsupportedEffortParamError(status: number, safeDetail: string): boolean {
+  return (status === 400 || status === 422) && UNSUPPORTED_EFFORT_PARAM_RE.test(safeDetail);
+}
+
+function isUnsupportedCliEffortError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : "";
+  if (/aborted|timed out/i.test(msg)) return false;
+  return UNSUPPORTED_CLI_EFFORT_RE.test(msg);
+}
+
+async function runWithEffortFallback<T>(params: {
+  model: string;
+  unsupportedModels: Set<string>;
+  hasEffort: boolean;
+  runWithEffort: () => Promise<T>;
+  runWithoutEffort: () => Promise<T>;
+}): Promise<T> {
+  if (!params.hasEffort || params.unsupportedModels.has(params.model)) {
+    return params.runWithoutEffort();
+  }
+  try {
+    return await params.runWithEffort();
+  } catch (err) {
+    if (err instanceof HttpApiError && isUnsupportedEffortParamError(err.status, err.safeDetail)) {
+      params.unsupportedModels.add(params.model);
+      return params.runWithoutEffort();
+    }
+    throw err;
+  }
+}
+
 async function postJsonApi<T>(params: {
   fetchImpl: typeof fetch;
   url: string;
@@ -309,12 +370,8 @@ async function postJsonApi<T>(params: {
   });
   const rawBody = await readBoundedResponseText(response, MAX_UPSTREAM_RESPONSE_BYTES);
   if (!response.ok) {
-    throw new Error(
-      redactBridgeSecrets(
-        `${params.errorPrefix} HTTP ${response.status}: ${rawBody.slice(0, 300)}`,
-        params.secrets,
-      ),
-    );
+    const safeDetail = redactBridgeSecrets(rawBody.slice(0, 300), params.secrets);
+    throw new HttpApiError(response.status, params.errorPrefix, safeDetail);
   }
   return JSON.parse(rawBody) as T;
 }
@@ -333,6 +390,7 @@ function createOpenAiCompatibleAdapter(params: {
   supportsModelSelect?: boolean;
 }): CompareProviderAdapter {
   const endpoint = `${trimTrailingSlashes(params.baseUrl)}/chat/completions`;
+  const unsupportedEffortModels = new Set<string>();
   return {
     descriptor: createHttpApiDescriptor({
       id: params.id,
@@ -346,31 +404,43 @@ function createOpenAiCompatibleAdapter(params: {
     async runTurn(input) {
       const started = Date.now();
       const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
+      const mappedEffort = mapThreeLevelEffort(input.effort);
       const headers: Record<string, string> = {};
       if (params.apiKey) {
         headers.authorization = `Bearer ${params.apiKey}`;
       }
-      const data = await postJsonApi<{
-        model?: string;
-        choices?: Array<{ message?: { content?: string } }>;
-        usage?: {
-          prompt_tokens?: number;
-          completion_tokens?: number;
-          total_tokens?: number;
-          prompt_tokens_details?: { cached_tokens?: number };
-        };
-      }>({
-        fetchImpl: params.fetchImpl,
-        url: endpoint,
-        headers,
-        body: {
-          model,
-          messages: extractChatMessages(input.messages, input.systemInstruction),
-        },
-        signal: input.signal,
-        timeoutMs: input.timeoutMs,
-        errorPrefix: params.label,
-        secrets: params.secrets,
+      const messages = extractChatMessages(input.messages, input.systemInstruction);
+      const send = (includeEffort: boolean) =>
+        postJsonApi<{
+          model?: string;
+          choices?: Array<{ message?: { content?: string } }>;
+          usage?: {
+            prompt_tokens?: number;
+            completion_tokens?: number;
+            total_tokens?: number;
+            prompt_tokens_details?: { cached_tokens?: number };
+          };
+        }>({
+          fetchImpl: params.fetchImpl,
+          url: endpoint,
+          headers,
+          body: {
+            model,
+            messages,
+            ...(input.maxTokens ? { max_tokens: input.maxTokens } : {}),
+            ...(includeEffort && mappedEffort ? { reasoning_effort: mappedEffort } : {}),
+          },
+          signal: input.signal,
+          timeoutMs: input.timeoutMs,
+          errorPrefix: params.label,
+          secrets: params.secrets,
+        });
+      const data = await runWithEffortFallback({
+        model,
+        unsupportedModels: unsupportedEffortModels,
+        hasEffort: mappedEffort !== undefined,
+        runWithEffort: () => send(true),
+        runWithoutEffort: () => send(false),
       });
       const text = data.choices?.[0]?.message?.content ?? "";
       if (text) input.onDelta?.(text);
@@ -395,6 +465,7 @@ function createAnthropicAdapter(params: {
   fetchImpl: typeof fetch;
   secrets: readonly string[];
 }): CompareProviderAdapter {
+  const unsupportedEffortModels = new Set<string>();
   return {
     descriptor: createHttpApiDescriptor({
       id: "anthropic",
@@ -407,31 +478,52 @@ function createAnthropicAdapter(params: {
     async runTurn(input) {
       const started = Date.now();
       const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
+      const mappedEffort = mapThreeLevelEffort(input.effort);
+      const thinkingBudget =
+        mappedEffort === "high" ? 4096 : mappedEffort === "medium" ? 1024 : undefined;
       const { systemText, conversation } = splitSystemAndConversationMessages(
         input.messages,
         input.systemInstruction,
       );
-      const data = await postJsonApi<{
-        model?: string;
-        content?: Array<{ type?: string; text?: string }>;
-        usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number };
-      }>({
-        fetchImpl: params.fetchImpl,
-        url: "https://api.anthropic.com/v1/messages",
-        headers: {
-          "x-api-key": params.apiKey,
-          "anthropic-version": "2023-06-01",
-        },
-        body: {
-          model,
-          max_tokens: 1024,
-          ...(systemText ? { system: systemText } : {}),
-          messages: conversation.map((msg) => ({ role: msg.role, content: msg.content })),
-        },
-        signal: input.signal,
-        timeoutMs: input.timeoutMs,
-        errorPrefix: "Anthropic",
-        secrets: params.secrets,
+      const formattedMessages = conversation.map((msg) => ({
+        role: msg.role,
+        content: msg.content,
+      }));
+      const send = (includeThinking: boolean) => {
+        const useThinking = includeThinking && thinkingBudget !== undefined;
+        const maxTokens = useThinking
+          ? Math.max(input.maxTokens ?? (thinkingBudget === 4096 ? 6144 : 2048), thinkingBudget === 4096 ? 6144 : 2048)
+          : (input.maxTokens ?? 1024);
+        return postJsonApi<{
+          model?: string;
+          content?: Array<{ type?: string; text?: string }>;
+          usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number };
+        }>({
+          fetchImpl: params.fetchImpl,
+          url: "https://api.anthropic.com/v1/messages",
+          headers: {
+            "x-api-key": params.apiKey,
+            "anthropic-version": "2023-06-01",
+          },
+          body: {
+            model,
+            max_tokens: maxTokens,
+            ...(useThinking ? { thinking: { type: "enabled", budget_tokens: thinkingBudget } } : {}),
+            ...(systemText ? { system: systemText } : {}),
+            messages: formattedMessages,
+          },
+          signal: input.signal,
+          timeoutMs: input.timeoutMs,
+          errorPrefix: "Anthropic",
+          secrets: params.secrets,
+        });
+      };
+      const data = await runWithEffortFallback({
+        model,
+        unsupportedModels: unsupportedEffortModels,
+        hasEffort: thinkingBudget !== undefined,
+        runWithEffort: () => send(true),
+        runWithoutEffort: () => send(false),
       });
       const text = (data.content ?? [])
         .filter((block) => block.type === "text" && typeof block.text === "string")
@@ -463,6 +555,7 @@ function createGeminiAdapter(params: {
   fetchImpl: typeof fetch;
   secrets: readonly string[];
 }): CompareProviderAdapter {
+  const unsupportedEffortModels = new Set<string>();
   return {
     descriptor: createHttpApiDescriptor({
       id: "gemini",
@@ -475,39 +568,67 @@ function createGeminiAdapter(params: {
     async runTurn(input) {
       const started = Date.now();
       const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
+      const mappedEffort = mapThreeLevelEffort(input.effort);
+      const thinkingBudget =
+        mappedEffort === "high"
+          ? 4096
+          : mappedEffort === "medium"
+            ? 1024
+            : mappedEffort === "low"
+              ? 256
+              : undefined;
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
       const { systemText, conversation } = splitSystemAndConversationMessages(
         input.messages,
         input.systemInstruction,
       );
-      const data = await postJsonApi<{
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        usageMetadata?: {
-          promptTokenCount?: number;
-          candidatesTokenCount?: number;
-          totalTokenCount?: number;
-          cachedContentTokenCount?: number;
-        };
-      }>({
-        fetchImpl: params.fetchImpl,
-        url: endpoint,
-        headers: {
-          // Pass API key via header instead of query string to prevent URL/log exposure.
-          "x-goog-api-key": params.apiKey,
-        },
-        body: {
-          ...(systemText ? { system_instruction: { parts: [{ text: systemText }] } } : {}),
-          contents: conversation.map((msg) => ({
-            role: msg.role === "assistant" ? "model" : "user",
-            parts: [{ text: msg.content }],
-          })),
-        },
-        signal: input.signal,
-        timeoutMs: input.timeoutMs,
-        errorPrefix: "Gemini",
-        secrets: params.secrets,
+      const contents = conversation.map((msg) => ({
+        role: msg.role === "assistant" ? "model" : "user",
+        parts: [{ text: msg.content }],
+      }));
+      const send = (includeThinking: boolean) => {
+        const generationConfig: Record<string, unknown> = {};
+        if (input.maxTokens) {
+          generationConfig.maxOutputTokens = input.maxTokens;
+        }
+        if (includeThinking && thinkingBudget !== undefined) {
+          generationConfig.thinkingConfig = { thinkingBudget };
+        }
+        return postJsonApi<{
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+          usageMetadata?: {
+            promptTokenCount?: number;
+            candidatesTokenCount?: number;
+            totalTokenCount?: number;
+            cachedContentTokenCount?: number;
+          };
+        }>({
+          fetchImpl: params.fetchImpl,
+          url: endpoint,
+          headers: {
+            // Pass API key via header instead of query string to prevent URL/log exposure.
+            "x-goog-api-key": params.apiKey,
+          },
+          body: {
+            ...(systemText ? { system_instruction: { parts: [{ text: systemText }] } } : {}),
+            ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
+            contents,
+          },
+          signal: input.signal,
+          timeoutMs: input.timeoutMs,
+          errorPrefix: "Gemini",
+          secrets: params.secrets,
+        });
+      };
+      const data = await runWithEffortFallback({
+        model,
+        unsupportedModels: unsupportedEffortModels,
+        hasEffort: thinkingBudget !== undefined,
+        runWithEffort: () => send(true),
+        runWithoutEffort: () => send(false),
       });
       const text = (data.candidates?.[0]?.content?.parts ?? [])
+        .filter((p) => p.thought !== true)
         .map((p) => p.text ?? "")
         .join("");
       if (text) input.onDelta?.(text);
@@ -850,7 +971,12 @@ function createCliAdapter(params: {
   binaryPath: string;
   sourceEnv: NodeJS.ProcessEnv;
   authEnvKeys: readonly string[];
-  buildArgs: (prompt: string, model: string | undefined) => readonly string[];
+  buildArgs: (
+    prompt: string,
+    model: string | undefined,
+    effort?: ThreeLevelEffort,
+  ) => readonly string[];
+  supportsEffort?: boolean;
   stdinPrompt?: boolean;
   timeoutMs: number;
   secrets: readonly string[];
@@ -865,6 +991,7 @@ function createCliAdapter(params: {
   const defaultModel = params.defaultModel ?? params.id;
   const models = params.models && params.models.length > 0 ? params.models : [defaultModel];
   const available = params.available ?? true;
+  let effortFlagUnsupported = false;
   const descriptor: CompareProviderDescriptor = {
     id: params.id,
     label: params.label,
@@ -889,18 +1016,36 @@ function createCliAdapter(params: {
       const started = Date.now();
       const requestedModel = assertValidRequestedModel(input.model);
       const effectiveModel = requestedModel && requestedModel !== params.id ? requestedModel : undefined;
+      const mappedEffort =
+        params.supportsEffort && !effortFlagUnsupported ? mapThreeLevelEffort(input.effort) : undefined;
       const prompt = buildCliPrompt(input.messages, input.systemInstruction);
-      const output = await runCliSubprocess({
-        binaryPath: params.binaryPath,
-        args: params.buildArgs(prompt, effectiveModel),
-        env: buildMinimalCliEnv(params.sourceEnv, params.authEnvKeys),
-        timeoutMs: input.timeoutMs || params.timeoutMs,
-        signal: input.signal,
-        secrets: params.secrets,
-        ...(params.stdinPrompt ? { stdinText: prompt } : {}),
-        ...(input.onDelta ? { onDelta: input.onDelta } : {}),
-        platform: params.platform,
-      });
+      const runWith = (effort?: ThreeLevelEffort) =>
+        runCliSubprocess({
+          binaryPath: params.binaryPath,
+          args: params.buildArgs(prompt, effectiveModel, effort),
+          env: buildMinimalCliEnv(params.sourceEnv, params.authEnvKeys),
+          timeoutMs: input.timeoutMs || params.timeoutMs,
+          signal: input.signal,
+          secrets: params.secrets,
+          ...(params.stdinPrompt ? { stdinText: prompt } : {}),
+          ...(input.onDelta ? { onDelta: input.onDelta } : {}),
+          platform: params.platform,
+        });
+      let output: string;
+      if (mappedEffort) {
+        try {
+          output = await runWith(mappedEffort);
+        } catch (err) {
+          if (isUnsupportedCliEffortError(err)) {
+            effortFlagUnsupported = true;
+            output = await runWith(undefined);
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        output = await runWith(undefined);
+      }
       return {
         text: output,
         modelLabel: effectiveModel ?? defaultModel,
@@ -1612,7 +1757,12 @@ interface NativeCliSpec {
   label: string;
   binaries: readonly string[];
   authEnvKeys: readonly string[];
-  buildArgs: (prompt: string, model: string | undefined) => readonly string[];
+  buildArgs: (
+    prompt: string,
+    model: string | undefined,
+    effort?: ThreeLevelEffort,
+  ) => readonly string[];
+  supportsEffort?: boolean;
 }
 
 function defineNativeCliSpec(
@@ -1624,6 +1774,7 @@ function defineNativeCliSpec(
   modelFlag: string,
   promptFlag: string,
   modelBeforeBaseArgs = false,
+  buildEffortArgs?: (effort: ThreeLevelEffort) => readonly string[],
 ): NativeCliSpec {
   return {
     key,
@@ -1631,11 +1782,13 @@ function defineNativeCliSpec(
     label,
     binaries,
     authEnvKeys,
-    buildArgs: (prompt, model) => {
+    supportsEffort: buildEffortArgs !== undefined,
+    buildArgs: (prompt, model, effort) => {
       const modelArgs = model ? [modelFlag, model] : [];
+      const effortArgs = effort && buildEffortArgs ? buildEffortArgs(effort) : [];
       return modelBeforeBaseArgs
-        ? [...modelArgs, ...baseArgs, promptFlag, prompt]
-        : [...baseArgs, ...modelArgs, promptFlag, prompt];
+        ? [...modelArgs, ...baseArgs, ...effortArgs, promptFlag, prompt]
+        : [...baseArgs, ...modelArgs, ...effortArgs, promptFlag, prompt];
     },
   };
 }
@@ -1649,6 +1802,8 @@ const NATIVE_READONLY_CLI_SPECS: readonly NativeCliSpec[] = [
     ["-p", "--output-format", "text", "--permission-mode", "plan"],
     "--model",
     "--",
+    false,
+    (effort) => ["--effort", effort],
   ),
   defineNativeCliSpec(
     "codex",
@@ -1658,6 +1813,8 @@ const NATIVE_READONLY_CLI_SPECS: readonly NativeCliSpec[] = [
     ["exec", "--sandbox", "read-only", "--skip-git-repo-check"],
     "-m",
     "--",
+    false,
+    (effort) => ["-c", `model_reasoning_effort=${effort}`],
   ),
   defineNativeCliSpec(
     "gemini",
@@ -1769,6 +1926,7 @@ function registerNativeCliSpec(
       sourceEnv: ctx.env,
       authEnvKeys: spec.authEnvKeys,
       buildArgs: spec.buildArgs,
+      supportsEffort: spec.supportsEffort,
       timeoutMs: ctx.cliTimeoutMs,
       secrets: ctx.secretValues,
       source: "detected-cli",

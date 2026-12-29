@@ -17,5 +17,5 @@ export function readComparePackageVersion(): string {
   } catch {
     // Fall back to the release baseline version when package.json cannot be read.
   }
-  return "0.5.1";
+  return "0.5.2";
 }
