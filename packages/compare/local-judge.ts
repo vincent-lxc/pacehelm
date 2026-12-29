@@ -55,10 +55,10 @@ const FOLLOW_UP_RE =
   /^(?:continue|more details?|elaborate|why|what about|follow[- ]?up|for example|go on|and then|expand on|could you explain|继续|展开|详细(?:说|讲|一点)?|再举个?例(?:子)?|为什么|那(?:个|么|如果)?|上面|刚才|进一步|接着|补充)/i;
 
 const EXPLICIT_TOPIC_SHIFT_RE =
-  /(?:new topic|unrelated question|change the subject|switching gears|different topic|off[- ]topic|something else|换个话题|换一个话题|换个[^。！？\n]{0,8}(?:话题|主题|问题|任务)|另外问个无关|无关的(?:新)?(?:任务|话题|问题)|不说这个了|聊点别的)/i;
+  /(?:new topic|unrelated question|change the subject|switching gears|different topic|off[- ]topic|(?:(?:switch|move\s+on|pivot)\s+to|(?:ask|talk)\s+about)\s+something\s+else|换个话题|换一个话题|换个[^。！？\n]{0,8}(?:话题|主题|问题|任务)|另外问个无关|无关的(?:新)?(?:任务|话题|问题)|不说这个了|聊点别的)/i;
 
 const NO_EDIT_CUE_RE =
-  /(?:don'?t|do not|never|avoid|without)\s+(?:edit|modify|change|touch|write|update)\s+(?:any\s+)?(?:code|files?)|just\s+(?:explain|outline|propose|give\s+(?:me\s+)?steps)|plan\s+only|(?:不要|别|不用|无需|暂不|先不要)(?:直接)?(?:改|修改|动|编辑|写)(?:代码|文件)|只(?:给|要|需|列)(?:出)?(?:最小)?(?:排查)?(?:步骤|方案|建议|解释|思路)/i;
+  /(?:don'?t|do not|never|avoid|without)\s+(?:edit|modify|change|touch|write|update)\s+(?:any\s+)?(?:code|files?)|just\s+(?:explain|outline|propose|give\s+(?:me\s+)?steps)|plan\s+only|(?:不要|别|不用|无需|暂不|先不要)(?:直接)?(?:改|修改|动|编辑|写)(?:任何)?(?:代码|文件)|只(?:给|要|需|列)(?:出)?(?:最小)?(?:排查)?(?:步骤|方案|建议|解释|思路)/i;
 
 const PLAN_CONFIRM_RE =
   /^(?:(?:ok(?:ay)?|yes|yep|sure|sounds good|looks good|lgtm|approved|confirmed|agreed)[,.!\s]*)?(?:go ahead|proceed|start implementing|execute(?: the plan)?|implement it|do it|apply (?:it|the fix)|ship it)\b|^(?:(?:好的?|可以|行|同意|确认|没问题)[，,。！!\s]*)*(?:按(?:这个|该)?方案)?(?:开始(?:实施|执行|改|修改|修复|实现)|直接(?:实施|执行|修复|改)|动手(?:吧|改)?|执行吧|修复吧|开干)/i;
@@ -191,8 +191,8 @@ export function computeTopicShiftProbability(
   if (recentExchanges.length < 2) return 0;
   const trimmed = message.trim();
   if (!trimmed) return 0;
-  if (FOLLOW_UP_RE.test(trimmed)) return 0.05;
   if (EXPLICIT_TOPIC_SHIFT_RE.test(trimmed)) return 0.92;
+  if (FOLLOW_UP_RE.test(trimmed)) return 0.05;
 
   const msgTokens = tokenizeDomainTerms(trimmed);
   const priorText = recentExchanges

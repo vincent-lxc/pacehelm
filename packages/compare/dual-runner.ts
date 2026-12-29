@@ -518,13 +518,20 @@ export class DualCompareRunner {
     const effort = extractEffortFromPolicy(outcome.policy);
     const isCleanBoundary =
       isCleanTurnBeforeJudge || freshStarted || contextBoundary === "isolated_workspace";
-    const modelOverride = outcome.policy?.modelOverride?.model;
+    const rawBoundaryModel =
+      outcome.policy?.modelOverride?.model ?? outcome.policy?.autoRoute?.targetModel;
+    const boundaryModel =
+      rawBoundaryModel && rawBoundaryModel.trim().length > 0 ? rawBoundaryModel : undefined;
     let effectiveModel: string | undefined;
     if (contextBoundary === "isolated_workspace") {
-      effectiveModel = modelOverride ?? requestedModel ?? provider.descriptor.defaultModel;
+      effectiveModel = boundaryModel ?? requestedModel ?? provider.descriptor.defaultModel;
+      if (freshStarted && boundaryModel) {
+        st.activePacehelmModel = boundaryModel;
+        st.activePacehelmRequestedModel = effectiveRequest;
+      }
     } else {
-      if (isCleanBoundary && modelOverride) {
-        st.activePacehelmModel = modelOverride;
+      if (isCleanBoundary && boundaryModel) {
+        st.activePacehelmModel = boundaryModel;
         st.activePacehelmRequestedModel = effectiveRequest;
       } else if (st.activePacehelmRequestedModel !== effectiveRequest) {
         st.activePacehelmModel = requestedModel ?? provider.descriptor.defaultModel;

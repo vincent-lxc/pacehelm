@@ -738,4 +738,398 @@ describe("providers.ts effort mapping and single-retry 400/422 downgrade", () =>
       fs.rmSync(tmpBinDir, { recursive: true, force: true });
     }
   });
+
+  it("P1-1: preserves routed clean-boundary model on same-tier auto_fresh (1a) and isolated_workspace (1b)", async () => {
+    const called: string[] = [];
+    const provider: CompareProviderAdapter = {
+      descriptor: {
+        id: "pool",
+        label: "Pool",
+        kind: "openai-compatible",
+        available: true,
+        defaultModel: "gpt-5",
+        models: ["gpt-5", "gpt-4.1", "gpt-5-mini"],
+        transport: "http",
+      },
+      async runTurn(input) {
+        called.push(input.model ?? "");
+        return { text: "ok", modelLabel: input.model ?? "gpt-5", durationMs: 1, providerUsage: null };
+      },
+    };
+    const runner = new DualCompareRunner({ enableHttpModelJudge: false });
+    try {
+      const run = async (tid: string, id: string, content: string, model = "gpt-5") => {
+        const evs: AgUiEvent[] = [];
+        await runner.runLane({
+          lane: "pacehelm",
+          input: { threadId: tid, runId: id, messages: [{ role: "user", content }], forwardedProps: { model } },
+          provider,
+          signal: AbortSignal.timeout(5_000),
+          onEvent: (e) => evs.push(e),
+          secrets: [],
+        });
+        return findSnapshot(evs);
+      };
+
+      // Vector 1a (auto_fresh -> fast) + intra-thread follow-up stays on fast model.
+      await run("t-af", "r0", "What is the capital of France?");
+      await run("t-af", "r1", "Why is it famous for art?");
+      const s2 = await run("t-af", "r2", "New topic: what is the capital of Japan?");
+      expect(s2.tier).toBe("fast");
+      expect(s2.freshStarted).toBe(true);
+      expect(called.at(-1)).toBe("gpt-5-mini");
+
+      const s2Follow = await run("t-af", "r3", "Why is it famous for food?");
+      expect(s2Follow.freshStarted).toBe(false);
+      expect(called.at(-1)).toBe("gpt-5-mini");
+
+      // Vector 1b (isolated_workspace -> balanced).
+      await run("t-iso", "i0", "What is the capital of France?");
+      await run("t-iso", "i1", "Why is it famous for art?");
+      await run("t-iso", "i2", "New topic: build me a web app with auth and billing");
+      const s3 = await run("t-iso", "i3", "Looks good, proceed and start implementing now.");
+      expect(s3.tier).toBe("balanced");
+      expect(s3.effort).toBe("medium");
+      expect(called.at(-1)).toBe("gpt-4.1");
+    } finally {
+      runner.dispose();
+    }
+
+    // Tagged model pool preserves fast model across same-tier auto_fresh.
+    const taggedCalled: string[] = [];
+    const taggedProvider: CompareProviderAdapter = {
+      descriptor: {
+        id: "tagged-pool",
+        label: "Tagged Pool",
+        kind: "openai-compatible",
+        available: true,
+        defaultModel: "ollama/deepseek-v4-pro:0813",
+        models: [
+          "ollama/deepseek-v4-pro:0813",
+          "ollama/deepseek-v4.1-flash:1214",
+          "qwen4:35b-a3b-nvfp4",
+        ],
+        transport: "http",
+      },
+      async runTurn(input) {
+        taggedCalled.push(input.model ?? "");
+        return {
+          text: "ok",
+          modelLabel: input.model ?? "ollama/deepseek-v4-pro:0813",
+          durationMs: 1,
+          providerUsage: null,
+        };
+      },
+    };
+    const taggedRunner = new DualCompareRunner({ enableHttpModelJudge: false });
+    try {
+      const runTagged = async (id: string, content: string) => {
+        const evs: AgUiEvent[] = [];
+        await taggedRunner.runLane({
+          lane: "pacehelm",
+          input: {
+            threadId: "t-tagged",
+            runId: id,
+            messages: [{ role: "user", content }],
+            forwardedProps: { model: "ollama/deepseek-v4-pro:0813" },
+          },
+          provider: taggedProvider,
+          signal: AbortSignal.timeout(5_000),
+          onEvent: (e) => evs.push(e),
+          secrets: [],
+        });
+        return findSnapshot(evs);
+      };
+      await runTagged("t0", "What is the capital of France?");
+      await runTagged("t1", "Why is it famous for art?");
+      const snap2 = await runTagged("t2", "New topic: what is the capital of Japan?");
+      expect(snap2.tier).toBe("fast");
+      expect(snap2.freshStarted).toBe(true);
+      expect(taggedCalled.at(-1)).toBe("ollama/deepseek-v4.1-flash:1214");
+    } finally {
+      taggedRunner.dispose();
+    }
+  });
+
+  it("P1-2: avoids effort cache poisoning on OpenAI gpt-5-mini (2a) and Gemini gemini-2.5-flash (2b), and only caches after fallback succeeds", async () => {
+    // Vector 2a: OpenAI gpt-5-mini uses max_completion_tokens so max_tokens 400 never poisons reasoning_effort.
+    const reqs: Array<Record<string, unknown>> = [];
+    const detected = detectLocalProviders({
+      env: { OPENAI_API_KEY: "sk-repro-1234567890", OPENAI_MODEL: "gpt-5-mini" },
+      cliBinaryOverrides: { claude: null, codex: null },
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        reqs.push(body);
+        if ("max_tokens" in body) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+              },
+            }),
+            { status: 400 },
+          );
+        }
+        return new Response(
+          JSON.stringify({ model: body.model, choices: [{ message: { content: "ok" } }] }),
+          { status: 200 },
+        );
+      },
+    });
+    const runner = new DualCompareRunner();
+    try {
+      await runner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "oa",
+          runId: "r1",
+          messages: [{ role: "user", content: "What is the capital of France?" }],
+        },
+        provider: detected.adapters.find((a) => a.descriptor.id === "openai")!,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: () => {},
+        secrets: detected.secretValues,
+      });
+      expect(reqs.some((r) => "max_tokens" in r)).toBe(false);
+      expect(reqs.at(-1)?.reasoning_effort).toBe("low");
+    } finally {
+      runner.dispose();
+    }
+
+    // Non-gpt-5 model swaps max_tokens -> max_completion_tokens and failed fallback does not poison effort cache.
+    const customReqs: Array<Record<string, unknown>> = [];
+    let failBothOnce = false;
+    const customDetected = detectLocalProviders({
+      env: { OPENAI_API_KEY: "sk-custom-1234567890", OPENAI_MODEL: "custom-reasoner" },
+      cliBinaryOverrides: { claude: null, codex: null },
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        customReqs.push(body);
+        if ("max_tokens" in body) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+              },
+            }),
+            { status: 400 },
+          );
+        }
+        if (failBothOnce) {
+          return new Response(
+            JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning_effort'" } }),
+            { status: 400 },
+          );
+        }
+        return new Response(
+          JSON.stringify({ model: body.model, choices: [{ message: { content: "ok" } }] }),
+          { status: 200 },
+        );
+      },
+    });
+    const customOpenAi = customDetected.adapters.find((a) => a.descriptor.id === "openai")!;
+    await customOpenAi.runTurn({
+      threadId: "c",
+      runId: "c1",
+      messages: [{ role: "user", content: "hi" }],
+      effort: "low",
+      maxTokens: 180,
+      signal: AbortSignal.timeout(5_000),
+      timeoutMs: 5_000,
+    });
+    expect(customReqs[0].max_tokens).toBe(180);
+    expect(customReqs[1].max_completion_tokens).toBe(180);
+    expect(customReqs[1].reasoning_effort).toBe("low");
+
+    failBothOnce = true;
+    await expect(
+      customOpenAi.runTurn({
+        threadId: "c",
+        runId: "c2",
+        messages: [{ role: "user", content: "hi" }],
+        effort: "medium",
+        signal: AbortSignal.timeout(5_000),
+        timeoutMs: 5_000,
+      }),
+    ).rejects.toThrow(/400/);
+
+    failBothOnce = false;
+    await customOpenAi.runTurn({
+      threadId: "c",
+      runId: "c3",
+      messages: [{ role: "user", content: "hi" }],
+      effort: "high",
+      signal: AbortSignal.timeout(5_000),
+      timeoutMs: 5_000,
+    });
+    expect(customReqs.at(-1)?.reasoning_effort).toBe("high");
+
+    // Vector 2b: Gemini judge never sends thinkingBudget >= maxOutputTokens, preserving high effort thinkingConfig.
+    const gemReqs: Array<{
+      maxOutputTokens?: number;
+      thinkingConfig?: { thinkingBudget?: number };
+    }> = [];
+    const gemDetected = detectLocalProviders({
+      env: { GEMINI_API_KEY: "AIzaReproGeminiKey1234567890", GEMINI_MODEL: "gemini-2.5-flash" },
+      cliBinaryOverrides: { claude: null, codex: null },
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        const gc = (body.generationConfig ?? {}) as {
+          maxOutputTokens?: number;
+          thinkingConfig?: { thinkingBudget?: number };
+        };
+        gemReqs.push(gc);
+        if (
+          gc.thinkingConfig?.thinkingBudget &&
+          gc.maxOutputTokens &&
+          gc.thinkingConfig.thinkingBudget >= gc.maxOutputTokens
+        ) {
+          return new Response(
+            JSON.stringify({
+              error: { message: "Invalid value: thinkingBudget must be less than maxOutputTokens" },
+            }),
+            { status: 400 },
+          );
+        }
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] }),
+          { status: 200 },
+        );
+      },
+    });
+    const gemRunner = new DualCompareRunner();
+    try {
+      const gem = gemDetected.adapters.find((a) => a.descriptor.id === "gemini")!;
+      await gemRunner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "g",
+          runId: "r0",
+          messages: [{ role: "user", content: "What is the capital of France?" }],
+        },
+        provider: gem,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: () => {},
+        secrets: gemDetected.secretValues,
+      });
+      await gemRunner.runLane({
+        lane: "pacehelm",
+        input: {
+          threadId: "g",
+          runId: "r1",
+          messages: [{ role: "user", content: "Analyze this race condition and deadlock" }],
+        },
+        provider: gem,
+        signal: AbortSignal.timeout(5_000),
+        onEvent: () => {},
+        secrets: gemDetected.secretValues,
+      });
+      expect(gemReqs.at(-1)?.thinkingConfig?.thinkingBudget).toBe(4096);
+
+      await gem.runTurn({
+        threadId: "g",
+        runId: "r2",
+        messages: [{ role: "user", content: "Analyze deeply with cap" }],
+        effort: "high",
+        maxTokens: 180,
+        signal: AbortSignal.timeout(5_000),
+        timeoutMs: 5_000,
+      });
+      expect(gemReqs.at(-1)?.thinkingConfig?.thinkingBudget).toBe(4096);
+      expect(gemReqs.at(-1)?.maxOutputTokens).toBe(4276);
+    } finally {
+      gemRunner.dispose();
+    }
+  });
+
+  it("P2-1: does not retry or disable CLI --effort on unrecognized api key errors", async () => {
+    const tmpBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacehelm-cli-auth-"));
+    const argsLog = path.join(tmpBinDir, "calls.jsonl");
+    const fakeCli = path.join(tmpBinDir, "fake-claude");
+    fs.writeFileSync(
+      fakeCli,
+      [
+        "#!/usr/bin/env node",
+        "const fs = require('node:fs');",
+        "const args = process.argv.slice(2);",
+        `fs.appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args) + '\\n');`,
+        "if (args.some((a) => a.includes('auth-fail'))) { console.error('401 Unauthorized: unrecognized api key'); process.exit(1); }",
+        "console.log('cli-ok');",
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+
+    try {
+      const detected = detectLocalProviders({
+        env: { PATH: process.env.PATH },
+        cliBinaryOverrides: { claude: fakeCli, codex: null },
+      });
+      const claude = detected.adapters.find((a) => a.descriptor.id === "claude-cli")!;
+      await expect(
+        claude.runTurn({
+          threadId: "t1",
+          runId: "a1",
+          messages: [{ role: "user", content: "auth-fail" }],
+          effort: "high",
+          signal: AbortSignal.timeout(5_000),
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/401/);
+
+      await claude.runTurn({
+        threadId: "t1",
+        runId: "a2",
+        messages: [{ role: "user", content: "valid-call" }],
+        effort: "medium",
+        signal: AbortSignal.timeout(5_000),
+        timeoutMs: 5_000,
+      });
+
+      const logged = fs
+        .readFileSync(argsLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      expect(logged).toHaveLength(2);
+      expect(logged[0]).toContain("--effort");
+      expect(logged[1]).toContain("--effort");
+    } finally {
+      fs.rmSync(tmpBinDir, { recursive: true, force: true });
+    }
+  });
+
+  it("P2-2: prioritizes explicit topic shift over follow-up prefix, matches 不要改任何代码, and narrows something else", () => {
+    const prior = [
+      { role: "user" as const, text: "How does our login handler validate session tokens?" },
+      { role: "assistant" as const, text: "The login handler checks the signed session cookie." },
+    ];
+    expect(
+      computeTopicShiftProbability(
+        "那换个话题，解释一下 PostgreSQL MVCC 怎么防止事务 ID 回卷",
+        prior,
+      ),
+    ).toBeGreaterThanOrEqual(0.9);
+    expect(
+      computeTopicShiftProbability(
+        "Can you also check something else in the login handler?",
+        prior,
+      ),
+    ).toBeLessThan(0.2);
+    expect(
+      computeTopicShiftProbability(
+        "Let's switch to something else: explain Redis persistence",
+        prior,
+      ),
+    ).toBe(0.92);
+
+    const noEditAny = classifyCompareTurnDeterministically({
+      message: "不要改任何代码，先告诉我哪里有问题",
+      phase: "clarifying",
+      recentExchanges: prior,
+    });
+    expect(noEditAny.clarifyAction).toBe("exit_to_direct");
+    expect(noEditAny.executionKind).toBe("research_or_audit");
+  });
 });

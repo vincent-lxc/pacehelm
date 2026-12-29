@@ -301,12 +301,19 @@ class HttpApiError extends Error {
 }
 
 type ThreeLevelEffort = "low" | "medium" | "high";
+type OpenAiTokenLimitField = "max_tokens" | "max_completion_tokens";
+
+const PREFER_MAX_COMPLETION_TOKENS_RE =
+  /(?:^|\/)(?:o[134](?:[-._]|$)|gpt-5(?:[-._]|$))/i;
+
+const TOKEN_LIMIT_PARAM_ERROR_RE =
+  /\b(?:max_tokens|max_completion_tokens|maxoutputtokens|max_output_tokens)\b/i;
 
 const UNSUPPORTED_EFFORT_PARAM_RE =
   /reasoning_effort|thinkingconfig|thinkingbudget|budget_tokens|thinking|effort|unsupported parameter|unrecognized request argument|unknown field|unknown name|additional properties|extra inputs|extra_forbidden|not supported/i;
 
 const UNSUPPORTED_CLI_EFFORT_RE =
-  /unknown option|unexpected argument|unrecognized|invalid option|invalid.*reasoning_effort|--effort|model_reasoning_effort/i;
+  /unknown option|unexpected argument|unrecognized\s+(?:option|flag|argument)|invalid option|invalid.*reasoning_effort|--effort|model_reasoning_effort/i;
 
 function mapThreeLevelEffort(raw: string | null | undefined): ThreeLevelEffort | undefined {
   if (typeof raw !== "string") return undefined;
@@ -318,13 +325,55 @@ function mapThreeLevelEffort(raw: string | null | undefined): ThreeLevelEffort |
 }
 
 function isUnsupportedEffortParamError(status: number, safeDetail: string): boolean {
-  return (status === 400 || status === 422) && UNSUPPORTED_EFFORT_PARAM_RE.test(safeDetail);
+  if (status !== 400 && status !== 422) return false;
+  if (TOKEN_LIMIT_PARAM_ERROR_RE.test(safeDetail)) return false;
+  return UNSUPPORTED_EFFORT_PARAM_RE.test(safeDetail);
 }
 
 function isUnsupportedCliEffortError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : "";
   if (/aborted|timed out/i.test(msg)) return false;
   return UNSUPPORTED_CLI_EFFORT_RE.test(msg);
+}
+
+function resolveOpenAiTokenLimitField(
+  model: string,
+  maxCompletionTokensModels: ReadonlySet<string>,
+  legacyMaxTokensModels: ReadonlySet<string>,
+): OpenAiTokenLimitField {
+  if (maxCompletionTokensModels.has(model)) return "max_completion_tokens";
+  if (legacyMaxTokensModels.has(model)) return "max_tokens";
+  return PREFER_MAX_COMPLETION_TOKENS_RE.test(model)
+    ? "max_completion_tokens"
+    : "max_tokens";
+}
+
+function getAlternateOpenAiTokenLimitField(
+  currentField: OpenAiTokenLimitField,
+  status: number,
+  safeDetail: string,
+): OpenAiTokenLimitField | null {
+  if (status !== 400 && status !== 422) return null;
+  if (currentField === "max_tokens") {
+    if (
+      /\bmax_tokens\b/i.test(safeDetail) &&
+      /\bmax_completion_tokens\b|unsupported|not supported|unknown|unrecognized|extra_forbidden|extra inputs|additional properties/i.test(
+        safeDetail,
+      )
+    ) {
+      return "max_completion_tokens";
+    }
+    return null;
+  }
+  if (
+    /\bmax_completion_tokens\b/i.test(safeDetail) &&
+    /\bmax_tokens\b|unsupported|not supported|unknown|unrecognized|extra_forbidden|extra inputs|additional properties/i.test(
+      safeDetail,
+    )
+  ) {
+    return "max_tokens";
+  }
+  return null;
 }
 
 async function runWithEffortFallback<T>(params: {
@@ -341,8 +390,9 @@ async function runWithEffortFallback<T>(params: {
     return await params.runWithEffort();
   } catch (err) {
     if (err instanceof HttpApiError && isUnsupportedEffortParamError(err.status, err.safeDetail)) {
+      const result = await params.runWithoutEffort();
       params.unsupportedModels.add(params.model);
-      return params.runWithoutEffort();
+      return result;
     }
     throw err;
   }
@@ -391,6 +441,8 @@ function createOpenAiCompatibleAdapter(params: {
 }): CompareProviderAdapter {
   const endpoint = `${trimTrailingSlashes(params.baseUrl)}/chat/completions`;
   const unsupportedEffortModels = new Set<string>();
+  const maxCompletionTokensModels = new Set<string>();
+  const legacyMaxTokensModels = new Set<string>();
   return {
     descriptor: createHttpApiDescriptor({
       id: params.id,
@@ -410,7 +462,7 @@ function createOpenAiCompatibleAdapter(params: {
         headers.authorization = `Bearer ${params.apiKey}`;
       }
       const messages = extractChatMessages(input.messages, input.systemInstruction);
-      const send = (includeEffort: boolean) =>
+      const postChat = (includeEffort: boolean, tokenLimitField: OpenAiTokenLimitField) =>
         postJsonApi<{
           model?: string;
           choices?: Array<{ message?: { content?: string } }>;
@@ -427,7 +479,7 @@ function createOpenAiCompatibleAdapter(params: {
           body: {
             model,
             messages,
-            ...(input.maxTokens ? { max_tokens: input.maxTokens } : {}),
+            ...(input.maxTokens ? { [tokenLimitField]: input.maxTokens } : {}),
             ...(includeEffort && mappedEffort ? { reasoning_effort: mappedEffort } : {}),
           },
           signal: input.signal,
@@ -435,6 +487,36 @@ function createOpenAiCompatibleAdapter(params: {
           errorPrefix: params.label,
           secrets: params.secrets,
         });
+      const send = async (includeEffort: boolean) => {
+        const field = resolveOpenAiTokenLimitField(
+          model,
+          maxCompletionTokensModels,
+          legacyMaxTokensModels,
+        );
+        try {
+          return await postChat(includeEffort, field);
+        } catch (err) {
+          if (input.maxTokens && err instanceof HttpApiError) {
+            const altField = getAlternateOpenAiTokenLimitField(
+              field,
+              err.status,
+              err.safeDetail,
+            );
+            if (altField) {
+              const res = await postChat(includeEffort, altField);
+              if (altField === "max_completion_tokens") {
+                maxCompletionTokensModels.add(model);
+                legacyMaxTokensModels.delete(model);
+              } else {
+                legacyMaxTokensModels.add(model);
+                maxCompletionTokensModels.delete(model);
+              }
+              return res;
+            }
+          }
+          throw err;
+        }
+      };
       const data = await runWithEffortFallback({
         model,
         unsupportedModels: unsupportedEffortModels,
@@ -577,6 +659,17 @@ function createGeminiAdapter(params: {
             : mappedEffort === "low"
               ? 256
               : undefined;
+      const requestedMaxTokens =
+        typeof input.maxTokens === "number" && input.maxTokens > 0 ? input.maxTokens : undefined;
+      const effectiveThinkingBudget =
+        thinkingBudget !== undefined &&
+        !(
+          mappedEffort === "low" &&
+          requestedMaxTokens !== undefined &&
+          thinkingBudget >= requestedMaxTokens
+        )
+          ? thinkingBudget
+          : undefined;
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
       const { systemText, conversation } = splitSystemAndConversationMessages(
         input.messages,
@@ -587,12 +680,16 @@ function createGeminiAdapter(params: {
         parts: [{ text: msg.content }],
       }));
       const send = (includeThinking: boolean) => {
+        const useThinking = includeThinking && effectiveThinkingBudget !== undefined;
         const generationConfig: Record<string, unknown> = {};
-        if (input.maxTokens) {
-          generationConfig.maxOutputTokens = input.maxTokens;
+        if (requestedMaxTokens !== undefined) {
+          generationConfig.maxOutputTokens =
+            useThinking && effectiveThinkingBudget >= requestedMaxTokens
+              ? effectiveThinkingBudget + requestedMaxTokens
+              : requestedMaxTokens;
         }
-        if (includeThinking && thinkingBudget !== undefined) {
-          generationConfig.thinkingConfig = { thinkingBudget };
+        if (useThinking) {
+          generationConfig.thinkingConfig = { thinkingBudget: effectiveThinkingBudget };
         }
         return postJsonApi<{
           candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
@@ -623,7 +720,7 @@ function createGeminiAdapter(params: {
       const data = await runWithEffortFallback({
         model,
         unsupportedModels: unsupportedEffortModels,
-        hasEffort: thinkingBudget !== undefined,
+        hasEffort: effectiveThinkingBudget !== undefined,
         runWithEffort: () => send(true),
         runWithoutEffort: () => send(false),
       });
@@ -1037,8 +1134,8 @@ function createCliAdapter(params: {
           output = await runWith(mappedEffort);
         } catch (err) {
           if (isUnsupportedCliEffortError(err)) {
-            effortFlagUnsupported = true;
             output = await runWith(undefined);
+            effortFlagUnsupported = true;
           } else {
             throw err;
           }
