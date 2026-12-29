@@ -36,8 +36,9 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function writeExecutableScript(filePath: string, content: string): string {
+function writeNodeScript(filePath: string, body = ""): string {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const content = body.length > 0 ? `#!${process.execPath}\n${body}` : `#!${process.execPath}\n`;
   fs.writeFileSync(filePath, content, { mode: 0o700 });
   return filePath;
 }
@@ -103,7 +104,7 @@ describe("cross-platform CLI discovery, Windows .cmd shims, and agent fingerprin
     fs.chmodSync(localBin, 0o755);
     fs.chmodSync(unsafeDir, 0o777);
 
-    const fakeBin = writeExecutableScript(path.join(localBin, "kimi"), "#!/usr/bin/env node\n");
+    const fakeBin = writeNodeScript(path.join(localBin, "kimi"));
     const symlinkDir = path.join(root, "symlink-bin");
     fs.mkdirSync(symlinkDir, { recursive: true });
     fs.chmodSync(symlinkDir, 0o755);
@@ -179,17 +180,21 @@ describe("cross-platform CLI discovery, Windows .cmd shims, and agent fingerprin
 
   it("fingerprints generic agent binaries before registering Cursor CLI", async () => {
     const dir = makeTempDir("pacehelm-agent-fp-");
-    const cursorAgent = writeExecutableScript(
+    const cursorAgent = writeNodeScript(
       path.join(dir, "cursor", "agent"),
-      "#!/usr/bin/env node\nconsole.log('Cursor Agent 1.2.3');\n",
+      "console.log('Cursor Agent 1.2.3');\n",
     );
-    const otherAgent = writeExecutableScript(
+    const otherAgent = writeNodeScript(
       path.join(dir, "other", "agent"),
-      "#!/usr/bin/env node\nconsole.log('Unrelated Utility 9.0');\n",
+      "console.log('Unrelated Utility 9.0');\n",
     );
 
+    const emptyPathDir = path.join(dir, "empty-path");
+    fs.mkdirSync(emptyPathDir, { recursive: true });
     expect(await verifyCursorAgentFingerprint(cursorAgent, {})).toBe(true);
+    expect(await verifyCursorAgentFingerprint(cursorAgent, { PATH: emptyPathDir })).toBe(true);
     expect(await verifyCursorAgentFingerprint(otherAgent, {})).toBe(false);
+    expect(await verifyCursorAgentFingerprint(otherAgent, { PATH: emptyPathDir })).toBe(false);
 
     const nodeBinDir = path.dirname(process.execPath);
     const detectedCursor = await detectLocalProvidersAsync({
@@ -349,9 +354,9 @@ describe("7 native read-only CLIs, zero-dependency ACP stdio client, and non-rea
   it("passes native read-only flags and model selectors for all 7 built-in CLIs", async () => {
     const dir = makeTempDir("pacehelm-native-7-");
     const makeFakeCli = (name: string) =>
-      writeExecutableScript(
+      writeNodeScript(
         path.join(dir, name),
-        `#!/usr/bin/env node\nconsole.log(JSON.stringify({ args: process.argv.slice(2), hasOpenAi: Boolean(process.env.OPENAI_API_KEY), hasGemini: Boolean(process.env.GEMINI_API_KEY) }));\n`,
+        `console.log(JSON.stringify({ args: process.argv.slice(2), hasOpenAi: Boolean(process.env.OPENAI_API_KEY), hasGemini: Boolean(process.env.GEMINI_API_KEY) }));\n`,
       );
 
     const overrides = {
@@ -430,10 +435,9 @@ describe("7 native read-only CLIs, zero-dependency ACP stdio client, and non-rea
     const dir = makeTempDir("pacehelm-acp-mock-");
     const logFile = path.join(dir, "acp-audit.json");
     const secretVal = "acp-secret-chunk-998877";
-    const mockAcpScript = writeExecutableScript(
+    const mockAcpScript = writeNodeScript(
       path.join(dir, "mock-acp.js"),
-      `#!/usr/bin/env node
-const fs = require("node:fs");
+      `const fs = require("node:fs");
 const readline = require("node:readline");
 const log = { initCaps: null, permReply: null, fsError: null, termError: null, cwd: process.cwd(), argv: process.argv.slice(2) };
 const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
@@ -522,10 +526,10 @@ rl.on("line", (line) => {
     const distinctDetected = await detectLocalProvidersAsync({
       env: { PATH: dir },
       cliBinaryOverrides: {
-        opencode: writeExecutableScript(path.join(dir, "opencode"), "#!/usr/bin/env node\n"),
-        copilot: writeExecutableScript(path.join(dir, "copilot"), "#!/usr/bin/env node\n"),
-        kiro: writeExecutableScript(path.join(dir, "kiro-cli"), "#!/usr/bin/env node\n"),
-        goose: writeExecutableScript(path.join(dir, "goose"), "#!/usr/bin/env node\n"),
+        opencode: writeNodeScript(path.join(dir, "opencode")),
+        copilot: writeNodeScript(path.join(dir, "copilot")),
+        kiro: writeNodeScript(path.join(dir, "kiro-cli")),
+        goose: writeNodeScript(path.join(dir, "goose")),
       },
       autoProbeLocal: false,
       scanCommonDirs: false,
@@ -541,9 +545,9 @@ rl.on("line", (line) => {
   it("exposes non-read-only CLI as available: false by default, rejects direct POST /ag-ui/* with 403, and unlocks with --allow-non-readonly-cli", async () => {
     const dir = makeTempDir("pacehelm-amp-lock-");
     const markerFile = path.join(dir, "should-not-run.marker");
-    const fakeAmp = writeExecutableScript(
+    const fakeAmp = writeNodeScript(
       path.join(dir, "amp"),
-      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerFile)}, 'ran');\nconsole.log('amp-ran');\n`,
+      `require('node:fs').writeFileSync(${JSON.stringify(markerFile)}, 'ran');\nconsole.log('amp-ran');\n`,
     );
 
     const lockedHandle = await startCompareBridgeServer({
@@ -702,13 +706,13 @@ describe("local runtime async probing and host compare.json config", () => {
 
   it("loads valid host compare.json entries and rejects plaintext keys, URL credentials, hijack envKeys, and unknown fields", async () => {
     const dir = makeTempDir("pacehelm-cfg-");
-    const stdinCli = writeExecutableScript(
+    const stdinCli = writeNodeScript(
       path.join(dir, "stdin-cli"),
-      "#!/usr/bin/env node\nconst fs=require('node:fs'); console.log('stdin:' + fs.readFileSync(0,'utf8'));\n",
+      "const fs=require('node:fs'); console.log('stdin:' + fs.readFileSync(0,'utf8'));\n",
     );
-    const argCli = writeExecutableScript(
+    const argCli = writeNodeScript(
       path.join(dir, "arg-cli"),
-      "#!/usr/bin/env node\nconsole.log('arg:' + process.argv.slice(2).join('|'));\n",
+      "console.log('arg:' + process.argv.slice(2).join('|'));\n",
     );
     const validPath = path.join(dir, "compare.json");
     fs.writeFileSync(
@@ -779,7 +783,7 @@ describe("local runtime async probing and host compare.json config", () => {
 describe("/health hygiene, POST /ag-ui/providers/rescan, forwardedProps.model, and /ui controls", () => {
   it("reports dynamic 0.5.0 version, leaks no absolute paths/secrets, enforces rescan auth/single-flight/cooldown, rejects model injection, and renders /ui controls", async () => {
     const dir = makeTempDir("pacehelm-srv-");
-    const fakeCli = writeExecutableScript(path.join(dir, "claude"), "#!/usr/bin/env node\nconsole.log('ok');\n");
+    const fakeCli = writeNodeScript(path.join(dir, "claude"), "console.log('ok');\n");
     let scanCalls = 0;
     let releaseScan: () => void = () => {};
     const scanGate = new Promise<void>((resolve) => {
