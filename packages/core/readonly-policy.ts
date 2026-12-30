@@ -7,6 +7,8 @@ import {
 } from "../shared/contracts.ts";
 
 export type WorkspaceProjectState = "empty" | "existing" | "unknown";
+export type WorkspaceInteractionMode = "workspace" | "none";
+export type ClarifyPromptKind = "fact_gap" | "scope_design";
 
 /** Concise deliverable shape integrity rule (<160 chars) appended to workspace-build briefs and verification rework headers. */
 export const DELIVERABLE_SHAPE_PRESERVATION_RULE =
@@ -100,8 +102,32 @@ export const VOLATILE_CLARIFYING_PROTOCOL_EMPTY_WORKSPACE = [
   "Wait for the user's confirmation before executing code edits.",
 ].join(" ");
 
-/** Selects the read-only clarifying protocol suited for an empty vs existing/unknown workspace. */
-export function buildClarifyingProtocol(workspaceState?: WorkspaceProjectState): string {
+/** Concise text-only fact-gathering clarifying protocol when no workspace/tools are attached. */
+export const VOLATILE_CLARIFYING_PROTOCOL_CHAT_FACT_GAP = [
+  "Clarification mode is active for this text-only conversation (no workspace, files, or tools are attached).",
+  "Do not claim to be in read-only filesystem mode, do not ask for file-edit permission, and do not fabricate repo/test state.",
+  "Because key facts are missing, ask only 2-4 targeted numbered questions that would materially change the diagnosis or answer, noting briefly why each matters.",
+  "Do NOT write a full proposal, generic fix code, patches, or an Acceptance Criteria section yet; keep the reply concise (roughly 120 words max) and stop after your questions to wait for the user's reply.",
+].join(" ");
+
+/** Concise text-only scope/contract clarification protocol when no workspace/tools are attached. */
+export const VOLATILE_CLARIFYING_PROTOCOL_CHAT_SCOPE_DESIGN = [
+  "Clarification mode is active for this text-only conversation (no workspace, files, or tools are attached).",
+  "Do not claim to be in read-only filesystem mode, do not ask for file-edit permission, and do not fabricate repo/test state.",
+  "Ask at most 4 concise numbered questions covering the missing contract details (scope/metrics, data shape/inputs, boundary/edge rules, and delivery format), briefly suggesting a sensible default where helpful.",
+  "Wait for the user's confirmation before delivering the full implementation; once confirmed, provide the complete deliverable directly in chat.",
+].join(" ");
+
+/** Selects the read-only clarifying protocol suited for workspace vs chat-only mode. */
+export function buildClarifyingProtocol(
+  workspaceState?: WorkspaceProjectState,
+  options?: { workspaceMode?: WorkspaceInteractionMode; clarifyKind?: ClarifyPromptKind },
+): string {
+  if (options?.workspaceMode === "none") {
+    return options.clarifyKind === "fact_gap"
+      ? VOLATILE_CLARIFYING_PROTOCOL_CHAT_FACT_GAP
+      : VOLATILE_CLARIFYING_PROTOCOL_CHAT_SCOPE_DESIGN;
+  }
   return workspaceState === "empty"
     ? VOLATILE_CLARIFYING_PROTOCOL_EMPTY_WORKSPACE
     : VOLATILE_CLARIFYING_PROTOCOL;
@@ -333,7 +359,19 @@ export function stripAbandonedExchanges(
   return out;
 }
 
-function buildBriefHeaderLines(executionKind: ExecutionKind, hasExistingProject?: boolean): string[] {
+function buildBriefHeaderLines(
+  executionKind: ExecutionKind,
+  hasExistingProject?: boolean,
+  workspaceMode?: WorkspaceInteractionMode,
+): string[] {
+  if (workspaceMode === "none") {
+    return [
+      "[Clean-Boundary Chat Execution]",
+      "No workspace, filesystem, or code runner is attached to this conversation.",
+      "Deliver the user's requested output directly in chat while strictly honoring any explicit format constraint (e.g., code only, formula only, SQL only).",
+      "Do NOT fabricate test runs, verification results, file changes, or extra summary/risk sections unless explicitly asked.",
+    ];
+  }
   if (executionKind === "research_or_audit") {
     return [
       "[Isolated Execution Brief — Research & Audit Session]",
@@ -378,6 +416,7 @@ export function buildExecutionBrief(input: {
   verificationTier?: VerificationTier;
   hasExistingProject?: boolean;
   executionKind?: ExecutionKind;
+  workspaceMode?: WorkspaceInteractionMode;
 }): string {
   const executionKind = input.executionKind ?? "workspace_build";
   const recent = input.exchanges.slice(-6);
@@ -391,8 +430,9 @@ export function buildExecutionBrief(input: {
   const excludedSet = buildExcludedCriterionSet([input.latestUserText]);
   const criteria = rawCriteria.filter((item) => !excludedSet.has(normalizeCriterionCandidate(item)));
 
-  const lines = buildBriefHeaderLines(executionKind, input.hasExistingProject);
-  if (input.verificationTier && input.verificationTier !== "none") {
+  const isChatOnly = input.workspaceMode === "none";
+  const lines = buildBriefHeaderLines(executionKind, input.hasExistingProject, input.workspaceMode);
+  if (!isChatOnly && input.verificationTier && input.verificationTier !== "none") {
     lines.push(`[Target Verification Tier: ${input.verificationTier}]`);
   }
 
@@ -412,7 +452,7 @@ export function buildExecutionBrief(input: {
     if (criteria.length > 0) {
       lines.push(
         "",
-        "Acceptance Criteria (verified automatically after completion):",
+        isChatOnly ? "Key Requirements:" : "Acceptance Criteria (verified automatically after completion):",
         ...criteria.map((item, idx) => `${idx + 1}. ${item}`),
       );
     }
@@ -425,7 +465,7 @@ export function buildExecutionBrief(input: {
     if (criteria.length > 0) {
       lines.push(
         "",
-        "Acceptance Criteria (verified automatically after completion):",
+        isChatOnly ? "Key Requirements:" : "Acceptance Criteria (verified automatically after completion):",
         ...criteria.map((item, idx) => `${idx + 1}. ${item}`),
       );
     }

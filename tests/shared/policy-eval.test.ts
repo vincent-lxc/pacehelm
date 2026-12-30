@@ -465,6 +465,119 @@ describe("shared contracts and dual-axis policy evaluation", () => {
       )?.id,
     ).toBe("ollama/deepseek-v4-pro");
     expect(isSameModelId("ollama/deepseek-v4-pro:0813", "ollama/deepseek-v4-pro:0901")).toBe(false);
+    expect(modelVendor("ollama/deepseek-v4-pro:0813")).toBe("deepseek");
+    expect(modelVendor("qwen4:35b-a3b-nvfp4")).toBe("qwen");
+    expect(modelVendor("ollama/chat-flagship-v5:latest")).toBeNull();
+    expect(modelVendor("zhipu/glm-x:latest")).toBe("zhipu");
+
+    // Deep reasoning fresh turns stay flagship and never downgrade a flagship model.
+    expect(
+      DEFAULT_HARNESS_POLICY.difficultyRules.find((r) => r.difficulty === "deep_reasoning")?.freshStartTier,
+    ).toBe("flagship");
+    const freshDeep = evalPolicy({
+      scope: "fresh_turn",
+      difficulty: "deep_reasoning",
+      difficultyP: 0.9,
+      driverKind: "openai-compatible",
+      currentModel: "gpt-4.1",
+      offeredEffortLevels: ["low", "medium", "high"],
+      catalogModels: [
+        { id: "gpt-5", provider: "openai", effortLevels: ["low", "medium", "high"] },
+        { id: "gpt-4.1", provider: "openai", effortLevels: ["low", "medium", "high"] },
+        { id: "gpt-5-mini", provider: "openai", effortLevels: ["low", "medium", "high"] },
+      ],
+    });
+    expect(freshDeep.modelOverride?.model).toBe("gpt-5");
+    expect(freshDeep.modelOverride?.tier).toBe("flagship");
+    expect(freshDeep.effortOverride).toBe("high");
+
+    const freshComplexNoDowngrade = evalPolicy({
+      scope: "fresh_turn",
+      difficulty: "complex",
+      difficultyP: 0.88,
+      driverKind: "openai-compatible",
+      currentModel: "gpt-5",
+      offeredEffortLevels: ["low", "medium", "high"],
+      catalogModels: [
+        { id: "gpt-5", provider: "openai", effortLevels: ["low", "medium", "high"] },
+        { id: "gpt-4.1", provider: "openai", effortLevels: ["low", "medium", "high"] },
+      ],
+    });
+    expect(freshComplexNoDowngrade.modelOverride).toBeUndefined();
+
+    // Non-trivial standard fresh turns do not downgrade flagship -> balanced, while fast -> balanced upgrades and trivial still downroutes.
+    const freshStandardNoDowngrade = evalPolicy({
+      scope: "fresh_turn",
+      difficulty: "standard",
+      difficultyP: 0.85,
+      driverKind: "openai-compatible",
+      currentModel: "gpt-5",
+      offeredEffortLevels: ["low", "medium", "high"],
+      catalogModels: [
+        { id: "gpt-5", provider: "openai", effortLevels: ["low", "medium", "high"] },
+        { id: "gpt-4.1", provider: "openai", effortLevels: ["low", "medium", "high"] },
+        { id: "gpt-5-mini", provider: "openai", effortLevels: ["low", "medium", "high"] },
+      ],
+    });
+    expect(freshStandardNoDowngrade.modelOverride).toBeUndefined();
+
+    const freshStandardUpgrade = evalPolicy({
+      scope: "fresh_turn",
+      difficulty: "standard",
+      difficultyP: 0.85,
+      driverKind: "openai-compatible",
+      currentModel: "gpt-5-mini",
+      offeredEffortLevels: ["low", "medium", "high"],
+      catalogModels: [
+        { id: "gpt-5", provider: "openai", effortLevels: ["low", "medium", "high"] },
+        { id: "gpt-4.1", provider: "openai", effortLevels: ["low", "medium", "high"] },
+        { id: "gpt-5-mini", provider: "openai", effortLevels: ["low", "medium", "high"] },
+      ],
+    });
+    expect(freshStandardUpgrade.modelOverride?.model).toBe("gpt-4.1");
+
+    const freshTrivialDownroute = evalPolicy({
+      scope: "fresh_turn",
+      difficulty: "trivial",
+      difficultyP: 0.9,
+      driverKind: "openai-compatible",
+      currentModel: "gpt-5",
+      offeredEffortLevels: ["low", "medium", "high"],
+      catalogModels: [
+        { id: "gpt-5", provider: "openai", effortLevels: ["low", "medium", "high"] },
+        { id: "gpt-4.1", provider: "openai", effortLevels: ["low", "medium", "high"] },
+        { id: "gpt-5-mini", provider: "openai", effortLevels: ["low", "medium", "high"] },
+      ],
+    });
+    expect(freshTrivialDownroute.modelOverride?.model).toBe("gpt-5-mini");
+
+    // Clean-thread chat/empty clarifying turn prefers fast tier when not deep_reasoning.
+    const cleanClarify = evalPolicy({
+      phase: "clarifying",
+      planReadOnly: true,
+      scope: "fresh_turn",
+      difficulty: "standard",
+      difficultyP: 0.85,
+      hasExistingProject: false,
+      driverKind: "openai-compatible",
+      currentModel: "gpt-5",
+      offeredEffortLevels: ["low", "medium", "high"],
+      catalogModels: [
+        { id: "gpt-5", provider: "openai", effortLevels: ["low", "medium", "high"] },
+        { id: "gpt-5-mini", provider: "openai", effortLevels: ["low", "medium", "high"] },
+      ],
+    });
+    expect(cleanClarify.modelOverride?.model).toBe("gpt-5-mini");
+    expect(cleanClarify.modelOverride?.tier).toBe("fast");
+
+    // Narrowed secret env redaction preserves lowercase code identifiers and placeholder values.
+    expect(redactSensitiveText("lease_token = :token and auth_token = req_token")).toBe(
+      "lease_token = :token and auth_token = req_token",
+    );
+    expect(redactSensitiveText("API_TOKEN=<placeholder>")).toBe("API_TOKEN=<placeholder>");
+    expect(redactSensitiveText("OPENAI_API_KEY = split-secret-val-999")).toBe(
+      "OPENAI_API_KEY=[REDACTED]",
+    );
 
     const taggedDownroute = evalPolicy({
       scope: "fresh_turn",

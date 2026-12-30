@@ -184,11 +184,11 @@ function matchVendorToken(token: string): string | null {
   return null;
 }
 
-/** Identifies the canonical vendor family for a model ID after stripping provider namespaces. */
+/** Identifies the canonical vendor family for a model ID after stripping provider namespaces and `:tag` suffixes. */
 export function modelVendor(id: string): string | null {
   const norm = normalizeModelId(id);
   if (!norm) return null;
-  const core = stripModelNamespace(norm);
+  const core = stripModelTag(stripModelNamespace(norm));
   const direct = matchVendorToken(core);
   if (direct) return direct;
   if (core !== norm) {
@@ -388,8 +388,10 @@ function selectCrossBoundaryModel(input: {
   catalogModels?: readonly HarnessCatalogModel[];
   contextTokens?: number;
   scope: "isolated_worker" | "fresh_turn";
+  effectiveDifficulty?: TaskDifficulty;
+  planReadOnly?: boolean;
 }): { model: string; tier: ModelTier; effortLevels?: readonly string[]; variants?: ReadonlyArray<{ id: string }>; reason: string } | null {
-  const { policy, wantedTier, currentModel, tierHint, catalogModels, contextTokens, scope } = input;
+  const { policy, wantedTier, currentModel, tierHint, catalogModels, contextTokens, scope, effectiveDifficulty, planReadOnly } = input;
   if (!catalogModels || catalogModels.length <= 1) return null;
 
   const currentOpt = findCatalogModel(catalogModels, currentModel);
@@ -401,6 +403,16 @@ function selectCrossBoundaryModel(input: {
 
   // Preserve the active/selected model whenever it already satisfies the wanted tier or is an unclassified new model.
   if (currentFitsContext && (currentInfo.tier === wantedTier || !currentInfo.known)) {
+    return null;
+  }
+  // Never downgrade a stronger active model on a fresh non-trivial non-clarifying turn.
+  if (
+    currentFitsContext &&
+    scope === "fresh_turn" &&
+    !planReadOnly &&
+    effectiveDifficulty !== "trivial" &&
+    TIER_RANK[wantedTier] < TIER_RANK[currentInfo.tier]
+  ) {
     return null;
   }
 
@@ -633,7 +645,12 @@ function resolveTargetTier(
   activeRule: { isolatedTier: ModelTier; freshStartTier: ModelTier },
   effectiveDifficulty: TaskDifficulty,
   executionKind?: ExecutionKind,
+  planReadOnly?: boolean,
+  hasExistingProject?: boolean,
 ): ModelTier {
+  if (scope === "fresh_turn" && planReadOnly && hasExistingProject !== true && effectiveDifficulty !== "deep_reasoning") {
+    return "fast";
+  }
   const baseTier = scope === "isolated_worker" ? activeRule.isolatedTier : activeRule.freshStartTier;
   if (executionKind !== "research_or_audit" || scope !== "isolated_worker" || effectiveDifficulty === "trivial") {
     return baseTier;
@@ -738,7 +755,14 @@ export function evaluateTurnExecutionPolicy(input: PolicyEvaluationInput): TurnE
 
   // Axis B: Cross-boundary strong/weak model allocation ONLY on clean worker/fresh sessions.
   if (!input.pinnedModel && (input.scope === "isolated_worker" || input.scope === "fresh_turn")) {
-    const wantedTier = resolveTargetTier(input.scope, activeRule, effectiveDifficulty, input.executionKind);
+    const wantedTier = resolveTargetTier(
+      input.scope,
+      activeRule,
+      effectiveDifficulty,
+      input.executionKind,
+      input.planReadOnly,
+      input.hasExistingProject,
+    );
     const selected = selectCrossBoundaryModel({
       policy,
       wantedTier,
@@ -747,6 +771,8 @@ export function evaluateTurnExecutionPolicy(input: PolicyEvaluationInput): TurnE
       catalogModels: input.catalogModels,
       contextTokens: input.contextTokens,
       scope: input.scope,
+      effectiveDifficulty,
+      planReadOnly: input.planReadOnly,
     });
     if (selected) {
       targetModel = selected.model;

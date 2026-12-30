@@ -676,8 +676,13 @@ export function redactSensitiveText(raw: string): string {
       "$1[REDACTED]$2",
     )
     .replace(
-      /\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSPHRASE)[A-Z0-9_]*)\s*=\s*(['"]?)[^\s'"]{6,}\2/gi,
-      "$1=[REDACTED]",
+      /\b([A-Z][A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSPHRASE)[A-Z0-9_]*)\s*=\s*(['"]?)([^\s'"]{6,})\2/g,
+      (match, key: string, _quote: string, val: string) => {
+        if (/^(?:[:$?]|<[^>]+>$|\$\{[^}]+\}$|%[A-Za-z0-9_]+%$)/.test(val)) {
+          return match;
+        }
+        return `${key}=[REDACTED]`;
+      },
     );
 }
 

@@ -35,7 +35,13 @@ import {
 import { classifyThinkingBalance } from "../shared/thinking-eval.ts";
 import { buildCascadeHandoffPacket, formatCascadeHandoffBrief } from "./cascade-handoff.ts";
 import { type PreTurnJudgeInput, type PreTurnJudgeResult, SessionLifecycleJudgeClient } from "./judge-client.ts";
-import { ACCEPT_SIGNOFF_RE, resolveVerificationTier, SLASH_VERIFY_RE } from "./layer0-signals.ts";
+import {
+  ACCEPT_SIGNOFF_RE,
+  classifyClarifyKind,
+  detectContinuationCues,
+  resolveVerificationTier,
+  SLASH_VERIFY_RE,
+} from "./layer0-signals.ts";
 import {
   buildClarifyingProtocol,
   buildDirectSlashVerifyInstruction,
@@ -49,6 +55,7 @@ import {
   extractAttachmentTags,
   stripAbandonedExchanges,
   type BriefExchange,
+  type WorkspaceInteractionMode,
   type WorkspaceProjectState,
 } from "./readonly-policy.ts";
 import { selectTurnExecutionPolicy } from "./routing-selector.ts";
@@ -110,6 +117,7 @@ export interface LifecycleEngineDeps {
   getThreadRuntime?: (botId: string, threadId: string) => HarnessThreadRuntimeContext | undefined;
   hasWorkspaceDiff: (botId: string, threadId: string) => boolean;
   getWorkspaceDir?: (botId: string, threadId: string) => string | undefined;
+  workspaceMode?: WorkspaceInteractionMode;
   isThreadBusy?: (botId: string, threadId: string) => boolean;
   isWorkerAlive?: (botId: string, workerThreadId: string) => boolean;
   hasWorkerTask?: (botId: string, workerThreadId: string) => boolean;
@@ -771,13 +779,14 @@ export class SessionLifecycleEngine {
     runtime?: HarnessThreadRuntimeContext;
     autoRouteEnabled: boolean;
     hasExistingProject?: boolean;
+    isCleanThread?: boolean;
     now: number;
   }): BeforeTurnOutcome {
     const policy = this.buildPolicy({
       phase: "clarifying",
       planReadOnly: true,
       volatileInstruction: params.volatileInstruction,
-      scope: "intra_thread",
+      scope: params.isCleanThread ? "fresh_turn" : "intra_thread",
       judged: params.judged,
       runtime: params.runtime,
       autoRouteEnabled: params.autoRouteEnabled,
@@ -1124,6 +1133,7 @@ export class SessionLifecycleEngine {
       acceptanceCriteria,
       verificationTier,
       executionKind,
+      ...(this.deps.workspaceMode ? { workspaceMode: this.deps.workspaceMode } : {}),
       ...(hasExistingProject !== undefined ? { hasExistingProject } : {}),
     });
     const policy = this.buildPolicy({
@@ -2468,7 +2478,10 @@ export class SessionLifecycleEngine {
     const recentExchanges = stripAbandonedExchanges(rawExchanges, preJudgeSnap.abandonedTriggerTexts, justAbandoned);
     const usage = this.deps.getContextUsagePct(ctx.botId, ctx.threadId);
     const { hasWorkspaceDiff, workspaceState, hasExistingProject } = this.resolveWorkspaceState(ctx.botId, ctx.threadId);
-    const clarifyingProtocol = buildClarifyingProtocol(workspaceState);
+    const clarifyingProtocol = buildClarifyingProtocol(workspaceState, {
+      workspaceMode: this.deps.workspaceMode ?? "workspace",
+      clarifyKind: classifyClarifyKind(ctx.text),
+    });
     const runtimePayload = buildPreTurnRuntimeInput(ctx.runtime, initialToggles.autoRoute);
     const judged = await this.deps.judge.decidePreTurn({
       botId: ctx.botId,
@@ -2730,6 +2743,7 @@ export class SessionLifecycleEngine {
           !ctx.snap.autoFresh.undone));
     if (blockedByFreshDebounce) return false;
     if (ctx.isShortAnaphora || isConfirmingRecentPlanAnchor(ctx.snap, ctx.text)) return false;
+    if (detectContinuationCues(ctx.trimmed, ctx.recentExchanges).vetoAutoFresh) return false;
     return ctx.judged.topicShiftP >= ctx.thresholds.topicShiftMinConfidence;
   }
 
@@ -2897,10 +2911,11 @@ export class SessionLifecycleEngine {
   }
 
   private exitClarifyingToDirect(ctx: JudgedBeforeTurnContext): BeforeTurnOutcome {
+    const exitScope = (ctx.usage.tokens ?? 0) <= 1_500 ? "fresh_turn" : "intra_thread";
     const policy = this.buildPolicy({
       phase: "direct",
       planReadOnly: false,
-      scope: "intra_thread",
+      scope: exitScope,
       judged: ctx.judged,
       runtime: ctx.runtime,
       autoRouteEnabled: ctx.toggles.autoRoute,
@@ -3086,6 +3101,7 @@ export class SessionLifecycleEngine {
         runtime: ctx.runtime,
         autoRouteEnabled: ctx.toggles.autoRoute,
         hasExistingProject: ctx.hasExistingProject,
+        isCleanThread: ctx.snap.turnsSinceFreshOrCompact === 0 && ctx.recentExchanges.length === 0,
         now: ctx.now,
       });
     }

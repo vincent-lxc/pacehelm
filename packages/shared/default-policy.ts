@@ -50,7 +50,7 @@ export const DEFAULT_HARNESS_POLICY: HarnessPolicyBundle = {
       intraThreadEffort: "high",
       isolatedEffort: "high",
       isolatedTier: "flagship",
-      freshStartTier: "balanced",
+      freshStartTier: "flagship",
     },
   ],
   models: [
