@@ -18,6 +18,13 @@ import {
   type LocalDeciderAnswer,
 } from "../core/index.ts";
 import type { TurnExecutionPolicy } from "../shared/policy-schema.ts";
+import {
+  buildCompareCatalogModels,
+  classifyCompareTurnDeterministically,
+  extractValidJudgeJsonText,
+  parseJudgeStateFromPrompt,
+  pickFastJudgeModel,
+} from "./local-judge.ts";
 import type { CompareProviderAdapter } from "./providers.ts";
 import {
   createStreamingSecretRedactor,
@@ -25,6 +32,8 @@ import {
 } from "./security.ts";
 
 const COMPARE_BOT_ID = "compare-bot";
+const DEFAULT_HTTP_JUDGE_TIMEOUT_MS = 2_200;
+const HTTP_JUDGE_COOLDOWN_MS = 120_000;
 
 interface ThreadDualState {
   rawHistory: AgUiMessage[];
@@ -33,10 +42,22 @@ interface ThreadDualState {
   rawTurnCount: number;
   pacehelmTurnCount: number;
   latestSpawnBrief: string | null;
+  activePacehelmModel: string | null;
+  activePacehelmRequestedModel: string | null;
+}
+
+interface ActivePacehelmRunContext {
+  provider: CompareProviderAdapter;
+  requestedModel?: string;
+  userPrompt: string;
+  signal: AbortSignal;
+  secrets: readonly string[];
 }
 
 export interface DualCompareRunnerOptions {
   providerTimeoutMs?: number;
+  enableHttpModelJudge?: boolean;
+  httpJudgeTimeoutMs?: number;
   localDecide?: (input: {
     kind: "pre" | "post";
     state: Record<string, unknown>;
@@ -53,7 +74,21 @@ function emptyThreadState(): ThreadDualState {
     rawTurnCount: 0,
     pacehelmTurnCount: 0,
     latestSpawnBrief: null,
+    activePacehelmModel: null,
+    activePacehelmRequestedModel: null,
   };
+}
+
+function resolveActiveThreadModel(
+  st: ThreadDualState,
+  requestedModel: string | undefined,
+  defaultModel: string,
+): string {
+  const effectiveRequest = requestedModel ?? defaultModel;
+  if (st.activePacehelmModel && st.activePacehelmRequestedModel === effectiveRequest) {
+    return st.activePacehelmModel;
+  }
+  return effectiveRequest;
 }
 
 function toBriefExchanges(history: readonly AgUiMessage[]): BriefExchange[] {
@@ -74,20 +109,31 @@ function lastUserText(messages: readonly AgUiMessage[]): string {
 }
 
 function describePaceHelmSummary(
+  phase: string,
+  action: string,
   planReadOnly: boolean,
   freshStarted: boolean,
   contextBoundary: CompareContextBoundary,
+  tier: string | null,
+  effort: string | null,
 ): string {
+  const routeBits: string[] = [];
+  if (tier) routeBits.push(`tier=${tier}`);
+  if (effort) routeBits.push(`effort=${effort}`);
+  const routeSuffix = routeBits.length > 0 ? ` (${routeBits.join(", ")})` : "";
   if (planReadOnly) {
-    return "Read-only planning gate active before making edits.";
+    return `Read-only planning gate active before making edits${routeSuffix}.`;
   }
   if (freshStarted) {
-    return "Topic shift detected: started a fresh context boundary.";
+    return `Topic shift detected: started a fresh context boundary${routeSuffix}.`;
   }
   if (contextBoundary === "isolated_workspace") {
-    return "Isolated execution brief prepared on a clean boundary.";
+    return `Isolated execution brief prepared on a clean boundary${routeSuffix}.`;
   }
-  return "Continued on the active thread boundary.";
+  if (action === "exit_clarifying_direct") {
+    return `Exited planning gate to direct response (${phase})${routeSuffix}.`;
+  }
+  return `Continued on the active thread boundary${routeSuffix}.`;
 }
 
 function mapContextBoundary(
@@ -104,11 +150,17 @@ function mapContextBoundary(
 }
 
 function extractTierFromPolicy(policy: TurnExecutionPolicy | undefined): string | null {
-  return policy?.modelOverride?.tier ?? null;
+  return policy?.modelOverride?.tier ?? policy?.autoRoute?.targetTier ?? null;
 }
 
 function extractEffortFromPolicy(policy: TurnExecutionPolicy | undefined): string | null {
-  return policy?.effortOverride ?? null;
+  return (
+    policy?.effortOverride ??
+    policy?.variantOverride ??
+    policy?.autoRoute?.targetEffort ??
+    policy?.autoRoute?.targetVariant ??
+    null
+  );
 }
 
 function buildInitialLaneState(params: {
@@ -149,19 +201,28 @@ function buildInitialLaneState(params: {
  */
 export class DualCompareRunner {
   private readonly dataDir: string;
+  private readonly emptyWorkspaceDir: string;
   private readonly store: SessionLifecycleStore;
   private readonly judge: SessionLifecycleJudgeClient;
   private readonly engine: SessionLifecycleEngine;
   private readonly threads = new Map<string, ThreadDualState>();
+  private readonly activeRunContexts = new Map<string, ActivePacehelmRunContext>();
+  private readonly httpJudgeCooldownUntil = new Map<string, number>();
   private readonly providerTimeoutMs: number;
+  private readonly enableHttpModelJudge: boolean;
+  private readonly httpJudgeTimeoutMs: number;
   private freshSeq = 0;
   private workerSeq = 0;
   private disposed = false;
 
   constructor(options: DualCompareRunnerOptions = {}) {
     this.providerTimeoutMs = options.providerTimeoutMs ?? 60_000;
+    this.enableHttpModelJudge = options.enableHttpModelJudge ?? true;
+    this.httpJudgeTimeoutMs = options.httpJudgeTimeoutMs ?? DEFAULT_HTTP_JUDGE_TIMEOUT_MS;
     this.dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacehelm-compare-state-"));
     fs.chmodSync(this.dataDir, 0o700);
+    this.emptyWorkspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacehelm-compare-workspace-"));
+    fs.chmodSync(this.emptyWorkspaceDir, 0o700);
 
     this.store = new SessionLifecycleStore(this.dataDir, { flushDebounceMs: 250 });
     this.store.setBotEnabled(COMPARE_BOT_ID, true);
@@ -170,6 +231,71 @@ export class DualCompareRunner {
       gatewayBaseUrl: () => null,
       gatewayToken: () => null,
       ...(options.localDecide ? { localDecide: options.localDecide } : {}),
+      ownEngineJudge: (_botId, threadId) => ({
+        lightweight: true,
+        generateText: async (prompt, opts) => {
+          if (!prompt.includes("intentClarity")) {
+            return '{"phaseCompletedP":0}';
+          }
+          const ctx = this.activeRunContexts.get(threadId);
+          const st = this.getOrCreateThread(threadId);
+          const parsedInput = parseJudgeStateFromPrompt(prompt) ?? {
+            message: ctx?.userPrompt ?? "",
+            phase: this.store.getThread(threadId).phase,
+            recentExchanges: toBriefExchanges(st.pacehelmHistory),
+          };
+          const deterministicJson = JSON.stringify(
+            classifyCompareTurnDeterministically(parsedInput),
+          );
+          if (
+            !ctx ||
+            !this.enableHttpModelJudge ||
+            ctx.provider.descriptor.transport !== "http" ||
+            ctx.signal.aborted
+          ) {
+            return deterministicJson;
+          }
+          const providerId = ctx.provider.descriptor.id;
+          const cooldownUntil = this.httpJudgeCooldownUntil.get(providerId) ?? 0;
+          if (Date.now() < cooldownUntil) {
+            return deterministicJson;
+          }
+          const judgeTimeoutMs = Math.max(
+            50,
+            Math.min(opts?.timeoutMs ?? this.httpJudgeTimeoutMs, this.httpJudgeTimeoutMs),
+          );
+          const signals: AbortSignal[] = [ctx.signal, AbortSignal.timeout(judgeTimeoutMs)];
+          if (opts?.signal) signals.push(opts.signal);
+          const judgeSignal = AbortSignal.any(signals);
+          const judgeModel = pickFastJudgeModel(ctx.provider.descriptor, ctx.requestedModel);
+          const safePrompt = redactBridgeSecrets(prompt, ctx.secrets);
+          try {
+            const res = await ctx.provider.runTurn({
+              threadId: `${threadId}-judge`,
+              runId: `judge-${randomUUID().slice(0, 8)}`,
+              messages: [{ role: "user", content: safePrompt }],
+              model: judgeModel,
+              effort: "low",
+              maxTokens: opts?.maxOutputTokens ?? 180,
+              signal: judgeSignal,
+              timeoutMs: judgeTimeoutMs,
+            });
+            const validJson = extractValidJudgeJsonText(res.text);
+            if (validJson) {
+              this.httpJudgeCooldownUntil.delete(providerId);
+              return validJson;
+            }
+          } catch {
+            if (ctx.signal.aborted) {
+              return deterministicJson;
+            }
+          }
+          if (!ctx.signal.aborted) {
+            this.httpJudgeCooldownUntil.set(providerId, Date.now() + HTTP_JUDGE_COOLDOWN_MS);
+          }
+          return deterministicJson;
+        },
+      }),
     });
 
     this.engine = new SessionLifecycleEngine({
@@ -186,11 +312,40 @@ export class DualCompareRunner {
         const pct = Math.min(95, Math.round((estTokens / 32_000) * 100));
         return { pct, tokens: estTokens, instanceId: "compare-local" };
       },
+      getThreadRuntime: (_botId, threadId) => {
+        const ctx = this.activeRunContexts.get(threadId);
+        if (!ctx) return undefined;
+        const st = this.getOrCreateThread(threadId);
+        const currentModel = resolveActiveThreadModel(
+          st,
+          ctx.requestedModel,
+          ctx.provider.descriptor.defaultModel,
+        );
+        const chars = st.pacehelmHistory.reduce((sum, msg) => sum + msg.content.length, 0);
+        const estTokens = Math.round(chars / 4);
+        const pct = Math.min(95, Math.round((estTokens / 32_000) * 100));
+        return {
+          driverKind: ctx.provider.descriptor.kind,
+          instanceId: ctx.provider.descriptor.id,
+          model: currentModel,
+          place: "compare-local",
+          contextTokens: estTokens,
+          contextPct: pct,
+          offeredEffortLevels: ["low", "medium", "high"],
+          supportsModelVariants: false,
+          pinnedEffort: false,
+          pinnedModel: false,
+          catalogModels: buildCompareCatalogModels(ctx.provider.descriptor, currentModel),
+        };
+      },
+      getWorkspaceDir: () => this.emptyWorkspaceDir,
       hasWorkspaceDiff: () => false,
       startFresh: (_botId, threadId) => {
         const st = this.getOrCreateThread(threadId);
         st.priorBeforeFresh = [...st.pacehelmHistory];
         st.pacehelmHistory = [];
+        st.activePacehelmModel = null;
+        st.activePacehelmRequestedModel = null;
         this.freshSeq += 1;
         return { id: `fresh-divider-${this.freshSeq}` };
       },
@@ -334,16 +489,56 @@ export class DualCompareRunner {
     st.latestSpawnBrief = null;
     st.pacehelmTurnCount += 1;
 
-    const outcome = await this.engine.beforeUserTurn({
-      botId: COMPARE_BOT_ID,
-      threadId: input.threadId,
-      text: userPrompt,
+    const requestedModel = input.forwardedProps?.model;
+    const effectiveRequest = requestedModel ?? provider.descriptor.defaultModel;
+    const isCleanTurnBeforeJudge = st.pacehelmHistory.length === 0;
+    this.activeRunContexts.set(input.threadId, {
+      provider,
+      requestedModel,
+      userPrompt,
+      signal,
+      secrets,
     });
+    let outcome;
+    try {
+      outcome = await this.engine.beforeUserTurn({
+        botId: COMPARE_BOT_ID,
+        threadId: input.threadId,
+        text: userPrompt,
+      });
+    } finally {
+      this.activeRunContexts.delete(input.threadId);
+    }
     const snap = this.store.getThread(input.threadId);
     const freshStarted = Boolean(outcome.autoFreshDividerId);
     const action = outcome.decision?.action ?? "passthrough";
     const contextBoundary = mapContextBoundary(action, freshStarted);
     const canUndoFresh = Boolean(snap.autoFresh && !snap.autoFresh.undone);
+    const tier = extractTierFromPolicy(outcome.policy);
+    const effort = extractEffortFromPolicy(outcome.policy);
+    const isCleanBoundary =
+      isCleanTurnBeforeJudge || freshStarted || contextBoundary === "isolated_workspace";
+    const rawBoundaryModel =
+      outcome.policy?.modelOverride?.model ?? outcome.policy?.autoRoute?.targetModel;
+    const boundaryModel =
+      rawBoundaryModel && rawBoundaryModel.trim().length > 0 ? rawBoundaryModel : undefined;
+    let effectiveModel: string | undefined;
+    if (contextBoundary === "isolated_workspace") {
+      effectiveModel = boundaryModel ?? requestedModel ?? provider.descriptor.defaultModel;
+      if (freshStarted && boundaryModel) {
+        st.activePacehelmModel = boundaryModel;
+        st.activePacehelmRequestedModel = effectiveRequest;
+      }
+    } else {
+      if (isCleanBoundary && boundaryModel) {
+        st.activePacehelmModel = boundaryModel;
+        st.activePacehelmRequestedModel = effectiveRequest;
+      } else if (st.activePacehelmRequestedModel !== effectiveRequest) {
+        st.activePacehelmModel = requestedModel ?? provider.descriptor.defaultModel;
+        st.activePacehelmRequestedModel = effectiveRequest;
+      }
+      effectiveModel = st.activePacehelmModel ?? requestedModel;
+    }
 
     const initialState = buildInitialLaneState({
       lane: "pacehelm",
@@ -353,10 +548,18 @@ export class DualCompareRunner {
       readOnly: outcome.planReadOnly,
       freshStarted,
       canUndoFresh,
-      tier: extractTierFromPolicy(outcome.policy),
-      effort: extractEffortFromPolicy(outcome.policy),
+      tier,
+      effort,
       contextBoundary,
-      summaryNote: describePaceHelmSummary(outcome.planReadOnly, freshStarted, contextBoundary),
+      summaryNote: describePaceHelmSummary(
+        snap.phase,
+        action,
+        outcome.planReadOnly,
+        freshStarted,
+        contextBoundary,
+        tier,
+        effort,
+      ),
     });
     onEvent({ type: "STATE_SNAPSHOT", snapshot: { ...initialState } });
     onEvent({ type: "TEXT_MESSAGE_START", messageId, role: "assistant" });
@@ -385,8 +588,8 @@ export class DualCompareRunner {
         runId: input.runId,
         messages: promptMessages,
         systemInstruction: outcome.volatileInstruction,
-        model: input.forwardedProps?.model,
-        effort: extractEffortFromPolicy(outcome.policy),
+        model: effectiveModel,
+        effort,
         signal,
         timeoutMs: this.providerTimeoutMs,
         onDelta: (delta) => {
@@ -447,6 +650,7 @@ export class DualCompareRunner {
 
   resetThread(threadId: string): void {
     this.threads.delete(threadId);
+    this.activeRunContexts.delete(threadId);
     this.store.patchThread(threadId, {
       phase: "direct",
       clarifyingRounds: 0,
@@ -461,7 +665,9 @@ export class DualCompareRunner {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.activeRunContexts.clear();
     this.store.flushSync();
     fs.rmSync(this.dataDir, { recursive: true, force: true });
+    fs.rmSync(this.emptyWorkspaceDir, { recursive: true, force: true });
   }
 }
