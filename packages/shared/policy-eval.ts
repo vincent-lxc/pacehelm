@@ -120,6 +120,12 @@ export function normalizeModelId(id: string): string {
   return id.trim().replace(/\+priority$/i, "").toLowerCase();
 }
 
+function stripModelTag(normalizedId: string): string {
+  const slashIdx = normalizedId.lastIndexOf("/");
+  const colonIdx = normalizedId.indexOf(":", slashIdx + 1);
+  return colonIdx > slashIdx + 1 ? normalizedId.slice(0, colonIdx) : normalizedId;
+}
+
 function stripModelNamespace(normalizedId: string): string {
   const slashIdx = normalizedId.lastIndexOf("/");
   const afterSlash = slashIdx >= 0 ? normalizedId.slice(slashIdx + 1) : normalizedId;
@@ -145,7 +151,7 @@ const FLAGSHIP_TIER_CUE_RE =
   /(?:^|[-_.])(?:astra|opus|ultra|max|pro|sol|carbon)(?:$|[-_.])|^o[134](?:$|[-_.])/i;
 
 function inferExplicitTierFromName(id: string): "fast" | "flagship" | null {
-  const n = stripModelNamespace(normalizeModelId(id));
+  const n = stripModelTag(stripModelNamespace(normalizeModelId(id)));
   if (!n) return null;
   // Check lightweight cues before flagship cues so hybrids like `o3-mini` or `gemini-3-pro-lite` stay fast.
   if (FAST_TIER_CUE_RE.test(n)) return "fast";
@@ -282,15 +288,27 @@ export function findPolicyProfile(policy: HarnessPolicyBundle, modelId: string):
   if (!norm) return undefined;
   const exact = policy.models.find((m) => normalizeModelId(m.id) === norm);
   if (exact) return exact;
+  const untaggedNorm = stripModelTag(norm);
+  if (untaggedNorm !== norm) {
+    const untaggedExact = policy.models.find((m) => normalizeModelId(m.id) === untaggedNorm);
+    if (untaggedExact) return untaggedExact;
+  }
   const bare = stripModelNamespace(norm);
-  if (bare !== norm) {
-    const reqNsProv = extractNamespaceProvider(norm);
-    return policy.models.find(
+  const reqNsProv = extractNamespaceProvider(norm);
+  const matchCompatible = (candidate: string) =>
+    policy.models.find(
       (m) =>
-        normalizeModelId(m.id) === bare &&
+        normalizeModelId(m.id) === candidate &&
         !hasConflictingCanonicalProvider(reqNsProv, normalizeProviderName(m.provider)) &&
         !hasConflictingCanonicalProvider(reqNsProv, modelVendor(m.id)),
     );
+  if (bare !== norm) {
+    const bareMatch = matchCompatible(bare);
+    if (bareMatch) return bareMatch;
+  }
+  const untagged = stripModelTag(bare);
+  if (untagged !== bare) {
+    return matchCompatible(untagged);
   }
   return undefined;
 }

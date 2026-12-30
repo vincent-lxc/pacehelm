@@ -439,6 +439,46 @@ describe("shared contracts and dual-axis policy evaluation", () => {
 
     // Case-insensitive and namespaced policy profile lookup.
     expect(findPolicyProfile(DEFAULT_HARNESS_POLICY, "openai/GPT-5+priority")?.id).toBe("gpt-5");
+
+    // Colon-tagged model IDs preserve tier inference and profile lookup without weakening cross-provider guards.
+    expect(inferTierFromName("ollama/deepseek-v4-pro:0813")).toBe("flagship");
+    expect(inferTierFromName("ollama/deepseek-v4.1-flash:1214")).toBe("fast");
+    expect(inferTierFromName("ollama/kimi-k3.1-pro:latest")).toBe("flagship");
+    expect(inferTierFromName("qwen4:35b-a3b-nvfp4")).toBe("balanced");
+    expect(findPolicyProfile(DEFAULT_HARNESS_POLICY, "openai/gpt-5:2026-01")?.id).toBe("gpt-5");
+    expect(findPolicyProfile(DEFAULT_HARNESS_POLICY, "google/gemini-2.5-flash:001")?.id).toBe("gemini-2.5-flash");
+    expect(findPolicyProfile(DEFAULT_HARNESS_POLICY, "openai/claude-sonnet-4-5:latest")).toBeUndefined();
+    expect(
+      findPolicyProfile(
+        {
+          ...DEFAULT_HARNESS_POLICY,
+          models: [
+            {
+              id: "ollama/deepseek-v4-pro",
+              provider: "ollama",
+              tier: "flagship",
+              effortLevels: ["low", "medium", "high"],
+            },
+          ],
+        },
+        "ollama/deepseek-v4-pro:0813",
+      )?.id,
+    ).toBe("ollama/deepseek-v4-pro");
+    expect(isSameModelId("ollama/deepseek-v4-pro:0813", "ollama/deepseek-v4-pro:0901")).toBe(false);
+
+    const taggedDownroute = evalPolicy({
+      scope: "fresh_turn",
+      difficulty: "trivial",
+      difficultyP: 0.95,
+      driverKind: "openai-compatible",
+      currentModel: "ollama/deepseek-v4-pro:0813",
+      catalogModels: [
+        { id: "ollama/deepseek-v4-pro:0813", provider: "ollama" },
+        { id: "ollama/deepseek-v4.1-flash:1214", provider: "ollama" },
+      ],
+    });
+    expect(taggedDownroute.modelOverride?.model).toBe("ollama/deepseek-v4.1-flash:1214");
+    expect(taggedDownroute.modelOverride?.tier).toBe("fast");
   });
 
   it("supports minimal effort, guardrail defaultVariantEffortMap, and forward-compatible KV schemas (P2)", () => {

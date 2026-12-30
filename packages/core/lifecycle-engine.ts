@@ -2778,7 +2778,9 @@ export class SessionLifecycleEngine {
     ) {
       return null;
     }
-    const allowFreshIsolated = freshJudge.forceVerify === true || effectiveDifficulty === "deep_reasoning";
+    const allowFreshIsolated =
+      freshJudge.forceVerify === true ||
+      (effectiveDifficulty === "deep_reasoning" && ctx.hasExistingProject !== false);
     if (!allowFreshIsolated) {
       return null;
     }
@@ -3038,7 +3040,8 @@ export class SessionLifecycleEngine {
       !planAnchor &&
       (ctx.usage.pct ?? 0) < ctx.thresholds.isolatedMinContextPct;
     const isHighSignalIsolatedTurn =
-      ctx.judged.forceVerify === true || effectiveDifficulty === "deep_reasoning";
+      ctx.judged.forceVerify === true ||
+      (effectiveDifficulty === "deep_reasoning" && ctx.hasExistingProject !== false);
     const preferInlineForCache =
       guardrail?.preferInlineCheckpointBelowPct !== undefined &&
       !planAnchor &&
