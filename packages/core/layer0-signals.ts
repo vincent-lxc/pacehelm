@@ -63,6 +63,28 @@ function isAsciiWordCode(code: number): boolean {
   );
 }
 
+function isWordCharAt(text: string, idx: number): boolean {
+  return idx >= 0 && idx < text.length && isAsciiWordCode(text.codePointAt(idx) ?? 0);
+}
+
+function isBoundedSpan(text: string, start: number, end: number): boolean {
+  return !isWordCharAt(text, start - 1) && !isWordCharAt(text, end);
+}
+
+function trimNonWord(token: string): string {
+  let start = 0;
+  let end = token.length;
+  while (start < end && !isWordCharAt(token, start)) start += 1;
+  while (end > start && !isWordCharAt(token, end - 1)) end -= 1;
+  return token.slice(start, end);
+}
+
+function firstNonNegative(a: number, b: number): number {
+  if (a === -1) return b;
+  if (b === -1) return a;
+  return Math.min(a, b);
+}
+
 function normalizeLowerSpaces(text: string): string {
   return text.toLowerCase().replace(/\s+/g, " ");
 }
@@ -73,10 +95,7 @@ function hasBoundedPhrase(normLower: string, phrase: string): boolean {
   while (from <= normLower.length - pLen) {
     const idx = normLower.indexOf(phrase, from);
     if (idx === -1) return false;
-    const beforeOk = idx === 0 || !isAsciiWordCode(normLower.charCodeAt(idx - 1));
-    const afterIdx = idx + pLen;
-    const afterOk = afterIdx >= normLower.length || !isAsciiWordCode(normLower.charCodeAt(afterIdx));
-    if (beforeOk && afterOk) return true;
+    if (isBoundedSpan(normLower, idx, idx + pLen)) return true;
     from = idx + 1;
   }
   return false;
@@ -92,10 +111,7 @@ function hasAnyBoundedPhrase(normLower: string, phrases: readonly string[]): boo
 function startsWithBoundedPhrase(normLowerTrimmed: string, phrases: readonly string[]): boolean {
   for (const phrase of phrases) {
     if (!normLowerTrimmed.startsWith(phrase)) continue;
-    const end = phrase.length;
-    if (end >= normLowerTrimmed.length || !isAsciiWordCode(normLowerTrimmed.charCodeAt(end))) {
-      return true;
-    }
+    if (!isWordCharAt(normLowerTrimmed, phrase.length)) return true;
   }
   return false;
 }
@@ -103,7 +119,7 @@ function startsWithBoundedPhrase(normLowerTrimmed: string, phrases: readonly str
 function hasSameLineOrderedPair(text: string, first: string, second: string): boolean {
   for (const line of text.split(/[\r\n\u2028\u2029]/)) {
     const idx = line.indexOf(first);
-    if (idx !== -1 && line.indexOf(second, idx + first.length + 1) !== -1) {
+    if (idx !== -1 && line.includes(second, idx + first.length + 1)) {
       return true;
     }
   }
@@ -164,12 +180,31 @@ function hasBoundedSuffixWithinGap(
     while (from <= maxGap && from <= window.length - sLen) {
       const idx = window.indexOf(suffix, from);
       if (idx === -1 || idx > maxGap) break;
-      const beforeOk = idx === 0 || !isAsciiWordCode(window.charCodeAt(idx - 1));
-      const afterIdx = idx + sLen;
-      const afterOk = afterIdx >= window.length || !isAsciiWordCode(window.charCodeAt(afterIdx));
-      if (beforeOk && afterOk) return true;
+      if (isBoundedSpan(window, idx, idx + sLen)) return true;
       from = idx + 1;
     }
+  }
+  return false;
+}
+
+function hasWindowedPrefixHit(
+  normLower: string,
+  prefix: string,
+  maxGap: number,
+  maxSuffixLen: number,
+  suffixes: readonly string[],
+): boolean {
+  const pLen = prefix.length;
+  let from = 0;
+  while (from <= normLower.length - pLen) {
+    const idx = normLower.indexOf(prefix, from);
+    if (idx === -1) return false;
+    const afterIdx = idx + pLen;
+    if (isBoundedSpan(normLower, idx, afterIdx)) {
+      const window = sliceUntilStop(normLower, afterIdx, maxGap + maxSuffixLen + 1, EN_STOP_CHARS);
+      if (hasBoundedSuffixWithinGap(window, maxGap, suffixes)) return true;
+    }
+    from = idx + 1;
   }
   return false;
 }
@@ -185,20 +220,7 @@ function hasWindowedEnPhrases(
     if (suffix.length > maxSuffixLen) maxSuffixLen = suffix.length;
   }
   for (const prefix of prefixes) {
-    const pLen = prefix.length;
-    let from = 0;
-    while (from <= normLower.length - pLen) {
-      const idx = normLower.indexOf(prefix, from);
-      if (idx === -1) break;
-      const beforeOk = idx === 0 || !isAsciiWordCode(normLower.charCodeAt(idx - 1));
-      const afterIdx = idx + pLen;
-      const afterOk = afterIdx >= normLower.length || !isAsciiWordCode(normLower.charCodeAt(afterIdx));
-      if (beforeOk && afterOk) {
-        const window = sliceUntilStop(normLower, afterIdx, maxGap + maxSuffixLen + 1, EN_STOP_CHARS);
-        if (hasBoundedSuffixWithinGap(window, maxGap, suffixes)) return true;
-      }
-      from = idx + 1;
-    }
+    if (hasWindowedPrefixHit(normLower, prefix, maxGap, maxSuffixLen, suffixes)) return true;
   }
   return false;
 }
@@ -262,7 +284,8 @@ const EN_NEW_FRAME_DENY_BARE = new Set([
 function matchesBareFrameTail(rest: string, priorToken: string): boolean {
   if (matchesAny(EN_NEW_FRAME_BARE_TAIL_PATTERNS, rest)) return true;
   if (priorToken.endsWith(".")) {
-    const dotIdx = priorToken.search(/\.+$/);
+    let dotIdx = priorToken.length;
+    while (dotIdx > 0 && priorToken[dotIdx - 1] === ".") dotIdx -= 1;
     if (dotIdx > 0 && matchesAny(EN_NEW_FRAME_BARE_TAIL_PATTERNS, `${priorToken.slice(dotIdx)}${rest}`)) {
       return true;
     }
@@ -384,6 +407,23 @@ const EN_ASK_TAIL_WORDS = new Set(["question", "questions", "item", "items", "ch
 const EN_GIVE_TAIL_WORDS = new Set(["question", "questions"]);
 const EN_OPT_MOD_WORDS = new Set(["numbered", "short", "brief"]);
 
+function matchesAskGiveTokens(tokens: readonly string[], isAsk: boolean): boolean {
+  const idx = tokens[0] === "exactly" ? 1 : 0;
+  const limit = Math.min(tokens.length, idx + 5);
+  const tailSet = isAsk ? EN_ASK_TAIL_WORDS : EN_GIVE_TAIL_WORDS;
+  for (let j = idx; j < limit; j += 1) {
+    const raw = tokens[j] ?? "";
+    const clean = trimNonWord(raw);
+    const offset = j - idx;
+    if (offset <= 3 && tailSet.has(clean)) return true;
+    if (offset === 4 && EN_OPT_MOD_WORDS.has(trimNonWord(tokens[j - 1] ?? "")) && tailSet.has(clean)) {
+      return true;
+    }
+    if (!/^\w+$/.test(raw)) break;
+  }
+  return false;
+}
+
 function hasAskOrGiveQuestions(normLower: string): boolean {
   EN_ASK_GIVE_LEAD_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -392,17 +432,9 @@ function hasAskOrGiveQuestions(normLower: string): boolean {
     const tokens = sliceUntilStop(normLower, match.index + match[0].length, 80, ["\n"])
       .trim()
       .split(" ");
-    let idx = tokens[0] === "exactly" ? 1 : 0;
-    const limit = Math.min(tokens.length, idx + 5);
-    const tailSet = isAsk ? EN_ASK_TAIL_WORDS : EN_GIVE_TAIL_WORDS;
-    for (let j = idx; j < limit; j += 1) {
-      const clean = (tokens[j] ?? "").replace(/^\W+|\W+$/g, "");
-      const offset = j - idx;
-      if (offset <= 3 && tailSet.has(clean)) return true;
-      if (offset === 4 && EN_OPT_MOD_WORDS.has((tokens[j - 1] ?? "").replace(/^\W+|\W+$/g, "")) && tailSet.has(clean)) {
-        return true;
-      }
-      if (!/^\w+$/.test(tokens[j] ?? "")) break;
+    if (matchesAskGiveTokens(tokens, isAsk)) {
+      EN_ASK_GIVE_LEAD_RE.lastIndex = 0;
+      return true;
     }
   }
   EN_ASK_GIVE_LEAD_RE.lastIndex = 0;
@@ -426,9 +458,7 @@ function matchesAckTail(afterLead: string, words: readonly string[]): boolean {
     if (!rest.startsWith(w)) continue;
     let end = w.length;
     if (rest[end] === "\"" || rest[end] === "'") end += 1;
-    const prevCode = end > 0 ? rest.charCodeAt(end - 1) : 0;
-    const nextCode = end < rest.length ? rest.charCodeAt(end) : 0;
-    if (isAsciiWordCode(prevCode) !== isAsciiWordCode(nextCode)) return true;
+    if (isWordCharAt(rest, end - 1) !== isWordCharAt(rest, end)) return true;
   }
   return false;
 }
@@ -440,7 +470,7 @@ function hasAckWithLeads(normLower: string, leads: readonly string[], words: rea
     while (from <= normLower.length - lLen - 2) {
       const idx = normLower.indexOf(lead, from);
       if (idx === -1) break;
-      const beforeOk = idx === 0 || !isAsciiWordCode(normLower.charCodeAt(idx - 1));
+      const beforeOk = !isWordCharAt(normLower, idx - 1);
       const spaceIdx = idx + lLen;
       if (beforeOk && normLower[spaceIdx] === " ") {
         if (matchesAckTail(normLower.slice(spaceIdx + 1), words)) return true;
@@ -946,10 +976,27 @@ export function detectContinuationCues(
 const SPEC_SIGNATURE_RE = /\b[A-Za-z_]\w*\s*\([^()\n]{0,80}\)\s*(?:->|[:{])/;
 const SPEC_PLAIN_FN_RE =
   /\b(?:implement|write|create|build|define|function|实现|编写|写出)\s+`?[a-z_]\w*\s*\([^()\n]{1,80}\)`?/i;
-const SPEC_BARE_EXT_PATTERNS: readonly RegExp[] = [
-  /[\w-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs)\b/i,
-  /[\w-]+\.(?:java|sql|json|yaml|yml|css|html|sh|toml)\b/i,
-];
+const SPEC_BARE_EXTS = new Set([
+  "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rs",
+  "java", "sql", "json", "yaml", "yml", "css", "html", "sh", "toml",
+]);
+
+function hasBareFileExt(text: string): boolean {
+  const lower = text.toLowerCase();
+  let from = 1;
+  while (from < lower.length - 1) {
+    const dot = lower.indexOf(".", from);
+    if (dot === -1 || dot >= lower.length - 1) return false;
+    if (isWordCharAt(lower, dot - 1) || lower[dot - 1] === "-") {
+      let extEnd = dot + 1;
+      while (extEnd < lower.length && isWordCharAt(lower, extEnd)) extEnd += 1;
+      if (SPEC_BARE_EXTS.has(lower.slice(dot + 1, extEnd))) return true;
+    }
+    from = dot + 1;
+  }
+  return false;
+}
+
 const SPEC_SLASH_SEG_TAIL_RE = /^[\w.-]+\.[a-z\d]{1,8}/i;
 const SPEC_PATH_CHAR_RE = /^[\w./-]+$/i;
 
@@ -975,7 +1022,7 @@ function hasSlashFilePath(text: string): boolean {
 }
 
 function hasSpecPath(text: string): boolean {
-  return hasSlashFilePath(text) || matchesAny(SPEC_BARE_EXT_PATTERNS, text);
+  return hasSlashFilePath(text) || hasBareFileExt(text);
 }
 
 const SPEC_ERROR_RE = /\b(?:[A-Za-z]*Error|Exception|Traceback|FATAL|PANIC)\b[:：\s]/;
@@ -1030,7 +1077,7 @@ function hasPathCall(lowerText: string): boolean {
     if (open === -1) return false;
     const argStart = open + 5;
     if (argStart >= lowerText.length) return false;
-    if (lowerText[argStart] !== ")" && lowerText.indexOf(")", argStart) !== -1) {
+    if (lowerText[argStart] !== ")" && lowerText.includes(")", argStart)) {
       return true;
     }
     from = argStart + 1;
@@ -1192,13 +1239,13 @@ const EN_CREATION_MAKE_NOUNS = new Set([
 
 function hasMakeVerbTarget(rest: string): boolean {
   const words = rest.split(" ");
-  const w0 = (words[0] ?? "").replace(/^\W+|\W+$/g, "");
-  const w1 = (words[1] ?? "").replace(/^\W+|\W+$/g, "");
+  const w0 = trimNonWord(words[0] ?? "");
+  const w1 = trimNonWord(words[1] ?? "");
   if (EN_CREATION_MAKE_VERBS.has(w0) || (EN_CREATION_OBJ_WORDS.has(w0) && EN_CREATION_MAKE_VERBS.has(w1))) {
     return true;
   }
   if (w0 === "production" && w1 === "ready") return true;
-  const w2 = (words[2] ?? "").replace(/^\W+|\W+$/g, "");
+  const w2 = trimNonWord(words[2] ?? "");
   return EN_CREATION_OBJ_WORDS.has(w0) && w1 === "production" && w2 === "ready";
 }
 
@@ -1208,8 +1255,8 @@ function hasMakeNounTarget(normLower: string): boolean {
   while ((match = EN_CREATION_MAKE_LEAD_RE.exec(normLower)) !== null) {
     const rest = normLower.slice(match.index + match[0].length);
     const words = rest.startsWith("new ") ? rest.slice(4).split(" ") : rest.split(" ");
-    const w0 = (words[0] ?? "").replace(/^\W+|\W+$/g, "");
-    const w1 = (words[1] ?? "").replace(/^\W+|\W+$/g, "");
+    const w0 = trimNonWord(words[0] ?? "");
+    const w1 = trimNonWord(words[1] ?? "");
     if (EN_CREATION_MAKE_NOUNS.has(w0) || (w0 === "production" && w1 === "ready")) {
       EN_CREATION_MAKE_LEAD_RE.lastIndex = 0;
       return true;
@@ -1498,7 +1545,7 @@ const EN_PRIVATE_CONTEXT_PHRASES = [
 const EN_PRIVATE_OWNER_NOUN_SET = new Set<string>(EN_PRIVATE_OWNER_NOUNS);
 
 function isOwnedPrivateNounAt(normLower: string, idx: number, ownerLen: number): boolean {
-  if (idx > 0 && isAsciiWordCode(normLower.charCodeAt(idx - 1))) return false;
+  if (isWordCharAt(normLower, idx - 1)) return false;
   const match = /^([a-z]+)/.exec(normLower.slice(idx + ownerLen + 1));
   if (!match) return false;
   const word = match[1];
@@ -1662,19 +1709,21 @@ const EN_GIVE_NOUNS = new Set([
   "trade-off", "trade-offs", "tradeoff", "tradeoffs",
 ]);
 
+function isShowDeliveryTail(normLower: string, start: number): boolean {
+  const words = normLower.slice(start, start + 75).split(" ");
+  let i = words[0] === "me" ? 1 : 0;
+  if (EN_SHOW_COUNTS.has(words[i] ?? "")) i += 1;
+  if (EN_SHOW_ADJS.has(words[i] ?? "")) i += 1;
+  return EN_SHOW_NOUNS.has(trimNonWord(words[i] ?? ""));
+}
+
 function hasShowDelivery(normLower: string): boolean {
   let from = 0;
   while (from < normLower.length) {
     const idx = normLower.indexOf("show ", from);
     if (idx === -1) return false;
-    if (idx === 0 || !isAsciiWordCode(normLower.charCodeAt(idx - 1))) {
-      const words = normLower.slice(idx + 5, idx + 80).split(" ");
-      let i = words[0] === "me" ? 1 : 0;
-      if (EN_SHOW_COUNTS.has(words[i] ?? "")) i += 1;
-      if (EN_SHOW_ADJS.has(words[i] ?? "")) i += 1;
-      const head = (words[i] ?? "").replace(/^\W+|\W+$/g, "");
-      if (EN_SHOW_NOUNS.has(head)) return true;
-    }
+    const beforeOk = !isWordCharAt(normLower, idx - 1);
+    if (beforeOk && isShowDeliveryTail(normLower, idx + 5)) return true;
     from = idx + 5;
   }
   return false;
@@ -1685,9 +1734,9 @@ function isGiveDeliveryTail(normLower: string, start: number): boolean {
   let i = words[0] === "me" ? 1 : 0;
   if (words[i] === "the") i += 1;
   if (words[i] === "shortest") i += 1;
-  const w0 = (words[i] ?? "").replace(/^\W+|\W+$/g, "");
-  const w1 = (words[i + 1] ?? "").replace(/^\W+|\W+$/g, "");
-  const w2 = (words[i + 2] ?? "").replace(/^\W+|\W+$/g, "");
+  const w0 = trimNonWord(words[i] ?? "");
+  const w1 = trimNonWord(words[i + 1] ?? "");
+  const w2 = trimNonWord(words[i + 2] ?? "");
   return (
     EN_GIVE_NOUNS.has(w0) ||
     (w0 === "trade" && (w1 === "off" || w1 === "offs")) ||
@@ -1700,7 +1749,7 @@ function hasGiveDelivery(normLower: string): boolean {
   while (from < normLower.length) {
     const idx = normLower.indexOf("give ", from);
     if (idx === -1) return false;
-    const beforeOk = idx === 0 || !isAsciiWordCode(normLower.charCodeAt(idx - 1));
+    const beforeOk = !isWordCharAt(normLower, idx - 1);
     if (beforeOk && isGiveDeliveryTail(normLower, idx + 5)) return true;
     from = idx + 5;
   }
@@ -1913,7 +1962,7 @@ const CONSTRAINT_ZH_ONLY_RE = /只[列给要锁含允许]/g;
 export function estimateConstraintLoad(text: string): number {
   const normLower = normalizeLowerSpaces(text);
   const normForOnly = normLower.replace(/\block only\b/g, "");
-  const textForKeep = text.replace(/只保留/g, "");
+  const textForKeep = text.replaceAll("只保留", "");
   const hits = new Set<string>();
   for (const phrase of CONSTRAINT_EN_PHRASES) {
     const target = phrase === "only" ? normForOnly : normLower;
@@ -2001,10 +2050,10 @@ function hasWsToInBoundedWindow(bounded: string): boolean {
   while (scan < bounded.length && scan <= 33) {
     const wsIdx = bounded.indexOf(" ", scan);
     const tabIdx = bounded.indexOf("\t", scan);
-    const spaceIdx = wsIdx === -1 ? tabIdx : tabIdx === -1 ? wsIdx : Math.min(wsIdx, tabIdx);
+    const spaceIdx = firstNonNegative(wsIdx, tabIdx);
     if (spaceIdx === -1 || spaceIdx > 32) return false;
     const afterWs = bounded.slice(spaceIdx).trimStart();
-    if (afterWs.startsWith("to") && (afterWs.length === 2 || !isAsciiWordCode(afterWs.charCodeAt(2)))) {
+    if (afterWs.startsWith("to") && !isWordCharAt(afterWs, 2)) {
       return true;
     }
     scan = spaceIdx + 1;
@@ -2018,7 +2067,7 @@ function hasConvertToCue(lowerText: string): boolean {
     const idx = lowerText.indexOf("convert", from);
     if (idx === -1) return false;
     const afterIdx = idx + 7;
-    const beforeOk = idx === 0 || !isAsciiWordCode(lowerText.charCodeAt(idx - 1));
+    const beforeOk = !isWordCharAt(lowerText, idx - 1);
     if (beforeOk && (isInlineWs(lowerText[afterIdx]) || lowerText[afterIdx] === "\n")) {
       let start = afterIdx;
       while (isInlineWs(lowerText[start]) || lowerText[start] === "\n") start += 1;
