@@ -574,10 +574,16 @@ describe("shared contracts and dual-axis policy evaluation", () => {
     expect(redactSensitiveText("lease_token = :token and auth_token = req_token")).toBe(
       "lease_token = :token and auth_token = req_token",
     );
+    expect(redactSensitiveText("lease_token = new_token")).toBe("lease_token = new_token");
     expect(redactSensitiveText("API_TOKEN=<placeholder>")).toBe("API_TOKEN=<placeholder>");
+    expect(redactSensitiveText('api_key="<your-key>" password="${DB_PASS}"')).toBe(
+      'api_key="<your-key>" password="${DB_PASS}"',
+    );
     expect(redactSensitiveText("OPENAI_API_KEY = split-secret-val-999")).toBe(
       "OPENAI_API_KEY=[REDACTED]",
     );
+    expect(redactSensitiveText('api_key="real_secret_value_123"')).toBe('api_key="[REDACTED]"');
+    expect(redactSensitiveText("password='MyS3cr3tPass'")).toBe("password='[REDACTED]'");
 
     const taggedDownroute = evalPolicy({
       scope: "fresh_turn",

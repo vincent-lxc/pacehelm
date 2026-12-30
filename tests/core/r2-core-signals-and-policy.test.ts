@@ -420,6 +420,44 @@ describe("R2 core layer0 signals, adaptive chat clarifying protocols, and auto_f
     ).toBe(true);
   });
 
+  function checkLookup(
+    text: string,
+    overrides: Partial<Parameters<typeof isSingleFactLookup>[0]> = {},
+  ): boolean {
+    return isSingleFactLookup({
+      text,
+      specDensityScore: 0,
+      constraintLoad: 0,
+      creationIntent: false,
+      privateRef: false,
+      reasoningDeep: false,
+      missingRepro: false,
+      ...overrides,
+    });
+  }
+
+  const SNIPPET_SETUP_EXCHANGES = [
+    { role: "user", text: "Wait for my snippet in my next message and reply with ready." },
+    { role: "assistant", text: "ready" },
+    { role: "user", text: "x = [1, 2]\nx += [3]" },
+    { role: "assistant", text: "It mutates the list in place." },
+  ] as const;
+
+  const NUMBERED_QA_SETUP_EXCHANGES = [
+    { role: "user", text: "Ask me two quick setup questions." },
+    { role: "assistant", text: "1. Which database?\n2. Which auth?" },
+    { role: "user", text: "1. Postgres\n2. Token" },
+    { role: "assistant", text: "Postgres / Token" },
+  ] as const;
+
+  const EXPECTED_CONTINUATION_FOLLOWUPS = [
+    "Change line 3 to xs = xs + [4]",
+    "What if the second line is empty?",
+    "The broken heading fails to render.",
+    "Using my answers from earlier, format the header.",
+    "Give the fix and our example output.",
+  ] as const;
+
   it("R8: detects broad deliverables, elliptical follow-ups, interactive setups, broader ZH bugs/reasoning, and excludes broad/error prompts from single-fact lookup", () => {
     expect(hasBroadDeliverableCue("Turn this into a shared module for our scripts")).toBe(true);
     expect(hasBroadDeliverableCue("把上面的正则做成批量处理的命令行工具")).toBe(true);
@@ -433,50 +471,15 @@ describe("R2 core layer0 signals, adaptive chat clarifying protocols, and auto_f
     expect(isEllipticalFollowUp("New topic: what about TLS 1.3?")).toBe(false);
     expect(isEllipticalFollowUp("在 Excel 里怎么求均值？")).toBe(false);
 
+    expect(checkLookup("能不能把上面的逻辑做成批量命令行工具？", { creationIntent: true })).toBe(false);
     expect(
-      isSingleFactLookup({
-        text: "能不能把上面的逻辑做成批量命令行工具？",
-        specDensityScore: 0,
-        constraintLoad: 0,
-        creationIntent: true,
-        privateRef: false,
-        reasoningDeep: false,
-        missingRepro: false,
-      }),
-    ).toBe(false);
-    expect(
-      isSingleFactLookup({
-        text: "Why does `TypeError: undefined` happen here? One-line fix only.",
+      checkLookup("Why does `TypeError: undefined` happen here? One-line fix only.", {
         specDensityScore: 3,
         constraintLoad: 1,
-        creationIntent: false,
-        privateRef: false,
-        reasoningDeep: false,
-        missingRepro: false,
       }),
     ).toBe(false);
-    expect(
-      isSingleFactLookup({
-        text: "What's the short command to check disk usage? Briefly.",
-        specDensityScore: 0,
-        constraintLoad: 0,
-        creationIntent: false,
-        privateRef: false,
-        reasoningDeep: false,
-        missingRepro: false,
-      }),
-    ).toBe(true);
-    expect(
-      isSingleFactLookup({
-        text: "用一句话说明 `Array.from()` 和展开运算符的区别？",
-        specDensityScore: 4,
-        constraintLoad: 0,
-        creationIntent: false,
-        privateRef: false,
-        reasoningDeep: false,
-        missingRepro: false,
-      }),
-    ).toBe(true);
+    expect(checkLookup("What's the short command to check disk usage? Briefly.")).toBe(true);
+    expect(checkLookup("用一句话说明 `Array.from()` 和展开运算符的区别？", { specDensityScore: 4 })).toBe(true);
 
     expect(
       priorTurnAwaitsUserPayload([
@@ -503,22 +506,8 @@ describe("R2 core layer0 signals, adaptive chat clarifying protocols, and auto_f
   });
 
   it("R9: detects interactive setup continuity, English positional/discourse/definite-NP continuations, and excludes function signatures from single-fact lookup", () => {
-    expect(
-      hasRecentInteractiveSetup([
-        { role: "user", text: "Wait for my snippet in my next message and reply with ready." },
-        { role: "assistant", text: "ready" },
-        { role: "user", text: "x = [1, 2]\nx += [3]" },
-        { role: "assistant", text: "It mutates the list in place." },
-      ]),
-    ).toBe(true);
-    expect(
-      hasRecentInteractiveSetup([
-        { role: "user", text: "Ask me two quick setup questions." },
-        { role: "assistant", text: "1. Which database?\n2. Which auth?" },
-        { role: "user", text: "1. Postgres\n2. Token" },
-        { role: "assistant", text: "Postgres / Token" },
-      ]),
-    ).toBe(true);
+    expect(hasRecentInteractiveSetup(SNIPPET_SETUP_EXCHANGES)).toBe(true);
+    expect(hasRecentInteractiveSetup(NUMBERED_QA_SETUP_EXCHANGES)).toBe(true);
     expect(
       hasRecentInteractiveSetup([
         { role: "user", text: "What is the capital of France?" },
@@ -532,60 +521,23 @@ describe("R2 core layer0 signals, adaptive chat clarifying protocols, and auto_f
       { role: "user", text: "For a setup note, give me a heading." },
       { role: "assistant", text: "Postgres / Token" },
     ];
-    expect(detectContinuationCues("Change line 3 to xs = xs + [4]", headingPrior).vetoAutoFresh).toBe(true);
-    expect(detectContinuationCues("What if the second line is empty?", headingPrior).vetoAutoFresh).toBe(true);
-    expect(detectContinuationCues("Give the fix and our example output.", headingPrior).vetoAutoFresh).toBe(true);
-    expect(detectContinuationCues("Using my answers from earlier, format the header.", headingPrior).vetoAutoFresh).toBe(true);
-    expect(detectContinuationCues("The broken heading fails to render.", headingPrior).vetoAutoFresh).toBe(true);
+    for (const followUp of EXPECTED_CONTINUATION_FOLLOWUPS) {
+      expect(detectContinuationCues(followUp, headingPrior).vetoAutoFresh).toBe(true);
+    }
     expect(detectContinuationCues("In Excel, what formula counts non-empty cells?", headingPrior).vetoAutoFresh).toBe(false);
     expect(detectContinuationCues("New topic: explain TLS 1.3.", headingPrior).vetoAutoFresh).toBe(false);
     expect(hasNewTopicFrame("Getting TypeError: unhashable type in script?")).toBe(false);
     expect(hasNewTopicFrame("PostgreSQL: how do I inspect active queries?")).toBe(true);
 
     expect(
-      isSingleFactLookup({
-        text: "Go ahead with a standalone Python function countActive(rows, day). Return just the code.",
+      checkLookup("Go ahead with a standalone Python function countActive(rows, day). Return just the code.", {
         specDensityScore: 3,
         constraintLoad: 1,
-        creationIntent: false,
-        privateRef: false,
-        reasoningDeep: false,
-        missingRepro: false,
       }),
     ).toBe(false);
-    expect(
-      isSingleFactLookup({
-        text: "Write a pure function sumRows(xs) -> int",
-        specDensityScore: 3,
-        constraintLoad: 0,
-        creationIntent: false,
-        privateRef: false,
-        reasoningDeep: false,
-        missingRepro: false,
-      }),
-    ).toBe(false);
-    expect(
-      isSingleFactLookup({
-        text: "What does Array.prototype.at(-1) return?",
-        specDensityScore: 0,
-        constraintLoad: 0,
-        creationIntent: false,
-        privateRef: false,
-        reasoningDeep: false,
-        missingRepro: false,
-      }),
-    ).toBe(true);
-    expect(
-      isSingleFactLookup({
-        text: "用一句话说明 `Array.from()` 和展开运算符的区别？",
-        specDensityScore: 4,
-        constraintLoad: 0,
-        creationIntent: false,
-        privateRef: false,
-        reasoningDeep: false,
-        missingRepro: false,
-      }),
-    ).toBe(true);
+    expect(checkLookup("Write a pure function sumRows(xs) -> int", { specDensityScore: 3 })).toBe(false);
+    expect(checkLookup("What does Array.prototype.at(-1) return?")).toBe(true);
+    expect(checkLookup("用一句话说明 `Array.from()` 和展开运算符的区别？", { specDensityScore: 4 })).toBe(true);
   });
 
   it("R10: calibrates interactive setup, positional refs, definite-NP noun2, and elliptical checks against verbose assistant prose", () => {
@@ -603,23 +555,8 @@ describe("R2 core layer0 signals, adaptive chat clarifying protocols, and auto_f
     ];
     expect(priorTurnAwaitsUserPayload(factualChecklistPrior.slice(0, 2))).toBe(false);
     expect(hasRecentInteractiveSetup(factualChecklistPrior)).toBe(false);
-
-    expect(
-      hasRecentInteractiveSetup([
-        { role: "user", text: "Wait for my snippet in my next message and reply with ready." },
-        { role: "assistant", text: "ready" },
-        { role: "user", text: "x = [1, 2]\nx += [3]" },
-        { role: "assistant", text: "It mutates the list in place." },
-      ]),
-    ).toBe(true);
-    expect(
-      hasRecentInteractiveSetup([
-        { role: "user", text: "Ask me two quick setup questions." },
-        { role: "assistant", text: "1. Which database?\n2. Which auth?" },
-        { role: "user", text: "1. Postgres\n2. Token" },
-        { role: "assistant", text: "Postgres / Token" },
-      ]),
-    ).toBe(true);
+    expect(hasRecentInteractiveSetup(SNIPPET_SETUP_EXCHANGES)).toBe(true);
+    expect(hasRecentInteractiveSetup(NUMBERED_QA_SETUP_EXCHANGES)).toBe(true);
 
     const verboseHeadingPrior = [
       { role: "user", text: "For a setup note, give me a heading." },
@@ -630,11 +567,9 @@ describe("R2 core layer0 signals, adaptive chat clarifying protocols, and auto_f
       },
     ];
     // True continuations remain vetoed.
-    expect(detectContinuationCues("Change line 3 to xs = xs + [4]", verboseHeadingPrior).vetoAutoFresh).toBe(true);
-    expect(detectContinuationCues("What if the second line is empty?", verboseHeadingPrior).vetoAutoFresh).toBe(true);
-    expect(detectContinuationCues("The broken heading fails to render.", verboseHeadingPrior).vetoAutoFresh).toBe(true);
-    expect(detectContinuationCues("Using my answers from earlier, format the header.", verboseHeadingPrior).vetoAutoFresh).toBe(true);
-    expect(detectContinuationCues("Give the fix and our example output.", verboseHeadingPrior).vetoAutoFresh).toBe(true);
+    for (const followUp of EXPECTED_CONTINUATION_FOLLOWUPS) {
+      expect(detectContinuationCues(followUp, verboseHeadingPrior).vetoAutoFresh).toBe(true);
+    }
 
     // Standalone English topic shifts are no longer vetoed by verbose assistant prose or generic constructions.
     expect(detectContinuationCues("Return just the exact command to verify a SHA-256 checksum.", verboseHeadingPrior).vetoAutoFresh).toBe(false);
@@ -652,5 +587,19 @@ describe("R2 core layer0 signals, adaptive chat clarifying protocols, and auto_f
     expect(isEllipticalFollowUp("Why did that happen?")).toBe(true);
     expect(isEllipticalFollowUp("Explain why HTTP/2 multiplexes streams.")).toBe(false);
     expect(isEllipticalFollowUp("Why did Python 3 change division?")).toBe(false);
+  });
+
+  it("handles pathological long inputs in linear time without catastrophic backtracking", () => {
+    const start = performance.now();
+    estimateSpecDensity("a/".repeat(25_000));
+    estimateSpecDensity("[".repeat(50_000));
+    estimateSpecDensity("Path(".repeat(10_000));
+    hasConcreteCodeExpression(`\`${"[".repeat(50_000)}\``);
+    isAnalyticalDelivery(`show${" ".repeat(50_000)}x`);
+    estimateReasoningDemand("先".repeat(50_000));
+    estimateReasoningDemand("发生".repeat(25_000));
+    checkLookup(`convert${" ".repeat(50_000)}x`);
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(100);
   });
 });

@@ -665,6 +665,24 @@ function redactJsonSecretValues(text: string): string {
   );
 }
 
+const PLACEHOLDER_VALUE_RE = /^(?:[:$?]|<[^>]+>$|\$\{[^}]+\}$|%\w+%$)/;
+const UPPER_ENV_SECRET_RE =
+  /\b([A-Z][A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSPHRASE)[A-Z0-9_]*)\s*=\s*(['"]?)([^\s'"]{6,})\2/g;
+const QUOTED_SECRET_ASSIGN_RE = /\b([a-z]\w*)\s*=\s*(['"])([^\r\n'"]{6,})\2/gi;
+
+function redactSecretAssignment(
+  match: string,
+  key: string,
+  quote: string,
+  val: string,
+  preserveQuote: boolean,
+): string {
+  if (!SENSITIVE_KEY_NAME_RE.test(key) || PLACEHOLDER_VALUE_RE.test(val)) {
+    return match;
+  }
+  return preserveQuote && quote ? `${key}=${quote}[REDACTED]${quote}` : `${key}=[REDACTED]`;
+}
+
 /** Strips URI credentials, emails, credential-like tokens, JSON secret values, and env assignments before telemetry leaves the host. */
 export function redactSensitiveText(raw: string): string {
   // Run URI credential redaction before stripEmails so dotless and dotted internal hosts stay intact.
@@ -675,14 +693,11 @@ export function redactSensitiveText(raw: string): string {
       /(-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY-----)[\s\S]*?(-----END [A-Z0-9 ]{0,48}PRIVATE KEY-----)/g,
       "$1[REDACTED]$2",
     )
-    .replace(
-      /\b([A-Z][A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSPHRASE)[A-Z0-9_]*)\s*=\s*(['"]?)([^\s'"]{6,})\2/g,
-      (match, key: string, _quote: string, val: string) => {
-        if (/^(?:[:$?]|<[^>]+>$|\$\{[^}]+\}$|%[A-Za-z0-9_]+%$)/.test(val)) {
-          return match;
-        }
-        return `${key}=[REDACTED]`;
-      },
+    .replace(UPPER_ENV_SECRET_RE, (match, key: string, quote: string, val: string) =>
+      redactSecretAssignment(match, key, quote, val, false),
+    )
+    .replace(QUOTED_SECRET_ASSIGN_RE, (match, key: string, quote: string, val: string) =>
+      redactSecretAssignment(match, key, quote, val, true),
     );
 }
 
