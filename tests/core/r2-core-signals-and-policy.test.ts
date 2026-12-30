@@ -277,24 +277,11 @@ describe("R2 core layer0 signals, adaptive chat clarifying protocols, and auto_f
     expect(t2.policy?.effortOverride).toBe("high");
   });
 
-  it("propagates ownEngineJudgeTimeoutMs to ownEngineJudge calls", async () => {
-    const seenTimeouts: number[] = [];
-    const judge = new SessionLifecycleJudgeClient({
-      gatewayBaseUrl: () => null,
-      gatewayToken: () => null,
-      ownEngineJudgeTimeoutMs: 4_500,
-      ownEngineJudge: () => ({
-        lightweight: true,
-        generateText: async (_prompt, opts) => {
-          seenTimeouts.push(opts?.timeoutMs ?? 0);
-          return '{"intentClarity":"clear_actionable","clarityP":0.9,"topicShiftP":0.1,"planConfirmedP":0,"needsIsolatedExecP":0.1,"taskDifficulty":"standard","taskDifficultyP":0.9}';
-        },
-      }),
-    });
-    await judge.decidePreTurn({
+  it("propagates ownEngineJudgeTimeoutMs and falls back on non-positive or non-finite values in pre/post judges", async () => {
+    const preInput = {
       botId: "bot-1",
       threadId: "t-timeout",
-      phase: "direct",
+      phase: "direct" as const,
       message: "Compare trade-offs between two caching strategies for our catalog.",
       recentExchanges: [],
       clarifyingRounds: 0,
@@ -302,8 +289,38 @@ describe("R2 core layer0 signals, adaptive chat clarifying protocols, and auto_f
       hasWorkspaceDiff: false,
       hasIsolatedExecutionActive: false,
       contextUsagePct: 0,
-    });
-    expect(seenTimeouts).toEqual([4_500]);
+    };
+    const postInput = {
+      botId: "bot-1",
+      threadId: "t-timeout",
+      turnsSinceFreshOrCompact: 3,
+      contextUsagePct: 50,
+      recentExchanges: [{ role: "user" as const, text: "Done." }],
+    };
+    for (const [configured, expected] of [
+      [4_500, 4_500],
+      [0, 2_500],
+      [-100, 2_500],
+      [Number.NaN, 2_500],
+      [Number.POSITIVE_INFINITY, 2_500],
+    ] as const) {
+      const seenTimeouts: number[] = [];
+      const judge = new SessionLifecycleJudgeClient({
+        gatewayBaseUrl: () => null,
+        gatewayToken: () => null,
+        ownEngineJudgeTimeoutMs: configured,
+        ownEngineJudge: () => ({
+          lightweight: true,
+          generateText: async (_prompt, opts) => {
+            seenTimeouts.push(opts?.timeoutMs ?? 0);
+            return '{"intentClarity":"clear_actionable","clarityP":0.9,"topicShiftP":0.1,"planConfirmedP":0,"needsIsolatedExecP":0.1,"taskDifficulty":"standard","taskDifficultyP":0.9,"phaseCompletedP":0.8}';
+          },
+        }),
+      });
+      await judge.decidePreTurn(preInput);
+      await judge.decidePostTurnPhaseCompleted(postInput);
+      expect(seenTimeouts).toEqual([expected, expected]);
+    }
   });
 
   it("handles spaced CJK format directives and polite/paraphrased build or bug cues without false positives", () => {
@@ -599,7 +616,15 @@ describe("R2 core layer0 signals, adaptive chat clarifying protocols, and auto_f
     estimateReasoningDemand("先".repeat(50_000));
     estimateReasoningDemand("发生".repeat(25_000));
     checkLookup(`convert${" ".repeat(50_000)}x`);
+    hasCreationOrChangeIntent("make a x ".repeat(10_000));
+    hasCreationOrChangeIntent("make x ".repeat(12_000));
     const elapsedMs = performance.now() - start;
     expect(elapsedMs).toBeLessThan(100);
+  });
+
+  it("R2 P2-4: matches Chinese plain function signature declarations without word-boundary failure", () => {
+    expect(estimateSpecDensity("实现 sumRows(xs)").hasSignatureOrTypes).toBe(true);
+    expect(estimateSpecDensity("编写 parse(input)").hasSignatureOrTypes).toBe(true);
+    expect(estimateSpecDensity("写出 merge(a, b)").hasSignatureOrTypes).toBe(true);
   });
 });

@@ -473,7 +473,7 @@ function hasAckWithLeads(normLower: string, leads: readonly string[], words: rea
       const beforeOk = !isWordCharAt(normLower, idx - 1);
       const spaceIdx = idx + lLen;
       if (beforeOk && normLower[spaceIdx] === " ") {
-        if (matchesAckTail(normLower.slice(spaceIdx + 1), words)) return true;
+        if (matchesAckTail(normLower.slice(spaceIdx + 1, spaceIdx + 24), words)) return true;
       }
       from = idx + 1;
     }
@@ -929,10 +929,12 @@ function hasDefinitePriorNoun(stripped: string, recentExchanges?: readonly Brief
   let match: RegExpExecArray | null;
   while ((match = EN_DEF_NP_RE.exec(stripped)) !== null) {
     const rawNoun1 = match[1] ?? "";
-    const afterFull = stripped.slice(match.index + match[0].length);
-    const afterNoun1 = rawNoun1
-      ? stripped.slice(match.index + match[0].indexOf(rawNoun1, 3) + rawNoun1.length)
-      : "";
+    const afterFullPos = match.index + match[0].length;
+    const afterFull = stripped.slice(afterFullPos, afterFullPos + 48);
+    const afterNoun1Pos = rawNoun1
+      ? match.index + match[0].indexOf(rawNoun1, 3) + rawNoun1.length
+      : -1;
+    const afterNoun1 = afterNoun1Pos >= 0 ? stripped.slice(afterNoun1Pos, afterNoun1Pos + 48) : "";
     if (
       matchesDefiniteNoun1(rawNoun1.toLowerCase(), afterNoun1, priorStems) ||
       matchesDefiniteNoun2(match[2]?.toLowerCase() ?? "", afterFull, priorUserStems)
@@ -974,8 +976,13 @@ export function detectContinuationCues(
 }
 
 const SPEC_SIGNATURE_RE = /\b[A-Za-z_]\w*\s*\([^()\n]{0,80}\)\s*(?:->|[:{])/;
-const SPEC_PLAIN_FN_RE =
-  /\b(?:implement|write|create|build|define|function|实现|编写|写出)\s+`?[a-z_]\w*\s*\([^()\n]{1,80}\)`?/i;
+const SPEC_PLAIN_FN_EN_RE =
+  /\b(?:implement|write|create|build|define|function)\s+`?[a-z_]\w*\s*\([^()\n]{1,80}\)`?/i;
+const SPEC_PLAIN_FN_ZH_RE = /(?:实现|编写|写出)\s+`?[a-z_]\w*\s*\([^()\n]{1,80}\)`?/i;
+
+function hasSpecPlainFn(text: string): boolean {
+  return SPEC_PLAIN_FN_EN_RE.test(text) || SPEC_PLAIN_FN_ZH_RE.test(text);
+}
 const SPEC_BARE_EXTS = new Set([
   "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rs",
   "java", "sql", "json", "yaml", "yml", "css", "html", "sh", "toml",
@@ -1092,7 +1099,7 @@ function hasBracketMethodCall(lowerText: string): boolean {
     if (open === -1) return false;
     const close = lowerText.indexOf("]", open + 1);
     if (close === -1) return false;
-    if (close > open + 1 && SPEC_METHOD_CALL_PREFIX_RE.test(lowerText.slice(close + 1))) {
+    if (close > open + 1 && SPEC_METHOD_CALL_PREFIX_RE.test(lowerText.slice(close + 1, close + 65))) {
       return true;
     }
     from = close + 1;
@@ -1117,7 +1124,7 @@ export function estimateSpecDensity(text: string): {
   const hasInlineOrFencedCode = CODE_FENCE_RE.test(text) || INLINE_CODE_RE.test(text);
   CODE_FENCE_RE.lastIndex = 0;
   INLINE_CODE_RE.lastIndex = 0;
-  const hasSignatureOrTypes = SPEC_SIGNATURE_RE.test(text) || SPEC_PLAIN_FN_RE.test(text);
+  const hasSignatureOrTypes = SPEC_SIGNATURE_RE.test(text) || hasSpecPlainFn(text);
   const hasErrorOrTrace = SPEC_ERROR_RE.test(text);
   const hasExplicitFormat = hasSpecFormat(text);
   const hasConcreteExampleOrTest = hasSpecExample(text);
@@ -1238,7 +1245,7 @@ const EN_CREATION_MAKE_NOUNS = new Set([
 ]);
 
 function hasMakeVerbTarget(rest: string): boolean {
-  const words = rest.split(" ");
+  const words = rest.slice(0, 64).split(" ", 4);
   const w0 = trimNonWord(words[0] ?? "");
   const w1 = trimNonWord(words[1] ?? "");
   if (EN_CREATION_MAKE_VERBS.has(w0) || (EN_CREATION_OBJ_WORDS.has(w0) && EN_CREATION_MAKE_VERBS.has(w1))) {
@@ -1253,8 +1260,9 @@ function hasMakeNounTarget(normLower: string): boolean {
   EN_CREATION_MAKE_LEAD_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = EN_CREATION_MAKE_LEAD_RE.exec(normLower)) !== null) {
-    const rest = normLower.slice(match.index + match[0].length);
-    const words = rest.startsWith("new ") ? rest.slice(4).split(" ") : rest.split(" ");
+    const start = match.index + match[0].length;
+    const rest = normLower.slice(start, start + 64);
+    const words = (rest.startsWith("new ") ? rest.slice(4) : rest).split(" ", 3);
     const w0 = trimNonWord(words[0] ?? "");
     const w1 = trimNonWord(words[1] ?? "");
     if (EN_CREATION_MAKE_NOUNS.has(w0) || (w0 === "production" && w1 === "ready")) {
@@ -1278,7 +1286,8 @@ function hasEnCreationComposite(normLower: string): boolean {
   const makeRe = /\bmake\s+/gi;
   let match: RegExpExecArray | null;
   while ((match = makeRe.exec(normLower)) !== null) {
-    if (hasMakeVerbTarget(normLower.slice(match.index + match[0].length))) return true;
+    const start = match.index + match[0].length;
+    if (hasMakeVerbTarget(normLower.slice(start, start + 64))) return true;
   }
   return hasMakeNounTarget(normLower);
 }
@@ -1466,7 +1475,8 @@ function hasZhPkgTeamUse(text: string): boolean {
     re.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = re.exec(text)) !== null) {
-      if (ZH_PKG_TEAM_ACTION_RE.test(text.slice(match.index + match[0].length))) {
+      const afterPos = match.index + match[0].length;
+      if (ZH_PKG_TEAM_ACTION_RE.test(text.slice(afterPos, afterPos + 8))) {
         re.lastIndex = 0;
         return true;
       }
@@ -1546,7 +1556,8 @@ const EN_PRIVATE_OWNER_NOUN_SET = new Set<string>(EN_PRIVATE_OWNER_NOUNS);
 
 function isOwnedPrivateNounAt(normLower: string, idx: number, ownerLen: number): boolean {
   if (isWordCharAt(normLower, idx - 1)) return false;
-  const match = /^([a-z]+)/.exec(normLower.slice(idx + ownerLen + 1));
+  const start = idx + ownerLen + 1;
+  const match = /^([a-z]+)/.exec(normLower.slice(start, start + 24));
   if (!match) return false;
   const word = match[1];
   const singular = word.endsWith("s") ? word.slice(0, -1) : word;
@@ -2100,7 +2111,7 @@ function hasLookupExclusion(trimmed: string): boolean {
     hasBroadDeliverableCue(trimmed) ||
     SPEC_ERROR_RE.test(trimmed) ||
     SPEC_SIGNATURE_RE.test(trimmed) ||
-    SPEC_PLAIN_FN_RE.test(trimmed)
+    hasSpecPlainFn(trimmed)
   );
 }
 

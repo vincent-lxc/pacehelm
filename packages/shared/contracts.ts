@@ -665,9 +665,23 @@ function redactJsonSecretValues(text: string): string {
   );
 }
 
-const PLACEHOLDER_VALUE_RE = /^(?:[:$?]|<[^>]+>$|\$\{[^}]+\}$|%\w+%$)/;
-const UPPER_ENV_SECRET_RE =
-  /\b([A-Z][A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSPHRASE)[A-Z0-9_]*)\s*=\s*(['"]?)([^\s'"]{6,})\2/g;
+const PLACEHOLDER_VALUE_PATTERNS: readonly RegExp[] = [
+  /^:[a-z_][a-z0-9_]*$/,
+  /^\$[A-Z_][A-Z0-9_]*$/,
+  /^\?\d*$/,
+  /^<[^>]+>$/,
+  /^\$\{[^}]+\}$/,
+  /^%\w+%$/,
+];
+
+function isPlaceholderValue(val: string): boolean {
+  for (const re of PLACEHOLDER_VALUE_PATTERNS) {
+    if (re.test(val)) return true;
+  }
+  return false;
+}
+
+const UPPER_ENV_SECRET_RE = /\b([A-Z][A-Z0-9_]*)\s*=\s*(['"]?)([^\s'"]{6,})\2/g;
 const QUOTED_SECRET_ASSIGN_RE = /\b([a-z]\w*)\s*=\s*(['"])([^\r\n'"]{6,})\2/gi;
 
 function redactSecretAssignment(
@@ -677,7 +691,7 @@ function redactSecretAssignment(
   val: string,
   preserveQuote: boolean,
 ): string {
-  if (!SENSITIVE_KEY_NAME_RE.test(key) || PLACEHOLDER_VALUE_RE.test(val)) {
+  if (!SENSITIVE_KEY_NAME_RE.test(key) || isPlaceholderValue(val)) {
     return match;
   }
   return preserveQuote && quote ? `${key}=${quote}[REDACTED]${quote}` : `${key}=[REDACTED]`;

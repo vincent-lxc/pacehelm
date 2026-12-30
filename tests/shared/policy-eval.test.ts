@@ -585,6 +585,49 @@ describe("shared contracts and dual-axis policy evaluation", () => {
     expect(redactSensitiveText('api_key="real_secret_value_123"')).toBe('api_key="[REDACTED]"');
     expect(redactSensitiveText("password='MyS3cr3tPass'")).toBe("password='[REDACTED]'");
 
+    // R2 P1-1: prefix-less uppercase env secret keys must still redact; non-sensitive keys stay intact.
+    for (const key of [
+      "API_KEY",
+      "SECRET_KEY",
+      "SECRET",
+      "TOKEN",
+      "PASSWORD",
+      "PASSPHRASE",
+      "API_KEY_PROD",
+    ]) {
+      expect(redactSensitiveText(`${key}=real_secret_999`)).toBe(`${key}=[REDACTED]`);
+    }
+    expect(redactSensitiveText("NODE_ENV=production")).toBe("NODE_ENV=production");
+
+    // R2 P1-3: linear-time behavior on long repeated key prefixes without '='.
+    const redosInput = `A_${"API_KEY_".repeat(12_000)}`;
+    const t0 = performance.now();
+    expect(redactSensitiveText(redosInput)).toBe(redosInput);
+    expect(performance.now() - t0).toBeLessThan(100);
+
+    // R2 P2-1: strict placeholder matching redacts real secret values starting with $, :, ?.
+    expect(redactSensitiveText("PASSWORD=$uperS3cr3t!")).toBe("PASSWORD=[REDACTED]");
+    expect(redactSensitiveText("OPENAI_PASSWORD=$uperS3cr3t!")).toBe("OPENAI_PASSWORD=[REDACTED]");
+    expect(redactSensitiveText('password="$2b$10$abcdefghijklmnop"')).toBe('password="[REDACTED]"');
+    expect(redactSensitiveText("OPENAI_API_KEY=:realSecret999")).toBe("OPENAI_API_KEY=[REDACTED]");
+    expect(redactSensitiveText("API_KEY=?realSecret999")).toBe("API_KEY=[REDACTED]");
+    for (const kept of [
+      "API_TOKEN=:token",
+      "API_TOKEN=$MY_SECRET",
+      "API_TOKEN=?1",
+      "API_TOKEN=<placeholder>",
+      "API_TOKEN=${MY_SECRET}",
+      "API_TOKEN=%MY_SECRET%",
+    ]) {
+      expect(redactSensitiveText(kept)).toBe(kept);
+    }
+
+    // R2 P2-2: modelVendor must not leak dotted `:tag` segments into namespace vendor detection.
+    expect(modelVendor("deepseek/chat:distill.qwen.v2.fp8")).toBe("deepseek");
+    expect(modelVendor("ollama/chat:distill.qwen.v2.fp8")).toBeNull();
+    expect(modelVendor("x:a.openai.bc")).toBeNull();
+    expect(modelVendor("us.anthropic.custom-model:v1.openai")).toBe("anthropic");
+
     const taggedDownroute = evalPolicy({
       scope: "fresh_turn",
       difficulty: "trivial",

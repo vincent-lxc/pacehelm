@@ -188,11 +188,12 @@ function matchVendorToken(token: string): string | null {
 export function modelVendor(id: string): string | null {
   const norm = normalizeModelId(id);
   if (!norm) return null;
-  const core = stripModelTag(stripModelNamespace(norm));
+  const strippedNs = stripModelNamespace(norm);
+  const core = stripModelTag(strippedNs);
   const direct = matchVendorToken(core);
   if (direct) return direct;
-  if (core !== norm) {
-    const prefix = norm.slice(0, norm.length - core.length);
+  if (strippedNs !== norm) {
+    const prefix = norm.slice(0, norm.length - strippedNs.length);
     const segments = prefix.split(/[/.]+/).filter(Boolean);
     for (let i = segments.length - 1; i >= 0; i -= 1) {
       const segVendor = matchVendorToken(segments[i]!);
