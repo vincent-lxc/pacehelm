@@ -479,7 +479,7 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
     expect(artifactCheck?.status).toBe("warn");
     expect(artifactCheck?.detail).toContain("notes-draft.md");
 
-    // Oversized non-git workspace hitting scan budget marks artifact check skipped instead of failing.
+    // Oversized non-git workspace hitting scan budget fails closed with incomplete evidence state.
     const bigNonGit = makeWorkspace();
     for (let i = 0; i < 8; i += 1) {
       writeFileSync(join(bigNonGit, `file-${i}.txt`), `content-${i}`);
@@ -495,8 +495,9 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
       requireDiff: true,
       scanOptions: { maxFiles: 4 },
     });
-    expect(bigL1.passed).toBe(true);
-    expect(bigL1.checks.find((c) => c.id === "artifact")?.status).toBe("skipped");
+    expect(bigL1.passed).toBe(false);
+    expect(bigL1.evidenceState).toBe("incomplete");
+    expect(bigL1.checks.find((c) => c.id === "artifact")?.status).toBe("fail");
     expect(bigL1.checks.find((c) => c.id === "artifact")?.detail).toContain("exceeded");
   });
 
@@ -665,7 +666,9 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
       userRequirements: [],
       requireDiff: false,
     });
-    expect(l1.passed).toBe(true);
+    expect(l1.passed).toBe(false);
+    expect(l1.checks.find((c) => c.id === "html_assets")?.status).toBe("fail");
+    expect(l1.checks.find((c) => c.id === "html_assets")?.detail).toContain("Disallowed/escaping");
   });
 
   it("discovers git executable from PATH ahead of fallback locations (D10)", () => {
@@ -803,15 +806,13 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
       "No created or modified files",
     );
 
-    // 2. External absolute path modified after startedAtMs passes; untouched older external file fails.
+    // 2. Unauthorized external paths are never credited; authorized external paths require pre-run fingerprints.
     const outerDir = makeWorkspace();
     const oldExternal = join(outerDir, "stale-external.md");
     writeFileSync(oldExternal, "# old\n");
-    const futureStartMs = Date.now() + 5_000;
     const staleExternalCheck = await runL1DeterministicChecks({
       cwd: wsDir,
       beforeBaseline: baseline,
-      startedAtMs: futureStartMs,
       replyText: `Referenced \`${oldExternal}\` without changing it.`,
       tier: "checkpoint",
       acceptanceCriteria: [],
@@ -821,20 +822,34 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
     expect(staleExternalCheck.passed).toBe(false);
 
     const freshExternal = join(outerDir, "fresh-external.md");
-    const beforeFreshMs = Date.now();
+    const preFreshFps = captureExternalFileFingerprints([freshExternal]);
+    expect(preFreshFps[freshExternal]?.status).toBe("missing");
     writeFileSync(freshExternal, "# freshly updated\n");
-    const freshExternalCheck = await runL1DeterministicChecks({
+
+    const unauthFreshCheck = await runL1DeterministicChecks({
       cwd: wsDir,
       beforeBaseline: baseline,
-      startedAtMs: beforeFreshMs,
       replyText: `Updated \`${freshExternal}\` with new metrics.`,
       tier: "checkpoint",
       acceptanceCriteria: [],
       userRequirements: ["Update external doc"],
       requireDiff: true,
     });
-    expect(freshExternalCheck.passed).toBe(true);
-    expect(freshExternalCheck.changedFiles).toContain(freshExternal);
+    expect(unauthFreshCheck.passed).toBe(false);
+
+    const authFreshCheck = await runL1DeterministicChecks({
+      cwd: wsDir,
+      beforeBaseline: baseline,
+      authorizedExternalPaths: [freshExternal],
+      beforeExternalFingerprints: preFreshFps,
+      replyText: `Updated \`${freshExternal}\` with new metrics.`,
+      tier: "checkpoint",
+      acceptanceCriteria: [],
+      userRequirements: ["Update external doc"],
+      requireDiff: true,
+    });
+    expect(authFreshCheck.passed).toBe(true);
+    expect(authFreshCheck.changedFiles).toContain(freshExternal);
 
     // 3. Hop incremental diff rejects Hop 1 zero-edit on top of Hop 0 dirty workspace.
     writeFileSync(join(wsDir, "hop0-partial.md"), "partial hop0 draft\n");
@@ -865,8 +880,9 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
     });
     expect(hop1Edited.passed).toBe(true);
 
-    // 4. Hop 1 external absolute path unchanged within < 1s MUST FAIL incremental check; edited external file passes.
+    // 4. Hop 1 authorized external absolute path unchanged MUST FAIL incremental check; edited content passes.
     const hopExternalFile = join(outerDir, "hop-external.md");
+    const preHop0ExtFps = captureExternalFileFingerprints([hopExternalFile]);
     writeFileSync(hopExternalFile, "# hop0 external write\n");
     const hopStartAt = Date.now();
     const hop1ExtFps = captureExternalFileFingerprints([hopExternalFile]);
@@ -874,6 +890,8 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
       cwd: wsDir,
       beforeBaseline: baseline,
       hopStartBaseline: captureWorkspaceBaseline(wsDir),
+      authorizedExternalPaths: [hopExternalFile],
+      beforeExternalFingerprints: preHop0ExtFps,
       hopStartExternalFingerprints: hop1ExtFps,
       startedAtMs: hopStartAt - 200,
       hopStartedAtMs: hopStartAt,
@@ -885,11 +903,13 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
     });
     expect(hop1ExternalNoEdit.passed).toBe(false);
 
-    // Without fingerprint map either, strictMtime rejects Hop 0 file written before hopStartedAtMs (no -1_000ms bypass).
+    // Without hop fingerprint map, authorized external path cannot bypass incremental check via mtime.
     const hop1ExternalNoFpBypass = await runL1DeterministicChecks({
       cwd: wsDir,
       beforeBaseline: baseline,
       hopStartBaseline: captureWorkspaceBaseline(wsDir),
+      authorizedExternalPaths: [hopExternalFile],
+      beforeExternalFingerprints: preHop0ExtFps,
       startedAtMs: hopStartAt - 200,
       hopStartedAtMs: hopStartAt + 50,
       replyText: `Checked \`${hopExternalFile}\` without editing.`,
@@ -900,12 +920,14 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
     });
     expect(hop1ExternalNoFpBypass.passed).toBe(false);
 
-    // Actual content mutation on the external file passes Hop 1 incremental check.
+    // Actual content mutation on the authorized external file passes Hop 1 incremental check.
     writeFileSync(hopExternalFile, "# hop1 real edit\n");
     const hop1ExternalEdited = await runL1DeterministicChecks({
       cwd: wsDir,
       beforeBaseline: baseline,
       hopStartBaseline: captureWorkspaceBaseline(wsDir),
+      authorizedExternalPaths: [hopExternalFile],
+      beforeExternalFingerprints: preHop0ExtFps,
       hopStartExternalFingerprints: hop1ExtFps,
       startedAtMs: hopStartAt - 200,
       hopStartedAtMs: hopStartAt,

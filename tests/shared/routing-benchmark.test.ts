@@ -1,5 +1,11 @@
 import { expect, it } from "vitest";
-import { benchmarkRouting, replayQuota } from "../../packages/shared/routing-benchmark.ts";
+import {
+  benchmarkRouting,
+  computeBootstrapCi95,
+  computeCi95HalfWidth,
+  estimatePassAtK,
+  replayQuota,
+} from "../../packages/shared/routing-benchmark.ts";
 
 const a = { dataset: "a", correct: [true, false], selected: 0 };
 const b = { dataset: "b", correct: [false, true], selected: 1 };
@@ -365,4 +371,130 @@ it("keeps headroom cost-penalty ranking IIA-invariant when a pricey third pool e
 
   expect(() => replayQuota(0, windows, [], "headroom", { referenceMaxCost: 0 })).toThrow(RangeError);
   expect(() => replayQuota(0, windows, [], "headroom", { referenceMaxCost: -5 })).toThrow(RangeError);
+});
+
+it("computes unbiased pass@k, Student-t CI95, and deterministic bootstrap CI95 helpers", () => {
+  expect(estimatePassAtK(10, 0, 3)).toBe(0);
+  expect(estimatePassAtK(5, 4, 2)).toBe(1);
+  expect(estimatePassAtK(10, 3, 1)).toBeCloseTo(0.3, 10);
+  expect(estimatePassAtK(4, 2, 2)).toBeCloseTo(5 / 6, 10);
+  for (const [n, c, k] of [
+    [0, 0, 1],
+    [5, 6, 1],
+    [5, 2, 6],
+    [5, 2, 0],
+    [5.5, 2, 1],
+  ] as ReadonlyArray<readonly [number, number, number]>) {
+    expect(() => estimatePassAtK(n, c, k)).toThrow(RangeError);
+  }
+
+  expect(computeCi95HalfWidth([1])).toBeNull();
+  expect(computeCi95HalfWidth([0.5, 0.5, 0.5])).toBe(0);
+  expect(computeCi95HalfWidth([0, 1])).toBeCloseTo(12.706204736432095 * 0.5, 8);
+  expect(computeCi95HalfWidth([0, 1], { df: 40 })).toBeCloseTo(1.959963984540054 * 0.5, 8);
+  expect(() => computeCi95HalfWidth([NaN, 1])).toThrow(RangeError);
+  expect(() => computeCi95HalfWidth([0, 1], { df: 0 })).toThrow(RangeError);
+
+  expect(computeBootstrapCi95([1])).toBeNull();
+  const ci1 = computeBootstrapCi95([0, 0.5, 1, 1], { resamples: 500, seed: 42 });
+  const ci2 = computeBootstrapCi95([0, 0.5, 1, 1], { resamples: 500, seed: 42 });
+  expect(ci1).toEqual(ci2);
+  expect(ci1!.low).toBeLessThanOrEqual(ci1!.high);
+  expect(() => computeBootstrapCi95([1, 2], { resamples: 10 })).toThrow(RangeError);
+});
+
+it("aligns taskWeightedAvgAcc with Welch-Satterthwaite stratified CI and guards R10 pass@k misuse", () => {
+  // Unbalanced trials per task inside d1 + balanced d2 (task-weighted != row-weighted avgAcc).
+  const trials = [
+    { dataset: "d1", taskId: "t1", correct: [true, true], selected: 0 },
+    { dataset: "d1", taskId: "t1", correct: [false, true], selected: 0 },
+    { dataset: "d1", taskId: "t1", correct: [false, true], selected: 0 },
+    { dataset: "d1", taskId: "t2", correct: [true, true], selected: 0 },
+    { dataset: "d2", taskId: "u1", correct: [true, false], selected: 0 },
+    { dataset: "d2", taskId: "u2", correct: [false, true], selected: 0 },
+  ];
+  const report = benchmarkRouting(trials, {
+    passAtKValues: [1, 2, 3],
+    bootstrap: { resamples: 400, seed: 20261231 },
+  });
+  expect(report.avgAcc).toBeCloseTo(0.5, 8);
+  expect(report.taskWeightedAvgAcc).toBeCloseTo(7 / 12, 8);
+  expect(report.accuracyCi95HalfWidth).not.toBeNull();
+  expect(report.accuracyCi95HalfWidth!).toBeGreaterThan(0);
+  expect(report.accuracyBootstrapCi95).not.toBeNull();
+  expect(report.passAtK?.["1"]).toBeCloseTo(7 / 12, 8);
+  expect(report.passAtK?.["2"]).toBeCloseTo(2 / 3, 8);
+  expect(report.passAtK?.["3"]).toBeCloseTo(1, 8);
+  expect(report.passAtKCoverage?.["2"]).toEqual({ eligibleTasks: 1, totalTasks: 4, coverageRate: 0.25 });
+  expect(report.passAtKCoverage?.["3"]).toEqual({ eligibleTasks: 1, totalTasks: 4, coverageRate: 0.25 });
+
+  // Single trial per task (R10 anti-misuse) or absent taskId MUST return passAtK: null.
+  const singleTrial = benchmarkRouting([
+    { dataset: "r10", taskId: "q1", correct: [true, false], selected: 0 },
+    { dataset: "r10", taskId: "q2", correct: [false, true], selected: 1 },
+  ]);
+  expect(singleTrial.passAtK).toBeNull();
+  expect(singleTrial.passAtKCoverage).toBeNull();
+  expect(benchmarkRouting([a, b]).passAtK).toBeNull();
+  expect(benchmarkRouting([a, b]).accuracyCi95HalfWidth).toBeNull();
+  expect(benchmarkRouting([a, a, b, b]).accuracyCi95HalfWidth).toBe(0);
+});
+
+it("aggregates token cache hit rate by ratio of sums, preserves missing cache as null, and defends dynamic keys", () => {
+  const withCache = benchmarkRouting([
+    {
+      dataset: "__proto__",
+      difficulty: "constructor",
+      correct: [true, false],
+      selected: 0,
+      inputTokens: [100, 100],
+      cachedInputTokens: [90, 10],
+      cacheWriteInputTokens: [5, 0],
+      outputTokens: [20, 20],
+    },
+    {
+      dataset: "__proto__",
+      difficulty: "constructor",
+      correct: [true, true],
+      selected: 0,
+      inputTokens: [900, 100],
+      cachedInputTokens: [90, 90],
+      cacheWriteInputTokens: [0, 0],
+      outputTokens: [40, 20],
+    },
+  ]);
+  expect(Object.getPrototypeOf(withCache.byDataset)).toBeNull();
+  expect(Object.getPrototypeOf(withCache.byDifficulty)).toBeNull();
+  expect(withCache.cacheHitRate).toBeCloseTo(180 / 1000, 8);
+  expect(withCache.singleCacheHitRate?.[0]).toBeCloseTo(180 / 1000, 8);
+  expect(withCache.singleCacheHitRate?.[1]).toBeCloseTo(100 / 200, 8);
+  expect(withCache.avgUncachedInputTokens).toBeCloseTo((5 + 810) / 2, 8);
+
+  const withoutCache = benchmarkRouting([
+    { dataset: "d1", correct: [true, false], selected: 0, inputTokens: [100, 200] },
+  ]);
+  expect(withoutCache.avgInputTokens).toBe(100);
+  expect(withoutCache.cacheHitRate).toBeNull();
+  expect(withoutCache.singleCacheHitRate).toBeNull();
+
+  expect(() =>
+    benchmarkRouting([{ dataset: "d1", correct: [true, false], selected: 0, cachedInputTokens: [10, 0] }]),
+  ).toThrow(RangeError);
+  expect(() =>
+    benchmarkRouting([
+      {
+        dataset: "d1",
+        correct: [true, false],
+        selected: 0,
+        inputTokens: [100, 100],
+        cachedInputTokens: [80, 0],
+        cacheWriteInputTokens: [30, 0],
+      },
+    ]),
+  ).toThrow(RangeError);
+  const sparse: number[] = [10];
+  sparse.length = 2;
+  expect(() =>
+    benchmarkRouting([{ dataset: "d1", correct: [true, false], selected: 0, inputTokens: sparse }]),
+  ).toThrow(RangeError);
 });

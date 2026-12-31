@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   DEFAULT_LIFECYCLE_THRESHOLDS,
   redactSensitiveText,
@@ -65,10 +66,10 @@ import {
   captureWorkspaceBaselineAsync,
   detectWorkerAwaitingUserInput,
   detectWorkspaceProjectState,
-  extractExternalClaimedFilePaths,
   runL1DeterministicChecks,
   runVerificationPipeline,
   type ExternalFileFingerprint,
+  type GitTrustMode,
   type WorkspaceBaseline,
 } from "./verification-engine.ts";
 
@@ -118,6 +119,8 @@ export interface LifecycleEngineDeps {
   hasWorkspaceDiff: (botId: string, threadId: string) => boolean;
   getWorkspaceDir?: (botId: string, threadId: string) => string | undefined;
   workspaceMode?: WorkspaceInteractionMode;
+  gitTrustMode?: GitTrustMode;
+  getAuthorizedExternalPaths?: (botId: string, threadId: string) => readonly string[] | undefined;
   isThreadBusy?: (botId: string, threadId: string) => boolean;
   isWorkerAlive?: (botId: string, workerThreadId: string) => boolean;
   hasWorkerTask?: (botId: string, workerThreadId: string) => boolean;
@@ -436,7 +439,10 @@ export class SessionLifecycleEngine {
   private readonly preRunBaselines = new Map<string, WorkspaceBaseline>();
   private readonly preRunExternalFingerprints = new Map<string, Record<string, ExternalFileFingerprint>>();
   private readonly hopStartBaselines = new Map<string, WorkspaceBaseline>();
+  private readonly hopBaselineStatuses = new Map<string, "ok" | "unavailable">();
   private readonly hopStartExternalFingerprints = new Map<string, Record<string, ExternalFileFingerprint>>();
+  private readonly workerAuthorizedExternalPaths = new Map<string, readonly string[]>();
+  private readonly trackedWorkers = new Set<string>();
   private readonly hopStartedAtMs = new Map<string, number>();
   private readonly workerLastExecution = new Map<string, ExecutionTraceSummary>();
   private readonly awaitingExternalWorkers = new Set<string>();
@@ -895,7 +901,7 @@ export class SessionLifecycleEngine {
       return;
     }
     if (!resolvedCwd) return;
-    const capturePromise = captureWorkspaceBaselineAsync(resolvedCwd)
+    const capturePromise = captureWorkspaceBaselineAsync(resolvedCwd, { gitTrustMode: this.deps.gitTrustMode })
       .then((baseline) => {
         if (this.pendingBaselineCaptures.get(workerThreadId) === capturePromise) {
           this.preRunBaselines.set(workerThreadId, baseline);
@@ -943,10 +949,12 @@ export class SessionLifecycleEngine {
       this.deps.getWorkspaceDir?.(botId, workerThreadId) ??
       params.initialCwd ??
       this.deps.getWorkspaceDir?.(botId, threadId);
+    this.trackedWorkers.add(workerThreadId);
     this.scheduleWorkerBaselineCapture(workerThreadId, resolvedCwd, params.initialCwd, params.initialBaseline);
-    const externalMentioned = extractExternalClaimedFilePaths(`${text}\n${brief}`, resolvedCwd);
-    if (externalMentioned.length > 0) {
-      const fps = captureExternalFileFingerprints(externalMentioned);
+    const authorizedExternal = this.resolveAuthorizedExternalPaths(botId, workerThreadId, threadId, resolvedCwd);
+    if (authorizedExternal.length > 0) {
+      this.workerAuthorizedExternalPaths.set(workerThreadId, authorizedExternal);
+      const fps = captureExternalFileFingerprints(authorizedExternal);
       if (Object.keys(fps).length > 0) {
         this.preRunExternalFingerprints.set(workerThreadId, fps);
       }
@@ -1007,11 +1015,39 @@ export class SessionLifecycleEngine {
     this.emitState(threadId);
   }
 
+  private resolveAuthorizedExternalPaths(
+    botId: string,
+    workerThreadId: string,
+    mainThreadId: string,
+    cwd: string | undefined,
+  ): string[] {
+    const raw =
+      this.workerAuthorizedExternalPaths.get(workerThreadId) ??
+      this.deps.getAuthorizedExternalPaths?.(botId, workerThreadId) ??
+      this.deps.getAuthorizedExternalPaths?.(botId, mainThreadId) ??
+      [];
+    const root = cwd ? path.resolve(cwd) : null;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const candidate of raw) {
+      if (!candidate || !path.isAbsolute(candidate)) continue;
+      const abs = path.resolve(candidate);
+      if (root && (abs === root || abs.startsWith(`${root}${path.sep}`))) continue;
+      if (seen.has(abs)) continue;
+      seen.add(abs);
+      out.push(abs);
+    }
+    return out;
+  }
+
   private clearWorkerBaselineState(workerThreadId: string): void {
     this.preRunBaselines.delete(workerThreadId);
     this.preRunExternalFingerprints.delete(workerThreadId);
     this.hopStartBaselines.delete(workerThreadId);
+    this.hopBaselineStatuses.delete(workerThreadId);
     this.hopStartExternalFingerprints.delete(workerThreadId);
+    this.workerAuthorizedExternalPaths.delete(workerThreadId);
+    this.trackedWorkers.delete(workerThreadId);
     this.hopStartedAtMs.delete(workerThreadId);
     this.workerLastExecution.delete(workerThreadId);
     this.awaitingExternalWorkers.delete(workerThreadId);
@@ -1147,7 +1183,9 @@ export class SessionLifecycleEngine {
     });
     const decision = this.makeDecision({ now, judged, action: "spawn_isolated", policy, verificationTier });
     const initialCwd = resolvedWs.cwd;
-    const initialBaseline = initialCwd ? await captureWorkspaceBaselineAsync(initialCwd) : undefined;
+    const initialBaseline = initialCwd
+      ? await captureWorkspaceBaselineAsync(initialCwd, { gitTrustMode: this.deps.gitTrustMode })
+      : undefined;
     let registeredWorkerId: string | null = null;
     let resolvedPolicy = policy;
     const cardBase = {
@@ -1413,6 +1451,7 @@ export class SessionLifecycleEngine {
     await this.pendingBaselineCaptures.get(workerThreadId);
 
     this.activeVerifyingThreads.add(mainThreadId);
+    const authorizedExternalPaths = this.resolveAuthorizedExternalPaths(botId, workerThreadId, mainThreadId, cwd);
     let report: VerificationReport;
     try {
       report = await runVerificationPipeline({
@@ -1424,8 +1463,11 @@ export class SessionLifecycleEngine {
         cwd,
         beforeBaseline: this.preRunBaselines.get(workerThreadId),
         hopStartBaseline: this.hopStartBaselines.get(workerThreadId),
+        hopBaselineStatus: this.hopBaselineStatuses.get(workerThreadId),
         beforeExternalFingerprints: this.preRunExternalFingerprints.get(workerThreadId),
         hopStartExternalFingerprints: this.hopStartExternalFingerprints.get(workerThreadId),
+        authorizedExternalPaths: authorizedExternalPaths.length > 0 ? authorizedExternalPaths : undefined,
+        gitTrustMode: this.deps.gitTrustMode,
         startedAtMs: card.startedAt,
         hopStartedAtMs: this.hopStartedAtMs.get(workerThreadId),
         replyText: summaryText,
@@ -1718,8 +1760,10 @@ export class SessionLifecycleEngine {
     cleanNewWorkerId: string;
     originalBaseline?: WorkspaceBaseline;
     hopBaseline?: WorkspaceBaseline;
+    hopBaselineStatus?: "ok" | "unavailable";
     originalExternalFingerprints?: Record<string, ExternalFileFingerprint>;
     hopExternalFingerprints?: Record<string, ExternalFileFingerprint>;
+    authorizedExternalPaths?: readonly string[];
     preCascadeCard: IsolatedTaskCardState;
     escalation: CascadeEscalationPolicyResult;
     workerInstanceId?: string;
@@ -1734,8 +1778,10 @@ export class SessionLifecycleEngine {
       cleanNewWorkerId,
       originalBaseline,
       hopBaseline,
+      hopBaselineStatus,
       originalExternalFingerprints,
       hopExternalFingerprints,
+      authorizedExternalPaths,
       preCascadeCard,
       escalation,
       workerInstanceId,
@@ -1744,6 +1790,7 @@ export class SessionLifecycleEngine {
       cascadeDecision,
       cascadeNow,
     } = params;
+    this.trackedWorkers.add(cleanNewWorkerId);
     if (originalBaseline) {
       this.preRunBaselines.set(cleanNewWorkerId, originalBaseline);
     }
@@ -1753,8 +1800,14 @@ export class SessionLifecycleEngine {
     if (hopBaseline) {
       this.hopStartBaselines.set(cleanNewWorkerId, hopBaseline);
     }
+    if (hopBaselineStatus) {
+      this.hopBaselineStatuses.set(cleanNewWorkerId, hopBaselineStatus);
+    }
     if (hopExternalFingerprints && Object.keys(hopExternalFingerprints).length > 0) {
       this.hopStartExternalFingerprints.set(cleanNewWorkerId, hopExternalFingerprints);
+    }
+    if (authorizedExternalPaths && authorizedExternalPaths.length > 0) {
+      this.workerAuthorizedExternalPaths.set(cleanNewWorkerId, authorizedExternalPaths);
     }
     this.hopStartedAtMs.set(cleanNewWorkerId, cascadeNow);
     const routeEffort = escalation.policy.effortOverride ?? escalation.policy.variantOverride;
@@ -1908,8 +1961,10 @@ export class SessionLifecycleEngine {
     handoffBrief: string;
     originalBaseline?: WorkspaceBaseline;
     hopBaseline?: WorkspaceBaseline;
+    hopBaselineStatus?: "ok" | "unavailable";
     originalExternalFingerprints?: Record<string, ExternalFileFingerprint>;
     hopExternalFingerprints?: Record<string, ExternalFileFingerprint>;
+    authorizedExternalPaths?: readonly string[];
     preCascadeCard: IsolatedTaskCardState;
     escalation: CascadeEscalationPolicyResult;
     workerInstanceId?: string;
@@ -1945,8 +2000,10 @@ export class SessionLifecycleEngine {
             cleanNewWorkerId: cleanNewId,
             originalBaseline: params.originalBaseline,
             hopBaseline: params.hopBaseline,
+            hopBaselineStatus: params.hopBaselineStatus,
             originalExternalFingerprints: params.originalExternalFingerprints,
             hopExternalFingerprints: params.hopExternalFingerprints,
+            authorizedExternalPaths: params.authorizedExternalPaths,
             preCascadeCard: params.preCascadeCard,
             escalation: params.escalation,
             workerInstanceId: params.workerInstanceId,
@@ -2028,6 +2085,7 @@ export class SessionLifecycleEngine {
       acceptanceCriteria,
       maxExcerptFiles: cascadePolicy.maxExcerptFiles,
       forbiddenIdPrefixes: this.deps.forbiddenEvalIdPrefixes,
+      gitTrustMode: this.deps.gitTrustMode,
     });
     if (this.getVerifyGen(mainThreadId) !== gen) {
       return { handled: true, snapshot: this.deps.store.getThread(mainThreadId) };
@@ -2057,21 +2115,25 @@ export class SessionLifecycleEngine {
       autoRoute: escalation.policy.autoRoute,
     });
 
-    const hopBaseline =
-      cwd && (preCascadeCard.executionKind ?? "workspace_build") === "workspace_build"
-        ? await captureWorkspaceBaselineAsync(cwd).catch(() => undefined)
-        : undefined;
+    let hopBaseline: WorkspaceBaseline | undefined;
+    let hopBaselineStatus: "ok" | "unavailable" | undefined;
+    if (cwd && (preCascadeCard.executionKind ?? "workspace_build") === "workspace_build") {
+      try {
+        hopBaseline = await captureWorkspaceBaselineAsync(cwd, { gitTrustMode: this.deps.gitTrustMode });
+        hopBaselineStatus = "ok";
+      } catch {
+        hopBaseline = undefined;
+        hopBaselineStatus = "unavailable";
+      }
+    }
     if (this.getVerifyGen(mainThreadId) !== gen) {
       return { handled: true, snapshot: this.deps.store.getThread(mainThreadId) };
     }
     const originalExternalFingerprints = this.preRunExternalFingerprints.get(oldWorkerThreadId);
+    const authorizedExternalPaths = this.resolveAuthorizedExternalPaths(botId, oldWorkerThreadId, mainThreadId, cwd);
     const hopExternalCandidates = new Set<string>([
       ...Object.keys(originalExternalFingerprints ?? {}),
-      ...packet.changedFiles.filter((p) => p.startsWith("/")),
-      ...extractExternalClaimedFilePaths(
-        [preCascadeCard.triggerText ?? "", preCascadeCard.brief, preCascadeCard.summary ?? "", handoffBrief].join("\n"),
-        cwd,
-      ),
+      ...authorizedExternalPaths,
     ]);
     const hopExternalFingerprints =
       hopExternalCandidates.size > 0 ? captureExternalFileFingerprints([...hopExternalCandidates]) : undefined;
@@ -2083,8 +2145,10 @@ export class SessionLifecycleEngine {
       handoffBrief,
       originalBaseline,
       hopBaseline,
+      hopBaselineStatus,
       originalExternalFingerprints,
       hopExternalFingerprints,
+      authorizedExternalPaths: authorizedExternalPaths.length > 0 ? authorizedExternalPaths : undefined,
       preCascadeCard,
       escalation,
       workerInstanceId,
@@ -2127,6 +2191,10 @@ export class SessionLifecycleEngine {
         cleanNewWorkerId: spawnRes.spawnedId,
         originalBaseline,
         hopBaseline,
+        hopBaselineStatus,
+        originalExternalFingerprints,
+        hopExternalFingerprints,
+        authorizedExternalPaths: authorizedExternalPaths.length > 0 ? authorizedExternalPaths : undefined,
         preCascadeCard,
         escalation,
         workerInstanceId,
@@ -2689,8 +2757,11 @@ export class SessionLifecycleEngine {
     const criteria =
       ctx.snap.planAnchor?.acceptanceCriteria ??
       extractAcceptanceCriteria(ctx.snap.planAnchor?.planText ?? "", userReqs);
+    const authorizedExternalPaths = this.resolveAuthorizedExternalPaths(ctx.botId, ctx.threadId, ctx.threadId, cwd);
     const l1 = await runL1DeterministicChecks({
       cwd,
+      gitTrustMode: this.deps.gitTrustMode,
+      authorizedExternalPaths: authorizedExternalPaths.length > 0 ? authorizedExternalPaths : undefined,
       replyText: `${ctx.text}\n${ctx.recentExchanges
         .slice(-2)
         .map((e) => e.text)
@@ -3329,13 +3400,15 @@ export class SessionLifecycleEngine {
     }
 
     const cardKind = card.executionKind ?? "workspace_build";
+    const hasWorkspaceSupport = Boolean(this.deps.getWorkspaceDir) && this.deps.workspaceMode !== "none";
+    const trackedByCurrentProcess = this.trackedWorkers.has(workerThreadId);
     await this.runVerificationCycle({
       botId,
       mainThreadId,
       workerThreadId,
       card,
       summaryText: replyText,
-      requireDiff: cardKind === "workspace_build",
+      requireDiff: hasWorkspaceSupport && trackedByCurrentProcess && cardKind === "workspace_build",
       allowAutoRework: true,
       executionKind: cardKind,
       postNoticeOnPass: true,
