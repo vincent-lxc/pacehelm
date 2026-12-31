@@ -402,7 +402,7 @@ describe("R2 compare routing protections, fusion, telemetry, and failed-turn ret
     }
   });
 
-  it("R3/R4: streams OpenAI SSE only above 90s, retries incomplete SSE non-streaming, uses compact rubric judge with user ctx, and allows paraphrase clarify while protecting pure tweaks", async () => {
+  it("R3/R4: streams OpenAI SSE by default with onDelta (keeping no-onDelta non-streaming), retries incomplete SSE non-streaming, uses compact rubric judge with user ctx, and allows paraphrase clarify while protecting pure tweaks", async () => {
     const reqs: Array<Record<string, unknown>> = [];
     const seenDeltas: string[] = [];
     let emitIncompleteSseOnce = false;
@@ -448,20 +448,19 @@ describe("R2 compare routing protections, fusion, telemetry, and failed-turn ret
       },
     });
     const openai = detected.adapters.find((a) => a.descriptor.id === "openai")!;
-    // Normal <= 90s call stays non-streaming.
-    const normalRes = await openai.runTurn({
+    // Call without onDelta (e.g. auxiliary HTTP judge) stays non-streaming.
+    const nonStreamRes = await openai.runTurn({
       threadId: "sse-t0",
       runId: "s0",
       messages: [{ role: "user", content: "hi" }],
       effort: "low",
       signal: AbortSignal.timeout(5_000),
       timeoutMs: 5_000,
-      onDelta: () => {},
     });
-    expect(normalRes.text).toBe("json-ok");
+    expect(nonStreamRes.text).toBe("json-ok");
     expect(reqs[0].stream).toBeUndefined();
 
-    // Long > 90s call enables SSE streaming + stream_options 400 fallback without poisoning effort.
+    // Normal 5s call WITH onDelta defaults to SSE streaming + stream_options 400 fallback without poisoning effort.
     reqs.length = 0;
     const sseRes = await openai.runTurn({
       threadId: "sse-t1",
@@ -469,7 +468,7 @@ describe("R2 compare routing protections, fusion, telemetry, and failed-turn ret
       messages: [{ role: "user", content: "hi" }],
       effort: "high",
       signal: AbortSignal.timeout(5_000),
-      timeoutMs: 120_000,
+      timeoutMs: 5_000,
       onDelta: (d) => seenDeltas.push(d),
     });
     expect(sseRes.text).toBe("hello world");
@@ -486,7 +485,7 @@ describe("R2 compare routing protections, fusion, telemetry, and failed-turn ret
       cachedInputTokens: 4,
     });
 
-    // Incomplete SSE stream retries once non-streaming and recovers cleanly.
+    // Incomplete SSE stream retries once non-streaming and recovers cleanly (also at 60s default timeout).
     reqs.length = 0;
     emitIncompleteSseOnce = true;
     const recovered = await openai.runTurn({
@@ -495,7 +494,7 @@ describe("R2 compare routing protections, fusion, telemetry, and failed-turn ret
       messages: [{ role: "user", content: "hi" }],
       effort: "high",
       signal: AbortSignal.timeout(5_000),
-      timeoutMs: 120_000,
+      timeoutMs: 60_000,
       onDelta: () => {},
     });
     expect(recovered.text).toBe("json-ok");
