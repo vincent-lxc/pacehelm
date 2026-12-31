@@ -4,6 +4,7 @@ export * from "./config.ts";
 export * from "./discovery.ts";
 export * from "./dual-runner.ts";
 export * from "./local-judge.ts";
+export * from "./open-browser.ts";
 export * from "./providers.ts";
 export * from "./security.ts";
 export * from "./server.ts";

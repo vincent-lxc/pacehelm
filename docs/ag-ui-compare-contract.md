@@ -14,7 +14,7 @@ PaceHelm speaks the **AG-UI event stream** (`HTTP POST` in, `text/event-stream` 
 ## 1. CLI Options & Safe Output
 
 ```bash
-npx @pacehelm/core compare [--port 4789] [--ag-ui-url <url>] [--ollama-url <url>] [--config <path>] [--acp <id>=<binary>] [--allow-non-readonly-cli] [--no-auto-probe-local] [--allow-origin <origin>]
+npx @pacehelm/core compare [--port 4789] [--ag-ui-url <url>] [--ollama-url <url>] [--config <path>] [--acp <id>=<binary>] [--allow-non-readonly-cli] [--no-auto-probe-local] [--no-open] [--allow-origin <origin>]
 ```
 
 - Always binds strictly to `127.0.0.1`. Any non-loopback bind host is rejected.
@@ -24,6 +24,7 @@ npx @pacehelm/core compare [--port 4789] [--ag-ui-url <url>] [--ollama-url <url>
 - `--acp <id>=<binary>` registers any ACP-compatible stdio CLI (repeatable).
 - `--allow-non-readonly-cli` explicitly unlocks discovered CLIs that lack native read-only flags and are not running over ACP. Without this flag, those entries stay visible as `available: false` and are rejected (`403`) on `POST /ag-ui/*`.
 - `--no-auto-probe-local` disables automatic async probing of local model servers (Ollama `127.0.0.1:11434/api/tags` and LM Studio `127.0.0.1:1234/v1/models`). Generic ports such as `8080` and `8000` are never blind-scanned; opt in explicitly via `LLAMA_SERVER_URL`, `VLLM_BASE_URL`, or `compare.json`.
+- `--no-open` disables automatic browser launch. By default, in interactive desktop terminals the CLI launches `http://127.0.0.1:<port>/pair` in the OS default browser (shell-free, strictly validated loopback URL with zero session tokens or `#hash` fragments in argv). It skips silently under `--no-open`, non-TTY / non-interactive runs, `CI`, SSH (`SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY`), or headless Linux (missing `DISPLAY` and `WAYLAND_DISPLAY`), and writes a static fallback hint to `stderr` on launch failure without leaking raw OS errors or local paths.
 - Detected provider descriptors expose names, kinds, capabilities, and model IDs only. Session tokens, API keys, proxy credentials, and local absolute paths are never written to `stdout`, `stderr`, `/health`, or SSE events.
 
 ## 2. Pairing & Security Model
