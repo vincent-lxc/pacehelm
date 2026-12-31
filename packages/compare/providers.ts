@@ -342,6 +342,7 @@ interface OpenAiSseAccum {
   text: string;
   textBytes: number;
   sawDoneOrFinish: boolean;
+  emittedDelta: boolean;
 }
 
 function applyOpenAiSseLine(
@@ -381,7 +382,10 @@ function applyOpenAiSseLine(
       throw new Error(`${errorPrefix} response exceeded size limit.`);
     }
     state.text += delta;
-    onDelta?.(delta);
+    if (onDelta) {
+      state.emittedDelta = true;
+      onDelta(delta);
+    }
   }
 }
 
@@ -395,12 +399,13 @@ async function readOpenAiSseStream(
   usage?: OpenAiChatUsage;
   streamed: boolean;
   incompleteStream: boolean;
+  emittedDelta: boolean;
 }> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let totalBytes = 0;
-  const state: OpenAiSseAccum = { text: "", textBytes: 0, sawDoneOrFinish: false };
+  const state: OpenAiSseAccum = { text: "", textBytes: 0, sawDoneOrFinish: false, emittedDelta: false };
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -408,7 +413,6 @@ async function readOpenAiSseStream(
       if (!value) continue;
       totalBytes += value.byteLength;
       if (totalBytes > MAX_UPSTREAM_SSE_BYTES) {
-        await reader.cancel().catch(() => {});
         throw new Error(`${errorPrefix} response exceeded size limit.`);
       }
       buffer += decoder.decode(value, { stream: true });
@@ -425,6 +429,9 @@ async function readOpenAiSseStream(
         applyOpenAiSseLine(remLine, state, errorPrefix, onDelta);
       }
     }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
   } finally {
     reader.releaseLock();
   }
@@ -434,6 +441,7 @@ async function readOpenAiSseStream(
     usage: state.usage,
     streamed: true,
     incompleteStream: !state.text.trim() || !state.sawDoneOrFinish,
+    emittedDelta: state.emittedDelta,
   };
 }
 
@@ -448,6 +456,7 @@ async function readOpenAiChatResponse(params: {
   usage?: OpenAiChatUsage;
   streamed: boolean;
   incompleteStream: boolean;
+  emittedDelta: boolean;
 }> {
   if (!params.response.ok) {
     const rawBody = await readBoundedResponseText(params.response, MAX_UPSTREAM_RESPONSE_BYTES);
@@ -461,7 +470,14 @@ async function readOpenAiChatResponse(params: {
   const rawBody = await readBoundedResponseText(params.response, MAX_UPSTREAM_RESPONSE_BYTES);
   const data = JSON.parse(rawBody) as OpenAiChatPayload;
   const text = data.choices?.[0]?.message?.content ?? "";
-  return { model: data.model, text, usage: data.usage, streamed: false, incompleteStream: false };
+  return {
+    model: data.model,
+    text,
+    usage: data.usage,
+    streamed: false,
+    incompleteStream: false,
+    emittedDelta: false,
+  };
 }
 
 const UNSUPPORTED_EFFORT_PARAM_RE =
@@ -653,7 +669,7 @@ async function sendOpenAiWithStreamFallback(
       throw err;
     }
   }
-  if (ctx.wantStream && res.incompleteStream) {
+  if (ctx.wantStream && res.incompleteStream && !res.emittedDelta) {
     return postOpenAiChat(ctx, includeEffort, tokenLimitField, false, false);
   }
   return res;

@@ -183,10 +183,13 @@ function buildCompactJudgePrompt(
   const recentUsers = detInput.recentExchanges
     .filter((m) => m.role === "user")
     .slice(-2)
-    .map((m) => m.text.slice(0, 60));
-  const lastAssistant = detInput.recentExchanges
-    .findLast((m) => m.role === "assistant")
-    ?.text.slice(0, 50);
+    .map((m) => redactBridgeSecrets(m.text, secrets).slice(0, 60));
+  const rawLastAssistant = detInput.recentExchanges.findLast((m) => m.role === "assistant")?.text;
+  const lastAssistant =
+    rawLastAssistant !== undefined
+      ? redactBridgeSecrets(rawLastAssistant, secrets).slice(0, 50)
+      : undefined;
+  const safeMessage = redactBridgeSecrets(detInput.message, secrets).slice(0, 260);
   const clarifyHint =
     detInput.phase === "clarifying"
       ? ' Include clarifyAction ("exit_to_direct"|"confirm_and_execute"|"continue_clarifying").'
@@ -196,7 +199,7 @@ function buildCompactJudgePrompt(
     ...(recentUsers.length > 0 || lastAssistant
       ? { ctx: { u: recentUsers, ...(lastAssistant ? { a: lastAssistant } : {}) } }
       : {}),
-    msg: detInput.message.slice(0, 260),
+    msg: safeMessage,
   };
   return redactBridgeSecrets(
     [

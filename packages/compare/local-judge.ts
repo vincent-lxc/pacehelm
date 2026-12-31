@@ -1871,6 +1871,11 @@ function canLlmFlipToClarify(
   return llmP >= 0.82 && det.specScore <= 1;
 }
 
+function clampUnitProbability(value: unknown, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(1, Math.max(0, value));
+}
+
 function fuseTopicShift(
   det: CompareDeterministicResult,
   llm: Partial<CompareJudgeJson>,
@@ -1893,7 +1898,7 @@ function fuseTaskDifficulty(llm: Partial<CompareJudgeJson>, out: CompareJudgeJso
   if (!llm.taskDifficulty || !(llm.taskDifficulty in DIFFICULTY_RANK)) return;
   const llmRank = DIFFICULTY_RANK[llm.taskDifficulty];
   const detRank = DIFFICULTY_RANK[out.taskDifficulty];
-  const diffP = typeof llm.taskDifficultyP === "number" ? llm.taskDifficultyP : 0.78;
+  const diffP = clampUnitProbability(llm.taskDifficultyP, 0.78);
   if (llmRank > detRank && diffP >= 0.75) {
     out.taskDifficulty = llm.taskDifficulty;
     out.taskDifficultyP = Math.max(0.75, diffP);
@@ -1959,15 +1964,19 @@ export function fuseCompareJudgeDecisions(
   if (!llmRawJsonText) {
     return { verdict: det.verdict, llmUsed: false };
   }
-  let llm: Partial<CompareJudgeJson>;
+  let parsed: unknown;
   try {
-    llm = JSON.parse(llmRawJsonText) as Partial<CompareJudgeJson>;
+    parsed = JSON.parse(llmRawJsonText);
   } catch {
     return { verdict: det.verdict, llmUsed: false };
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { verdict: det.verdict, llmUsed: false };
+  }
+  const llm = parsed as Partial<CompareJudgeJson>;
 
   const out: CompareJudgeJson = { ...det.verdict };
-  const llmP = typeof llm.clarityP === "number" && Number.isFinite(llm.clarityP) ? llm.clarityP : 0.7;
+  const llmP = clampUnitProbability(llm.clarityP, 0.7);
   fuseTopicShift(det, llm, out);
   fuseTaskDifficulty(llm, out);
   fuseClarifyGate(det, llm, out, llmP);
