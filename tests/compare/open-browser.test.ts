@@ -207,6 +207,33 @@ describe("packages/compare resolveBrowserOpenCommand and findLinuxXdgOpen", () =
     expect(
       resolveBrowserOpenCommand(pairUrl, {
         platform: "win32",
+        env: { SystemRoot: "   ", SYSTEMROOT: "E:\\Windows" },
+      }),
+    ).toEqual({
+      command: "E:\\Windows\\System32\\rundll32.exe",
+      args: ["url.dll,FileProtocolHandler", pairUrl],
+    });
+    expect(
+      resolveBrowserOpenCommand(pairUrl, {
+        platform: "win32",
+        env: { SystemRoot: "", SYSTEMROOT: "F:\\WinNT" },
+      }),
+    ).toEqual({
+      command: "F:\\WinNT\\System32\\rundll32.exe",
+      args: ["url.dll,FileProtocolHandler", pairUrl],
+    });
+    expect(
+      resolveBrowserOpenCommand(pairUrl, {
+        platform: "win32",
+        env: { SystemRoot: "   ", SYSTEMROOT: "   " },
+      }),
+    ).toEqual({
+      command: "C:\\Windows\\System32\\rundll32.exe",
+      args: ["url.dll,FileProtocolHandler", pairUrl],
+    });
+    expect(
+      resolveBrowserOpenCommand(pairUrl, {
+        platform: "win32",
         env: { SystemRoot: "C:\\Windows\\..\\evil" },
       }),
     ).toEqual({
@@ -232,25 +259,34 @@ describe("packages/compare resolveBrowserOpenCommand and findLinuxXdgOpen", () =
     ).toBeNull();
   });
 
-  it("ignores relative and world-writable non-sticky PATH entries when locating xdg-open", () => {
+  it("ignores relative, world-writable, and sticky world-writable PATH entries when locating xdg-open", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacehelm-xdg-test-"));
     const safeDir = path.join(tmpDir, "safe");
     const unsafeDir = path.join(tmpDir, "unsafe");
+    const stickyDir = path.join(tmpDir, "sticky-unsafe");
     try {
       fs.mkdirSync(safeDir, { mode: 0o755 });
       fs.mkdirSync(unsafeDir, { mode: 0o755 });
+      fs.mkdirSync(stickyDir, { mode: 0o755 });
       if (process.platform !== "win32") {
         fs.chmodSync(unsafeDir, 0o777);
+        fs.chmodSync(stickyDir, 0o1777);
       }
       const fakeSafe = path.join(safeDir, "xdg-open");
       const fakeUnsafe = path.join(unsafeDir, "xdg-open");
+      const fakeSticky = path.join(stickyDir, "xdg-open");
       fs.writeFileSync(fakeSafe, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
       fs.writeFileSync(fakeUnsafe, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      fs.writeFileSync(fakeSticky, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
       expect(findLinuxXdgOpen({ PATH: "." }, [])).toBeNull();
       if (process.platform !== "win32") {
+        expect((fs.statSync(stickyDir).mode & 0o1002) === 0o1002).toBe(true);
         expect(findLinuxXdgOpen({ PATH: unsafeDir }, [])).toBeNull();
-        expect(findLinuxXdgOpen({ PATH: `.:${unsafeDir}:${safeDir}` }, [])).toBe(fakeSafe);
+        expect(findLinuxXdgOpen({ PATH: stickyDir }, [])).toBeNull();
+        expect(findLinuxXdgOpen({ PATH: `.:${unsafeDir}:${stickyDir}:${safeDir}` }, [])).toBe(
+          fakeSafe,
+        );
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -264,6 +300,8 @@ describe("packages/compare buildBrowserLaunchEnv", () => {
       NODE_OPTIONS: "--inspect",
       LD_PRELOAD: "/tmp/evil.so",
       DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+      "BASH_FUNC_myfn%%": "() { echo pwned; }",
+      "bash_func_lower%%": "() { :; }",
       COMSPEC: "C:\\evil.exe",
       OPENAI_API_KEY: "sk-test-secret",
       ANTHROPIC_API_KEY: "sk-ant-secret",
@@ -283,6 +321,8 @@ describe("packages/compare buildBrowserLaunchEnv", () => {
     expect(filtered.NODE_OPTIONS).toBeUndefined();
     expect(filtered.LD_PRELOAD).toBeUndefined();
     expect(filtered.DYLD_INSERT_LIBRARIES).toBeUndefined();
+    expect(filtered["BASH_FUNC_myfn%%"]).toBeUndefined();
+    expect(filtered["bash_func_lower%%"]).toBeUndefined();
     expect(filtered.COMSPEC).toBeUndefined();
     expect(filtered.OPENAI_API_KEY).toBeUndefined();
     expect(filtered.ANTHROPIC_API_KEY).toBeUndefined();

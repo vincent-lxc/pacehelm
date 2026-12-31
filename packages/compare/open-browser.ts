@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { BLOCKED_CLI_ENV_KEYS } from "./security.ts";
+import { isBlockedCliEnvKey } from "./security.ts";
 
 export type AutoOpenSkipReason =
   | "flag_disabled"
@@ -65,7 +65,6 @@ const TRUSTED_LINUX_OPENER_PATHS = [
 
 const PORT_DIGITS_RE = /^[1-9]\d{0,4}$/;
 const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:[\\/]/;
-const INJECTION_ENV_PREFIX_RE = /^(?:LD|DYLD)_/i;
 const SENSITIVE_ENV_NAME_RE =
   /(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY)/i;
 
@@ -107,8 +106,7 @@ function isSafeLinuxDir(dirPath: string): boolean {
     const stat = fs.statSync(dirPath);
     if (!stat.isDirectory()) return false;
     const worldWritable = (stat.mode & 0o002) !== 0;
-    const sticky = (stat.mode & 0o1000) !== 0;
-    return !worldWritable || sticky;
+    return !worldWritable;
   } catch {
     return false;
   }
@@ -202,8 +200,7 @@ export function buildBrowserLaunchEnv(env: NodeJS.ProcessEnv = process.env): Nod
   const clean: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;
-    if (BLOCKED_CLI_ENV_KEYS.has(key) || BLOCKED_CLI_ENV_KEYS.has(key.toUpperCase())) continue;
-    if (INJECTION_ENV_PREFIX_RE.test(key)) continue;
+    if (isBlockedCliEnvKey(key)) continue;
     if (SENSITIVE_ENV_NAME_RE.test(key)) continue;
     clean[key] = value;
   }
@@ -234,7 +231,7 @@ export function findLinuxXdgOpen(
 }
 
 function resolveWindowsRundll32(env: NodeJS.ProcessEnv): string {
-  const raw = (env.SystemRoot ?? env.SYSTEMROOT ?? "").trim();
+  const raw = env.SystemRoot?.trim() || env.SYSTEMROOT?.trim() || "";
   const isSafeRoot =
     raw.length > 0 &&
     WINDOWS_DRIVE_PREFIX_RE.test(raw) &&
