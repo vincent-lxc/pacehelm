@@ -317,6 +317,13 @@ function isUnsupportedStreamOptionsError(status: number, safeDetail: string): bo
   return /\b(?:stream_options|include_usage)\b/i.test(safeDetail);
 }
 
+interface OpenAiChatUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  prompt_tokens_details?: { cached_tokens?: number };
+}
+
 interface OpenAiChatPayload {
   model?: string;
   choices?: Array<{
@@ -324,19 +331,14 @@ interface OpenAiChatPayload {
     delta?: { content?: string };
     finish_reason?: string | null;
   }>;
-  usage?: {
-    prompt_tokens?: number;
-    completion_tokens?: number;
-    total_tokens?: number;
-    prompt_tokens_details?: { cached_tokens?: number };
-  };
+  usage?: OpenAiChatUsage;
 }
 
 const MAX_UPSTREAM_SSE_BYTES = MAX_UPSTREAM_RESPONSE_BYTES * 8;
 
 interface OpenAiSseAccum {
   model?: string;
-  usage?: OpenAiChatPayload["usage"];
+  usage?: OpenAiChatUsage;
   text: string;
   textBytes: number;
   sawDoneOrFinish: boolean;
@@ -390,7 +392,7 @@ async function readOpenAiSseStream(
 ): Promise<{
   model?: string;
   text: string;
-  usage?: OpenAiChatPayload["usage"];
+  usage?: OpenAiChatUsage;
   streamed: boolean;
   incompleteStream: boolean;
 }> {
@@ -443,7 +445,7 @@ async function readOpenAiChatResponse(params: {
 }): Promise<{
   model?: string;
   text: string;
-  usage?: OpenAiChatPayload["usage"];
+  usage?: OpenAiChatUsage;
   streamed: boolean;
   incompleteStream: boolean;
 }> {

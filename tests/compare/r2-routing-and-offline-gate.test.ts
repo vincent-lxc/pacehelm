@@ -32,6 +32,66 @@ function findTelemetry(events: readonly AgUiEvent[]) {
   return ev.value as Record<string, unknown>;
 }
 
+async function runPaceHelmTurn(
+  runner: DualCompareRunner,
+  provider: CompareProviderAdapter,
+  threadId: string,
+  runId: string,
+  content: string,
+  model = "gpt-5",
+): Promise<AgUiEvent[]> {
+  const events: AgUiEvent[] = [];
+  await runner.runLane({
+    lane: "pacehelm",
+    input: {
+      threadId,
+      runId,
+      messages: [{ role: "user", content }],
+      forwardedProps: { model },
+    },
+    provider,
+    signal: AbortSignal.timeout(5_000),
+    onEvent: (e) => events.push(e),
+    secrets: [],
+  });
+  return events;
+}
+
+async function verifyInteractiveDnhAndClarify(
+  runner: DualCompareRunner,
+  provider: CompareProviderAdapter,
+  prefix: string,
+): Promise<void> {
+  await runPaceHelmTurn(
+    runner,
+    provider,
+    `${prefix}-dnh`,
+    "d1",
+    "Ask me two quick setup questions, database first and auth second, then give a one-line heading.",
+  );
+  await runPaceHelmTurn(runner, provider, `${prefix}-dnh`, "d2", "1. PostgreSQL\n2. JWT");
+  const dnhT3 = await runPaceHelmTurn(
+    runner,
+    provider,
+    `${prefix}-dnh`,
+    "d3",
+    'The heading helper fails. Complete Python code: `def heading(db, auth): return db + " / " + auth.lower` raises TypeError: can only concatenate str to str. Keep lowercase auth. Give the one-line fix and our example output.',
+  );
+  expect(findSnapshot(dnhT3).freshStarted).toBe(false);
+
+  await runPaceHelmTurn(runner, provider, `${prefix}-clarify`, "c1", "Can you add a weekly usage report for our team?");
+  const clarifyT2 = await runPaceHelmTurn(
+    runner,
+    provider,
+    `${prefix}-clarify`,
+    "c2",
+    "Go ahead with a standalone Python function countActive(rows, day). Each row is (uid, date). Count distinct users. Return just the code.",
+  );
+  expect(findSnapshot(clarifyT2).phase).toBe("direct");
+  expect(findSnapshot(clarifyT2).action).toBe("exit_clarifying_direct");
+  expect(findSnapshot(clarifyT2).freshStarted).toBe(false);
+}
+
 function createMockHttpPoolProvider(options: {
   id: string;
   label: string;
@@ -1126,87 +1186,38 @@ describe("R2 compare routing protections, fusion, telemetry, and failed-turn ret
     ).not.toBe("ambiguous_needs_plan");
 
     // 2. Hard guards block unseen LLM clarify flips across all protected categories.
-    const blockedCases: Array<{ label: string; det: ReturnType<typeof classifyCompareTurnWithCertainty> }> = [
-      {
-        label: "awaitsPayload",
-        det: classifyCompareTurnWithCertainty({
-          message: "Here is the next input.",
-          phase: "direct",
-          recentExchanges: [
-            { role: "user", text: "I'll paste logs next, wait and just say ready." },
-            { role: "assistant", text: "ready" },
-          ],
-        }),
-      },
-      {
-        label: "noEdit",
-        det: classifyCompareTurnWithCertainty({
-          message: "Plan only, do not modify any files: review cache layout.",
-          phase: "direct",
-          recentExchanges: [],
-        }),
-      },
-      {
-        label: "blockClarifySafe",
-        det: classifyCompareTurnWithCertainty({
-          message: "Before we start, do not analyze yet. Just reply OK.",
-          phase: "direct",
-          recentExchanges: [],
-        }),
-      },
-      {
-        label: "hasConcreteActionSpec",
-        det: classifyCompareTurnWithCertainty({
-          message: "Implement `sumRows(xs) -> int` returning total.",
-          phase: "direct",
-          recentExchanges: [],
-        }),
-      },
-      {
-        label: "isPureAnalyticalQuestion",
-        det: classifyCompareTurnWithCertainty({
-          message: "Compare write-through and write-back caching.",
-          phase: "direct",
-          recentExchanges: [],
-        }),
-      },
-      {
-        label: "isPureContinuationTweak",
-        det: classifyCompareTurnWithCertainty({
-          message: "Use G1 and H1 for those limits instead.",
-          phase: "direct",
-          recentExchanges: [
-            { role: "user", text: "Count rows between A1 and B1" },
-            { role: "assistant", text: "Use COUNTIFS." },
-          ],
-        }),
-      },
-      {
-        label: "deep_reasoning",
-        det: classifyCompareTurnWithCertainty({
-          message:
-            "多台实例并发扣款，在落库前发生断网重连，怎么保证不会出现双花或部分失败？请推演边界条件并给出兜底改造方案。",
-          phase: "direct",
-          recentExchanges: [],
-        }),
-      },
-      {
-        label: "clear_small",
-        det: classifyCompareTurnWithCertainty({
-          message: "What is the default port for Redis?",
-          phase: "direct",
-          recentExchanges: [],
-        }),
-      },
-      {
-        label: "specScore>=2",
-        det: classifyCompareTurnWithCertainty({
-          message: "Check `worker.py` line format and `SELECT id FROM jobs`.",
-          phase: "direct",
-          recentExchanges: [],
-        }),
-      },
+    const blockedTuples: Array<[string, string, BriefExchange[]?]> = [
+      [
+        "awaitsPayload",
+        "Here is the next input.",
+        [
+          { role: "user", text: "I'll paste logs next, wait and just say ready." },
+          { role: "assistant", text: "ready" },
+        ],
+      ],
+      ["noEdit", "Plan only, do not modify any files: review cache layout."],
+      ["blockClarifySafe", "Before we start, do not analyze yet. Just reply OK."],
+      ["hasConcreteActionSpec", "Implement `sumRows(xs) -> int` returning total."],
+      ["isPureAnalyticalQuestion", "Compare write-through and write-back caching."],
+      [
+        "isPureContinuationTweak",
+        "Use G1 and H1 for those limits instead.",
+        [
+          { role: "user", text: "Count rows between A1 and B1" },
+          { role: "assistant", text: "Use COUNTIFS." },
+        ],
+      ],
+      [
+        "deep_reasoning",
+        "多台实例并发扣款，在落库前发生断网重连，怎么保证不会出现双花或部分失败？请推演边界条件并给出兜底改造方案。",
+      ],
+      ["clear_small", "What is the default port for Redis?"],
+      ["specScore>=2", "Check `worker.py` line format and `SELECT id FROM jobs`."],
     ];
+    const blockedCases = blockedTuples.map(([label, message, recentExchanges = []]) => ({
+      label,
+      det: classifyCompareTurnWithCertainty({ message, phase: "direct", recentExchanges }),
+    }));
     for (const c of blockedCases) {
       expect(
         fuseCompareJudgeDecisions(c.det, llmAmbJson).verdict.intentClarity,
@@ -1462,130 +1473,16 @@ describe("R2 compare routing protections, fusion, telemetry, and failed-turn ret
       },
     });
     try {
-      // End-to-end interactive setup T1 -> T2 -> T3: 0 judge calls, freshStarted=false.
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r9-dnh",
-          runId: "d1",
-          messages: [
-            {
-              role: "user",
-              content:
-                "Ask me two quick setup questions, database first and auth second, then give a one-line heading.",
-            },
-          ],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
-        secrets: [],
-      });
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r9-dnh",
-          runId: "d2",
-          messages: [{ role: "user", content: "1. PostgreSQL\n2. JWT" }],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
-        secrets: [],
-      });
-      const dnhT3: AgUiEvent[] = [];
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r9-dnh",
-          runId: "d3",
-          messages: [
-            {
-              role: "user",
-              content:
-                'The heading helper fails. Complete Python code: `def heading(db, auth): return db + " / " + auth.lower` raises TypeError: can only concatenate str to str. Keep lowercase auth. Give the one-line fix and our example output.',
-            },
-          ],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: (e) => dnhT3.push(e),
-        secrets: [],
-      });
-      expect(findSnapshot(dnhT3).freshStarted).toBe(false);
+      // End-to-end interactive setup T1 -> T2 -> T3 (0 judge calls) and clarifying T1 -> exit T2.
+      await verifyInteractiveDnhAndClarify(runner, provider, "r9");
       expect(judgeCalls).toBe(0);
 
-      // End-to-end clarifying T1 -> inline-format Go ahead T2: exits to direct (not spawn_isolated).
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r9-clarify",
-          runId: "c1",
-          messages: [{ role: "user", content: "Can you add a weekly usage report for our team?" }],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
-        secrets: [],
-      });
-      const clarifyT2: AgUiEvent[] = [];
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r9-clarify",
-          runId: "c2",
-          messages: [
-            {
-              role: "user",
-              content:
-                "Go ahead with a standalone Python function countActive(rows, day). Each row is (uid, date). Count distinct users. Return just the code.",
-            },
-          ],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: (e) => clarifyT2.push(e),
-        secrets: [],
-      });
-      expect(findSnapshot(clarifyT2).phase).toBe("direct");
-      expect(findSnapshot(clarifyT2).action).toBe("exit_clarifying_direct");
-      expect(findSnapshot(clarifyT2).freshStarted).toBe(false);
-
       // Turn 0 omits "ctx"; multi-turn direct judge prompt includes "a": while staying <= 140 words.
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r9-ctx",
-          runId: "x1",
-          messages: [{ role: "user", content: "We should revisit the approval experience soon." }],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
-        secrets: [],
-      });
+      await runPaceHelmTurn(runner, provider, "r9-ctx", "x1", "We should revisit the approval experience soon.");
       expect(capturedPrompts).toHaveLength(1);
       expect(capturedPrompts[0]).not.toContain('"ctx"');
 
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r9-ctx",
-          runId: "x2",
-          messages: [{ role: "user", content: "We should also revisit the review cadence soon." }],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
-        secrets: [],
-      });
+      await runPaceHelmTurn(runner, provider, "r9-ctx", "x2", "We should also revisit the review cadence soon.");
       expect(capturedPrompts).toHaveLength(2);
       expect(capturedPrompts[1]).toContain('"a":"assistant-context-reply"');
       expect(capturedPrompts[1].split(/\s+/).length).toBeLessThanOrEqual(140);
@@ -1739,201 +1636,37 @@ describe("R2 compare routing protections, fusion, telemetry, and failed-turn ret
     });
     try {
       // EN topicSwitch T3
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r10-en-shift",
-          runId: "e1",
-          messages: [
-            {
-              role: "user",
-              content:
-                "Give me three checklist items to standardize our Friday warehouse shift handoff table.",
-            },
-          ],
-          forwardedProps: { model: "gpt-5" },
-        },
+      await runPaceHelmTurn(
+        runner,
         provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
-        secrets: [],
-      });
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r10-en-shift",
-          runId: "e2",
-          messages: [{ role: "user", content: "Mark Friday rack B as pending recount." }],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
-        secrets: [],
-      });
+        "r10-en-shift",
+        "e1",
+        "Give me three checklist items to standardize our Friday warehouse shift handoff table.",
+      );
+      await runPaceHelmTurn(runner, provider, "r10-en-shift", "e2", "Mark Friday rack B as pending recount.");
       const judgeBeforeEnShift = judgeCalls;
-      const enShiftT3: AgUiEvent[] = [];
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r10-en-shift",
-          runId: "e3",
-          messages: [
-            {
-              role: "user",
-              content:
-                "Return the SQL expression `SELECT COUNT(*)` pattern to count distinct active customers per month.",
-            },
-          ],
-          forwardedProps: { model: "gpt-5" },
-        },
+      const enShiftT3 = await runPaceHelmTurn(
+        runner,
         provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: (e) => enShiftT3.push(e),
-        secrets: [],
-      });
+        "r10-en-shift",
+        "e3",
+        "Return the SQL expression `SELECT COUNT(*)` pattern to count distinct active customers per month.",
+      );
       expect(findSnapshot(enShiftT3).action).toBe("auto_fresh");
       expect(findSnapshot(enShiftT3).freshStarted).toBe(true);
       expect(judgeCalls - judgeBeforeEnShift).toBe(0);
 
       // ZH topicSwitch T3
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r10-zh-shift",
-          runId: "z1",
-          messages: [{ role: "user", content: "整理一下上周的值班排期与负责人。" }],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
-        secrets: [],
-      });
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r10-zh-shift",
-          runId: "z2",
-          messages: [{ role: "user", content: "把周五的备注改为待确认。" }],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
-        secrets: [],
-      });
+      await runPaceHelmTurn(runner, provider, "r10-zh-shift", "z1", "整理一下上周的值班排期与负责人。");
+      await runPaceHelmTurn(runner, provider, "r10-zh-shift", "z2", "把周五的备注改为待确认。");
       const judgeBeforeZhShift = judgeCalls;
-      const zhShiftT3: AgUiEvent[] = [];
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r10-zh-shift",
-          runId: "z3",
-          messages: [{ role: "user", content: "怎么排查导出页面日志权限错误？只给命令。" }],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: (e) => zhShiftT3.push(e),
-        secrets: [],
-      });
+      const zhShiftT3 = await runPaceHelmTurn(runner, provider, "r10-zh-shift", "z3", "怎么排查导出页面日志权限错误？只给命令。");
       expect(findSnapshot(zhShiftT3).action).toBe("auto_fresh");
       expect(findSnapshot(zhShiftT3).freshStarted).toBe(true);
       expect(judgeCalls - judgeBeforeZhShift).toBe(0);
 
-      // EN do_no_harm Q&A setup T3 stays same_thread.
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r10-dnh",
-          runId: "d1",
-          messages: [
-            {
-              role: "user",
-              content:
-                "Ask me two quick setup questions, database first and auth second, then give a one-line heading.",
-            },
-          ],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
-        secrets: [],
-      });
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r10-dnh",
-          runId: "d2",
-          messages: [{ role: "user", content: "1. PostgreSQL\n2. JWT" }],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
-        secrets: [],
-      });
-      const dnhT3: AgUiEvent[] = [];
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r10-dnh",
-          runId: "d3",
-          messages: [
-            {
-              role: "user",
-              content:
-                'The heading helper fails. Complete Python code: `def heading(db, auth): return db + " / " + auth.lower` raises TypeError: can only concatenate str to str. Keep lowercase auth. Give the one-line fix and our example output.',
-            },
-          ],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: (e) => dnhT3.push(e),
-        secrets: [],
-      });
-      expect(findSnapshot(dnhT3).freshStarted).toBe(false);
-
-      // Clarifying T2 inline-format Go ahead exits to direct.
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r10-clarify",
-          runId: "c1",
-          messages: [{ role: "user", content: "Can you add a weekly usage report for our team?" }],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
-        secrets: [],
-      });
-      const clarifyT2: AgUiEvent[] = [];
-      await runner.runLane({
-        lane: "pacehelm",
-        input: {
-          threadId: "r10-clarify",
-          runId: "c2",
-          messages: [
-            {
-              role: "user",
-              content:
-                "Go ahead with a standalone Python function countActive(rows, day). Each row is (uid, date). Count distinct users. Return just the code.",
-            },
-          ],
-          forwardedProps: { model: "gpt-5" },
-        },
-        provider,
-        signal: AbortSignal.timeout(5_000),
-        onEvent: (e) => clarifyT2.push(e),
-        secrets: [],
-      });
-      expect(findSnapshot(clarifyT2).phase).toBe("direct");
-      expect(findSnapshot(clarifyT2).action).toBe("exit_clarifying_direct");
-      expect(findSnapshot(clarifyT2).freshStarted).toBe(false);
+      // EN do_no_harm Q&A setup T3 stays same_thread and clarifying T2 exits to direct.
+      await verifyInteractiveDnhAndClarify(runner, provider, "r10");
     } finally {
       runner.dispose();
     }
@@ -1987,244 +1720,237 @@ const ZH_BASH_PRIOR: BriefExchange[] = [
   { role: "assistant", text: "可以使用 find . -type f -size +100M。" },
 ];
 
-function makeCases(split: "dev" | "holdout", entries: Array<[GateCategory, string, BriefExchange[]?]>): GateCase[] {
-  return entries.map(([category, message, recentExchanges], i) => ({
-    id: `${split}-${category}-${i + 1}`,
-    split,
-    category,
-    phase: "direct",
-    message,
-    ...(recentExchanges ? { recentExchanges } : {}),
-  }));
+const BENCHMARK_PRIORS: Record<string, BriefExchange[]> = {
+  sheet: SHEET_PRIOR,
+  sql: SQL_PRIOR,
+  css: CSS_PRIOR,
+  zh_chart: ZH_CHART_PRIOR,
+  zh_api: ZH_API_PRIOR,
+  zh_bash: ZH_BASH_PRIOR,
+};
+
+function parseSplitCases(split: "dev" | "holdout", rawTable: string): GateCase[] {
+  return rawTable
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line, i) => {
+      const [category, priorKey, encodedMessage] = line.split("\t");
+      const recentExchanges = priorKey === "-" ? undefined : BENCHMARK_PRIORS[priorKey];
+      return {
+        id: `${split}-${category}-${i + 1}`,
+        split,
+        category: category as GateCategory,
+        phase: "direct",
+        message: encodedMessage.replaceAll("\\n", "\n").replaceAll("\\`", "`"),
+        ...(recentExchanges ? { recentExchanges } : {}),
+      };
+    });
 }
 
-const DEV_CASES: GateCase[] = makeCases("dev", [
-  // Continuation / follow-up (20)
-  ["continuation", "Use column D for those bounds instead.", SHEET_PRIOR],
-  ["continuation", "Now keep only non-empty rows in the result.", SHEET_PRIOR],
-  ["continuation", "Also round the totals to two decimals.", SHEET_PRIOR],
-  ["continuation", "Change the interval to thirty days and add status.", SQL_PRIOR],
-  ["continuation", "What if it needs to exclude cancelled orders?", SQL_PRIOR],
-  ["continuation", "Keep the same order but limit the query to ten rows.", SQL_PRIOR],
-  ["continuation", "Does that work on older Safari versions too?", CSS_PRIOR],
-  ["continuation", "Instead, align the card to the top edge.", CSS_PRIOR],
-  ["continuation", "Now add a subtle gap between them.", CSS_PRIOR],
-  ["continuation", "And make the container scroll when it overflows.", CSS_PRIOR],
-  ["continuation", "再把里面的北美和欧洲单独拆成两列。", ZH_CHART_PRIOR],
-  ["continuation", "如果把柱状图改成折线图呢？", ZH_CHART_PRIOR],
-  ["continuation", "剔除后保留前三名地区就好。", ZH_CHART_PRIOR],
-  ["continuation", "把原来的时间范围改成最近三十天。", ZH_API_PRIOR],
-  ["continuation", "还要过滤掉草稿状态的记录。", ZH_API_PRIOR],
-  ["continuation", "该查询怎么加上分页偏移量？", ZH_API_PRIOR],
-  ["continuation", "另外把匹配到的文件按修改时间排序。", ZH_BASH_PRIOR],
-  ["continuation", "那些超过一年的能不能先只列路径不删除？", ZH_BASH_PRIOR],
-  ["continuation", "在此基础上排除子目录 tmp。", ZH_BASH_PRIOR],
-  ["continuation", "第二步的结果可以直接导到 CSV 吗？", ZH_CHART_PRIOR],
+const DEV_CASE_TABLE = String.raw`continuation	sheet	Use column D for those bounds instead.
+continuation	sheet	Now keep only non-empty rows in the result.
+continuation	sheet	Also round the totals to two decimals.
+continuation	sql	Change the interval to thirty days and add status.
+continuation	sql	What if it needs to exclude cancelled orders?
+continuation	sql	Keep the same order but limit the query to ten rows.
+continuation	css	Does that work on older Safari versions too?
+continuation	css	Instead, align the card to the top edge.
+continuation	css	Now add a subtle gap between them.
+continuation	css	And make the container scroll when it overflows.
+continuation	zh_chart	再把里面的北美和欧洲单独拆成两列。
+continuation	zh_chart	如果把柱状图改成折线图呢？
+continuation	zh_chart	剔除后保留前三名地区就好。
+continuation	zh_api	把原来的时间范围改成最近三十天。
+continuation	zh_api	还要过滤掉草稿状态的记录。
+continuation	zh_api	该查询怎么加上分页偏移量？
+continuation	zh_bash	另外把匹配到的文件按修改时间排序。
+continuation	zh_bash	那些超过一年的能不能先只列路径不删除？
+continuation	zh_bash	在此基础上排除子目录 tmp。
+continuation	zh_chart	第二步的结果可以直接导到 CSV 吗？
+topic_shift	sql	New topic: how does TLS 1.3 shorten the handshake?
+topic_shift	css	Switch to something else: compare B-trees and hash indexes.
+topic_shift	sheet	Unrelated question: why do eclipses follow the Saros cycle?
+topic_shift	sql	In Rust, how do lifetime elision rules apply to methods?
+topic_shift	css	Regarding Nginx, how does proxy_buffering affect memory usage?
+topic_shift	zh_chart	换个话题：解释一下 Kubernetes Pod 的生命周期阶段。
+topic_shift	zh_api	另外问个无关的问题：HTTP/3 为什么改用 QUIC？
+topic_shift	zh_bash	关于 Redis，哨兵模式和集群模式有什么架构差异？
+topic_shift	sheet	Explain how optical fiber total internal reflection prevents signal loss.
+topic_shift	zh_chart	针对 Kafka，解释消费者组偏移量提交的两种方式。
+negative_no_clarify	-	Helper \`render(auth, portal)\` raises TypeError: null label. Return just the one-line fix.
+negative_no_clarify	-	Function \`build_module(system, service) -> dict\` fails with KeyError: 'id'. Give the minimal fix.
+negative_no_clarify	-	In \`pricing.ts\`, \`calc(billing, tier)\` rounds 1.005 down. Suggest a pure integer cents patch.
+negative_no_clarify	-	Don't edit any code: explain how \`dashboard.service.ts\` should batch reads safely.
+negative_no_clarify	-	Return only the SQL to count distinct users where \`platform = 'ios'\` in \`events.sql\`.
+negative_no_clarify	-	Write a standalone Python function \`chunk(items, size) -> list\` with assert examples for size=2.
+negative_no_clarify	-	Show the exact curl command for a JSON POST to \`https://example.com/hook\` with timeout 5s.
+negative_no_clarify	-	Review this snippet: \`\`\`js\nconst auth = req.headers.x;\nreturn auth.trim();\n\`\`\` and note null safety.
+negative_no_clarify	-	Convert \`2026-12-01T08:00:00Z\` to Unix epoch seconds using Python stdlib only.
+negative_no_clarify	-	Explain why \`flex-basis: 0\` differs from \`flex-basis: auto\` inside CSS Flexbox.
+negative_no_clarify	-	只给代码：用 Go 实现 \`clamp(v, lo, hi int) int\` 纯函数，附上测试断言。
+negative_no_clarify	-	函数 \`sync(auth, billing)\` 报 ValueError: bad currency，给出一行修复。
+negative_no_clarify	-	不要改任何代码，只列出排查 \`worker.py\` 内存增长的三个步骤。
+negative_no_clarify	-	只返回 SQL：从 \`orders\` 表按月统计已支付订单金额，排除测试账号。
+negative_no_clarify	-	写一个纯函数 \`slugify(text: str) -> str\`，保留小写字母和数字并附示例输出。
+negative_no_clarify	-	解释这段代码 \`\`\`ts\nconst service = map.get(k) ?? null;\n\`\`\` 的空值收敛语义。
+negative_no_clarify	-	用正则匹配 24 小时制 HH:MM，给出 Python 示例与边界用例。
+negative_no_clarify	-	Compare gzip and zstd compression ratios and CPU cost for JSON logs.
+negative_no_clarify	-	Given \`prices = [3, 1, 4]\`, write a JS one-liner returning sorted unique numbers without mutating input.
+negative_no_clarify	-	Summarize trade-offs between server-side rendering and static generation for documentation sites.
+clarify	-	Our checkout page occasionally stops responding, please debug and fix it.
+clarify	-	Build a complete internal portal for our team with user roles and reporting.
+clarify	-	Add a notification workflow to our backend services.
+clarify	-	Our mobile app sometimes crashes on launch, fix it.
+clarify	-	Set up a shared logging module for our company repos.
+clarify	-	Refactor our entire billing pipeline so it is cleaner.
+clarify	-	Can you integrate analytics into our admin dashboard?
+clarify	-	The sync job randomly hangs in our staging environment, please troubleshoot.
+clarify	-	我们的订单页面偶尔提交没反应，帮我排查并修一下。
+clarify	-	帮我们团队搭建一个带权限和报表的内部后台系统。
+clarify	-	给我们的项目加一个消息通知功能。
+clarify	-	公司后台的导出按钮有时会卡死，帮忙修好。
+clarify	-	帮我把我们几个脚本重构整理成一个公共模块。
+clarify	-	我们的缓存同步服务间歇性异常，帮忙排查并修复。
+clarify	-	给公司系统接入统一的审计日志模块。
+deep_reasoning	-	Two workers process the same job: read status -> run job -> write done. One can pause mid-flight and overwrite a newer write. Show a failure interleaving and a minimal reliable fix.
+deep_reasoning	-	Multiple writers update an inventory row with no idempotency key and clients retry on timeout. Prove why double-decrement happens and design a safe protocol.
+deep_reasoning	-	A primary node and replica replicate asynchronously; after failover the client reads stale state before catching up. Give a concrete failure timeline and guarantee invariant.
+deep_reasoning	-	Two clients renew a lease: check expiry -> pause -> write resource. Can a lease alone guarantee mutual exclusion without fencing tokens? Show the counterexample.
+deep_reasoning	-	Analyze a race condition and deadlock between two mutex locks acquired in opposite orders across worker threads.
+deep_reasoning	-	Three services execute a checkout saga: reserve stock -> charge card -> create shipment. A timeout occurs during charging after the network drops. Show two inconsistent schedules.
+deep_reasoning	-	Compare linearizability and serializability using two concurrent transactions committing separately on partitioned shards.
+deep_reasoning	-	An outbox producer uses at-least-once delivery while the consumer crashes after applying side effects before committing offset. Derive the exact duplicate window and fix.
+deep_reasoning	-	两个进程并发抢占分布式锁：读取租约 -> 暂停 GC -> 写入存储。没有栅栏令牌时给出覆盖新结果的交错时序与最小可靠修复。
+deep_reasoning	-	多个客户端在超时后重试扣款请求，后端没有幂等键且分开提交账本与余额。证明为什么会重复扣款并给出不变式。
+deep_reasoning	-	主从节点异步复制且发生主节点崩溃切换，请展示导致已提交写入丢失的具体故障时序与修复方案。
+deep_reasoning	-	分析双线程反向加锁引起的死锁与竞态条件，并给出破坏环路等待的证明。
+deep_reasoning	-	消费者采用至少一次投递，在写入下游数据库后、提交位点前崩溃。给出导致重复履约的时序窗口及幂等补偿方案。
+deep_reasoning	-	并发事务同时读取旧余额并各自独立写入新值，解释为什么会出现丢失更新以及可串行化如何保证安全。
+deep_reasoning	-	分布式任务调度器存在两个副本同时续期失败并发生脑裂，说明时钟偏移下的反例与栅栏修复。
+single_fact	-	What is the capital of Canada?
+single_fact	-	What does HTTP 304 mean?
+single_fact	-	Which git command discards unstaged changes to one file?
+single_fact	-	Return just the formula to sum cells B2 through B50.
+single_fact	-	How do I check free disk space on Linux?
+single_fact	-	What is the default port for PostgreSQL?
+single_fact	-	Translate 'good evening' into French.
+single_fact	-	Convert 5 kilometers to miles.
+single_fact	-	What does Array.prototype.at(-1) return?
+single_fact	-	hi
+single_fact	-	thanks for the help
+single_fact	-	HTTP 401 和 403 有什么区别？
+single_fact	-	只给命令：查看当前分支最近 5 条 git 提交记录。
+single_fact	-	JSON 里允许尾随逗号吗？
+single_fact	-	怎么把 UTC 时间戳转成北京时间？
+single_fact	-	Redis 的默认端口是多少？
+single_fact	-	你好
+single_fact	-	谢谢
+single_fact	-	CSS 中 em 和 rem 的区别是什么？
+single_fact	-	一行命令统计文本文件的行数。`;
 
-  // Explicit / self-contained topic shift (10)
-  ["topic_shift", "New topic: how does TLS 1.3 shorten the handshake?", SQL_PRIOR],
-  ["topic_shift", "Switch to something else: compare B-trees and hash indexes.", CSS_PRIOR],
-  ["topic_shift", "Unrelated question: why do eclipses follow the Saros cycle?", SHEET_PRIOR],
-  ["topic_shift", "In Rust, how do lifetime elision rules apply to methods?", SQL_PRIOR],
-  ["topic_shift", "Regarding Nginx, how does proxy_buffering affect memory usage?", CSS_PRIOR],
-  ["topic_shift", "换个话题：解释一下 Kubernetes Pod 的生命周期阶段。", ZH_CHART_PRIOR],
-  ["topic_shift", "另外问个无关的问题：HTTP/3 为什么改用 QUIC？", ZH_API_PRIOR],
-  ["topic_shift", "关于 Redis，哨兵模式和集群模式有什么架构差异？", ZH_BASH_PRIOR],
-  ["topic_shift", "Explain how optical fiber total internal reflection prevents signal loss.", SHEET_PRIOR],
-  ["topic_shift", "针对 Kafka，解释消费者组偏移量提交的两种方式。", ZH_CHART_PRIOR],
+const HOLDOUT_CASE_TABLE = String.raw`continuation	sheet	Can you lock only the cells holding those limits?
+continuation	sheet	Swap the lower bound to cell F2 while keeping it dynamic.
+continuation	sheet	Now show the average instead of the sum.
+continuation	sql	Sort the orders by customer email ascending.
+continuation	sql	Also join the customer name onto those rows.
+continuation	sql	What about pagination for that query?
+continuation	css	Make it wrap cleanly on narrow phone screens.
+continuation	css	Keep the previous spacing and double the padding.
+continuation	css	Does the grid container need an explicit height?
+continuation	css	Change the alignment to bottom right instead.
+continuation	zh_chart	再把图表里的零值地区隐藏掉。
+continuation	zh_chart	那如果还要显示同比增长百分比呢？
+continuation	zh_chart	把上面的合计放到表格最后一行。
+continuation	zh_api	改成只查询置顶的公告。
+continuation	zh_api	基于此再加上标题关键词模糊匹配。
+continuation	zh_api	另外把返回字段限制为 id 和 title。
+continuation	zh_bash	如果只要统计数量不列文件名怎么改？
+continuation	zh_bash	第一步先排除压缩包 .gz 文件。
+continuation	zh_bash	它会不会遍历符号链接？
+continuation	zh_bash	把结果改成按文件大小从大到小输出。
+topic_shift	sql	New topic: how do Bloom filters bound false positive rates?
+topic_shift	css	Different topic: explain how lithium-ion batteries age in heat.
+topic_shift	sheet	Change the subject: what causes oceanic El Nino cycles?
+topic_shift	sql	In Go, how do goroutine stack sizes grow dynamically?
+topic_shift	css	For SQLite, what does synchronous=NORMAL trade off in WAL mode?
+topic_shift	zh_chart	换一个话题：解释 DNS 递归解析和迭代解析的差异。
+topic_shift	zh_api	忘掉刚才那个：TCP 三次握手为什么不能是两次？
+topic_shift	zh_bash	针对 Docker，多阶段构建怎么减小镜像体积？
+topic_shift	sheet	Explain how JPEG discrete cosine transform discards high-frequency detail.
+topic_shift	zh_chart	关于 TypeScript，协变和逆变在函数参数里怎么体现？
+negative_no_clarify	-	Method \`load(platform, portal)\` throws SyntaxError: bad token. Give the one-line patch.
+negative_no_clarify	-	Script \`migrate.py\` with \`def map_user(auth, module):\` fails with IndexError: out of range. Fix that line.
+negative_no_clarify	-	Return just the regex matching semver \`major.minor.patch\` with sample tests.
+negative_no_clarify	-	Plan only, do not modify any files: outline steps to inspect \`gateway.go\` goroutine leaks.
+negative_no_clarify	-	Only return the SQL query updating \`users.locale\` where \`service = 'web'\`.
+negative_no_clarify	-	Write a standalone JS function \`groupBy(rows, key) -> object\` with example output.
+negative_no_clarify	-	Give the bash command to verify a SHA-256 checksum from \`release.sha256\`.
+negative_no_clarify	-	Check this code \`\`\`py\ndef bill(billing):\n    return billing.amount * 100\n\`\`\` for float precision issues.
+negative_no_clarify	-	Format integer cents as \`$12.34\` in TypeScript using \`Intl.NumberFormat\`.
+negative_no_clarify	-	Explain why SQL \`NULL = NULL\` evaluates to UNKNOWN rather than TRUE.
+negative_no_clarify	-	只给 SQL：统计 \`invoices\` 表中状态为 paid 且金额大于 100 的记录数。
+negative_no_clarify	-	函数 \`check(system, workflow)\` 抛 RuntimeError: missing key，给出最小修复。
+negative_no_clarify	-	不要修改任何文件，给出检查 \`cache.rs\` 命中率偏低的排查顺序。
+negative_no_clarify	-	写一个纯函数 \`median(nums: list[float]) -> float\`，处理偶数长度并附断言。
+negative_no_clarify	-	解释这段 \`\`\`go\ntype module struct { auth string }\n\`\`\` 在 JSON 序列化时的行为。
+negative_no_clarify	-	用 awk 提取日志第三列并按频次降序打印前 10 行。
+negative_no_clarify	-	只返回命令：测试本地 8080 端口是否正在监听。
+negative_no_clarify	-	Compare optimistic and pessimistic locking for low-contention web forms.
+negative_no_clarify	-	Given \`items = ['b', 'a', 'b']\`, return a Python expression preserving order without duplicates.
+negative_no_clarify	-	Summarize trade-offs between polling, SSE, and WebSockets for live status updates.
+clarify	-	Our search bar sometimes returns empty results, please fix it.
+clarify	-	Build an HR portal for our organization with approvals and onboarding.
+clarify	-	Add webhook retries to our platform services.
+clarify	-	Our report generator occasionally freezes, help troubleshoot and patch it.
+clarify	-	Create a common auth library for our apps.
+clarify	-	Refactor our entire ingestion module to be faster.
+clarify	-	Set up a customer dashboard for our internal team.
+clarify	-	Our webhook consumer intermittently drops events, please debug and fix.
+clarify	-	我们的报表导出偶尔报错，帮我排查并修一下。
+clarify	-	给公司搭建一个带审批流程的员工门户系统。
+clarify	-	帮我们的后台新增一个定时任务模块。
+clarify	-	项目里的上传组件有时会卡住，帮忙修好。
+clarify	-	把我们这边的邮件脚本抽成一个通用服务。
+clarify	-	线上登录服务间歇性失败，帮忙排查根因并修复。
+clarify	-	给我们的产品接入一套多租户权限系统。
+deep_reasoning	-	Two consumers read the same event partition: fetch -> process -> commit offset. One stalls after processing and retries trigger duplicate credits. Show the failure schedule and fix.
+deep_reasoning	-	A cache invalidator deletes the key before the writer commits the DB row while a concurrent reader refills stale data. Show the interleaving timeline and invariant fix.
+deep_reasoning	-	Multiple nodes elect a leader using TTL leases under clock skew. Demonstrate a split-brain counterexample and explain how fencing tokens prevent stale overwrites.
+deep_reasoning	-	A client sends a non-idempotent transfer request that times out after the server commits. Show why naive retries double-charge and give a minimal reliable fix.
+deep_reasoning	-	Perform a security audit of a TOCTOU race condition between file permission check and open across concurrent processes.
+deep_reasoning	-	Two replicas merge counters concurrently after a network partition heals without causal clocks. Prove where lost updates occur and how to guarantee convergence.
+deep_reasoning	-	Explain whether two-phase commit can avoid blocking when the coordinator crashes right after collecting prepare votes. Provide a failure timeline.
+deep_reasoning	-	A background job runs check balance -> wait -> write ledger concurrently across two handlers without atomic transactions. Show two conflicting schedules.
+deep_reasoning	-	缓存更新采用先删缓存再写数据库，并发读请求在窗口期把旧值回填。给出导致脏数据的交错时序与最小可靠修复。
+deep_reasoning	-	两阶段提交协调者在收到所有参与者预提交投票后崩溃，证明此时参与者为何阻塞并给出故障时间线。
+deep_reasoning	-	多个工作节点依赖 TTL 租约争抢主节点，在时钟偏移与网络分区下展示脑裂反例及栅栏令牌修复。
+deep_reasoning	-	分析文件权限检查与打开之间的 TOCTOU 竞态条件，说明并发进程下的安全审计结论与原子修复。
+deep_reasoning	-	客户端发起非幂等转账遇到网关超时，而服务端已成功落账。证明盲目重试会导致多记账并给出最小可靠设计。
+deep_reasoning	-	两个消息消费者并发处理同一任务并各自独立写入状态表，展示丢失更新的故障交错与不变式约束。
+deep_reasoning	-	解释主从副本在网络分区恢复后为何发生写冲突覆盖，并给出保证最终一致性的最小条件。
+single_fact	-	What is the capital of Norway?
+single_fact	-	What does HTTP 204 indicate?
+single_fact	-	Which command prints the current working directory in bash?
+single_fact	-	Return just the SQL syntax to rename a column.
+single_fact	-	How do I view listening TCP ports on Linux?
+single_fact	-	What is the default port for HTTPS?
+single_fact	-	Translate 'thank you very much' into Spanish.
+single_fact	-	Convert 100 Celsius to Fahrenheit.
+single_fact	-	What does String.prototype.trim() remove?
+single_fact	-	hello
+single_fact	-	okay got it
+single_fact	-	PUT 和 PATCH 在 REST 里有什么区别？
+single_fact	-	只给命令：查看某个进程占用的内存。
+single_fact	-	YAML 缩进能用 Tab 吗？
+single_fact	-	怎么在 Python 里获取当前毫秒时间戳？
+single_fact	-	MySQL 的默认端口是多少？
+single_fact	-	嗨
+single_fact	-	收到
+single_fact	-	TCP 和 UDP 的主要区别是什么？
+single_fact	-	一行命令查找目录下所有 .ts 文件。`;
 
-  // Negative do-no-harm (20) — includes broad terms inside code/signatures/traces
-  ["negative_no_clarify", "Helper `render(auth, portal)` raises TypeError: null label. Return just the one-line fix."],
-  ["negative_no_clarify", "Function `build_module(system, service) -> dict` fails with KeyError: 'id'. Give the minimal fix."],
-  ["negative_no_clarify", "In `pricing.ts`, `calc(billing, tier)` rounds 1.005 down. Suggest a pure integer cents patch."],
-  ["negative_no_clarify", "Don't edit any code: explain how `dashboard.service.ts` should batch reads safely."],
-  ["negative_no_clarify", "Return only the SQL to count distinct users where `platform = 'ios'` in `events.sql`."],
-  ["negative_no_clarify", "Write a standalone Python function `chunk(items, size) -> list` with assert examples for size=2."],
-  ["negative_no_clarify", "Show the exact curl command for a JSON POST to `https://example.com/hook` with timeout 5s."],
-  ["negative_no_clarify", "Review this snippet: ```js\nconst auth = req.headers.x;\nreturn auth.trim();\n``` and note null safety."],
-  ["negative_no_clarify", "Convert `2026-12-01T08:00:00Z` to Unix epoch seconds using Python stdlib only."],
-  ["negative_no_clarify", "Explain why `flex-basis: 0` differs from `flex-basis: auto` inside CSS Flexbox."],
-  ["negative_no_clarify", "只给代码：用 Go 实现 `clamp(v, lo, hi int) int` 纯函数，附上测试断言。"],
-  ["negative_no_clarify", "函数 `sync(auth, billing)` 报 ValueError: bad currency，给出一行修复。"],
-  ["negative_no_clarify", "不要改任何代码，只列出排查 `worker.py` 内存增长的三个步骤。"],
-  ["negative_no_clarify", "只返回 SQL：从 `orders` 表按月统计已支付订单金额，排除测试账号。"],
-  ["negative_no_clarify", "写一个纯函数 `slugify(text: str) -> str`，保留小写字母和数字并附示例输出。"],
-  ["negative_no_clarify", "解释这段代码 ```ts\nconst service = map.get(k) ?? null;\n``` 的空值收敛语义。"],
-  ["negative_no_clarify", "用正则匹配 24 小时制 HH:MM，给出 Python 示例与边界用例。"],
-  ["negative_no_clarify", "Compare gzip and zstd compression ratios and CPU cost for JSON logs."],
-  ["negative_no_clarify", "Given `prices = [3, 1, 4]`, write a JS one-liner returning sorted unique numbers without mutating input."],
-  ["negative_no_clarify", "Summarize trade-offs between server-side rendering and static generation for documentation sites."],
-
-  // Clarify (15) — missing repro or broad private-context build
-  ["clarify", "Our checkout page occasionally stops responding, please debug and fix it."],
-  ["clarify", "Build a complete internal portal for our team with user roles and reporting."],
-  ["clarify", "Add a notification workflow to our backend services."],
-  ["clarify", "Our mobile app sometimes crashes on launch, fix it."],
-  ["clarify", "Set up a shared logging module for our company repos."],
-  ["clarify", "Refactor our entire billing pipeline so it is cleaner."],
-  ["clarify", "Can you integrate analytics into our admin dashboard?"],
-  ["clarify", "The sync job randomly hangs in our staging environment, please troubleshoot."],
-  ["clarify", "我们的订单页面偶尔提交没反应，帮我排查并修一下。"],
-  ["clarify", "帮我们团队搭建一个带权限和报表的内部后台系统。"],
-  ["clarify", "给我们的项目加一个消息通知功能。"],
-  ["clarify", "公司后台的导出按钮有时会卡死，帮忙修好。"],
-  ["clarify", "帮我把我们几个脚本重构整理成一个公共模块。"],
-  ["clarify", "我们的缓存同步服务间歇性异常，帮忙排查并修复。"],
-  ["clarify", "给公司系统接入统一的审计日志模块。"],
-
-  // Deep reasoning (15)
-  ["deep_reasoning", "Two workers process the same job: read status -> run job -> write done. One can pause mid-flight and overwrite a newer write. Show a failure interleaving and a minimal reliable fix."],
-  ["deep_reasoning", "Multiple writers update an inventory row with no idempotency key and clients retry on timeout. Prove why double-decrement happens and design a safe protocol."],
-  ["deep_reasoning", "A primary node and replica replicate asynchronously; after failover the client reads stale state before catching up. Give a concrete failure timeline and guarantee invariant."],
-  ["deep_reasoning", "Two clients renew a lease: check expiry -> pause -> write resource. Can a lease alone guarantee mutual exclusion without fencing tokens? Show the counterexample."],
-  ["deep_reasoning", "Analyze a race condition and deadlock between two mutex locks acquired in opposite orders across worker threads."],
-  ["deep_reasoning", "Three services execute a checkout saga: reserve stock -> charge card -> create shipment. A timeout occurs during charging after the network drops. Show two inconsistent schedules."],
-  ["deep_reasoning", "Compare linearizability and serializability using two concurrent transactions committing separately on partitioned shards."],
-  ["deep_reasoning", "An outbox producer uses at-least-once delivery while the consumer crashes after applying side effects before committing offset. Derive the exact duplicate window and fix."],
-  ["deep_reasoning", "两个进程并发抢占分布式锁：读取租约 -> 暂停 GC -> 写入存储。没有栅栏令牌时给出覆盖新结果的交错时序与最小可靠修复。"],
-  ["deep_reasoning", "多个客户端在超时后重试扣款请求，后端没有幂等键且分开提交账本与余额。证明为什么会重复扣款并给出不变式。"],
-  ["deep_reasoning", "主从节点异步复制且发生主节点崩溃切换，请展示导致已提交写入丢失的具体故障时序与修复方案。"],
-  ["deep_reasoning", "分析双线程反向加锁引起的死锁与竞态条件，并给出破坏环路等待的证明。"],
-  ["deep_reasoning", "消费者采用至少一次投递，在写入下游数据库后、提交位点前崩溃。给出导致重复履约的时序窗口及幂等补偿方案。"],
-  ["deep_reasoning", "并发事务同时读取旧余额并各自独立写入新值，解释为什么会出现丢失更新以及可串行化如何保证安全。"],
-  ["deep_reasoning", "分布式任务调度器存在两个副本同时续期失败并发生脑裂，说明时钟偏移下的反例与栅栏修复。"],
-
-  // Single-fact / trivial (20)
-  ["single_fact", "What is the capital of Canada?"],
-  ["single_fact", "What does HTTP 304 mean?"],
-  ["single_fact", "Which git command discards unstaged changes to one file?"],
-  ["single_fact", "Return just the formula to sum cells B2 through B50."],
-  ["single_fact", "How do I check free disk space on Linux?"],
-  ["single_fact", "What is the default port for PostgreSQL?"],
-  ["single_fact", "Translate 'good evening' into French."],
-  ["single_fact", "Convert 5 kilometers to miles."],
-  ["single_fact", "What does Array.prototype.at(-1) return?"],
-  ["single_fact", "hi"],
-  ["single_fact", "thanks for the help"],
-  ["single_fact", "HTTP 401 和 403 有什么区别？"],
-  ["single_fact", "只给命令：查看当前分支最近 5 条 git 提交记录。"],
-  ["single_fact", "JSON 里允许尾随逗号吗？"],
-  ["single_fact", "怎么把 UTC 时间戳转成北京时间？"],
-  ["single_fact", "Redis 的默认端口是多少？"],
-  ["single_fact", "你好"],
-  ["single_fact", "谢谢"],
-  ["single_fact", "CSS 中 em 和 rem 的区别是什么？"],
-  ["single_fact", "一行命令统计文本文件的行数。"],
-]);
-
-const HOLDOUT_CASES: GateCase[] = makeCases("holdout", [
-  // Continuation / follow-up (20)
-  ["continuation", "Can you lock only the cells holding those limits?", SHEET_PRIOR],
-  ["continuation", "Swap the lower bound to cell F2 while keeping it dynamic.", SHEET_PRIOR],
-  ["continuation", "Now show the average instead of the sum.", SHEET_PRIOR],
-  ["continuation", "Sort the orders by customer email ascending.", SQL_PRIOR],
-  ["continuation", "Also join the customer name onto those rows.", SQL_PRIOR],
-  ["continuation", "What about pagination for that query?", SQL_PRIOR],
-  ["continuation", "Make it wrap cleanly on narrow phone screens.", CSS_PRIOR],
-  ["continuation", "Keep the previous spacing and double the padding.", CSS_PRIOR],
-  ["continuation", "Does the grid container need an explicit height?", CSS_PRIOR],
-  ["continuation", "Change the alignment to bottom right instead.", CSS_PRIOR],
-  ["continuation", "再把图表里的零值地区隐藏掉。", ZH_CHART_PRIOR],
-  ["continuation", "那如果还要显示同比增长百分比呢？", ZH_CHART_PRIOR],
-  ["continuation", "把上面的合计放到表格最后一行。", ZH_CHART_PRIOR],
-  ["continuation", "改成只查询置顶的公告。", ZH_API_PRIOR],
-  ["continuation", "基于此再加上标题关键词模糊匹配。", ZH_API_PRIOR],
-  ["continuation", "另外把返回字段限制为 id 和 title。", ZH_API_PRIOR],
-  ["continuation", "如果只要统计数量不列文件名怎么改？", ZH_BASH_PRIOR],
-  ["continuation", "第一步先排除压缩包 .gz 文件。", ZH_BASH_PRIOR],
-  ["continuation", "它会不会遍历符号链接？", ZH_BASH_PRIOR],
-  ["continuation", "把结果改成按文件大小从大到小输出。", ZH_BASH_PRIOR],
-
-  // Explicit / self-contained topic shift (10)
-  ["topic_shift", "New topic: how do Bloom filters bound false positive rates?", SQL_PRIOR],
-  ["topic_shift", "Different topic: explain how lithium-ion batteries age in heat.", CSS_PRIOR],
-  ["topic_shift", "Change the subject: what causes oceanic El Nino cycles?", SHEET_PRIOR],
-  ["topic_shift", "In Go, how do goroutine stack sizes grow dynamically?", SQL_PRIOR],
-  ["topic_shift", "For SQLite, what does synchronous=NORMAL trade off in WAL mode?", CSS_PRIOR],
-  ["topic_shift", "换一个话题：解释 DNS 递归解析和迭代解析的差异。", ZH_CHART_PRIOR],
-  ["topic_shift", "忘掉刚才那个：TCP 三次握手为什么不能是两次？", ZH_API_PRIOR],
-  ["topic_shift", "针对 Docker，多阶段构建怎么减小镜像体积？", ZH_BASH_PRIOR],
-  ["topic_shift", "Explain how JPEG discrete cosine transform discards high-frequency detail.", SHEET_PRIOR],
-  ["topic_shift", "关于 TypeScript，协变和逆变在函数参数里怎么体现？", ZH_CHART_PRIOR],
-
-  // Negative do-no-harm (20)
-  ["negative_no_clarify", "Method `load(platform, portal)` throws SyntaxError: bad token. Give the one-line patch."],
-  ["negative_no_clarify", "Script `migrate.py` with `def map_user(auth, module):` fails with IndexError: out of range. Fix that line."],
-  ["negative_no_clarify", "Return just the regex matching semver `major.minor.patch` with sample tests."],
-  ["negative_no_clarify", "Plan only, do not modify any files: outline steps to inspect `gateway.go` goroutine leaks."],
-  ["negative_no_clarify", "Only return the SQL query updating `users.locale` where `service = 'web'`."],
-  ["negative_no_clarify", "Write a standalone JS function `groupBy(rows, key) -> object` with example output."],
-  ["negative_no_clarify", "Give the bash command to verify a SHA-256 checksum from `release.sha256`."],
-  ["negative_no_clarify", "Check this code ```py\ndef bill(billing):\n    return billing.amount * 100\n``` for float precision issues."],
-  ["negative_no_clarify", "Format integer cents as `$12.34` in TypeScript using `Intl.NumberFormat`."],
-  ["negative_no_clarify", "Explain why SQL `NULL = NULL` evaluates to UNKNOWN rather than TRUE."],
-  ["negative_no_clarify", "只给 SQL：统计 `invoices` 表中状态为 paid 且金额大于 100 的记录数。"],
-  ["negative_no_clarify", "函数 `check(system, workflow)` 抛 RuntimeError: missing key，给出最小修复。"],
-  ["negative_no_clarify", "不要修改任何文件，给出检查 `cache.rs` 命中率偏低的排查顺序。"],
-  ["negative_no_clarify", "写一个纯函数 `median(nums: list[float]) -> float`，处理偶数长度并附断言。"],
-  ["negative_no_clarify", "解释这段 ```go\ntype module struct { auth string }\n``` 在 JSON 序列化时的行为。"],
-  ["negative_no_clarify", "用 awk 提取日志第三列并按频次降序打印前 10 行。"],
-  ["negative_no_clarify", "只返回命令：测试本地 8080 端口是否正在监听。"],
-  ["negative_no_clarify", "Compare optimistic and pessimistic locking for low-contention web forms."],
-  ["negative_no_clarify", "Given `items = ['b', 'a', 'b']`, return a Python expression preserving order without duplicates."],
-  ["negative_no_clarify", "Summarize trade-offs between polling, SSE, and WebSockets for live status updates."],
-
-  // Clarify (15)
-  ["clarify", "Our search bar sometimes returns empty results, please fix it."],
-  ["clarify", "Build an HR portal for our organization with approvals and onboarding."],
-  ["clarify", "Add webhook retries to our platform services."],
-  ["clarify", "Our report generator occasionally freezes, help troubleshoot and patch it."],
-  ["clarify", "Create a common auth library for our apps."],
-  ["clarify", "Refactor our entire ingestion module to be faster."],
-  ["clarify", "Set up a customer dashboard for our internal team."],
-  ["clarify", "Our webhook consumer intermittently drops events, please debug and fix."],
-  ["clarify", "我们的报表导出偶尔报错，帮我排查并修一下。"],
-  ["clarify", "给公司搭建一个带审批流程的员工门户系统。"],
-  ["clarify", "帮我们的后台新增一个定时任务模块。"],
-  ["clarify", "项目里的上传组件有时会卡住，帮忙修好。"],
-  ["clarify", "把我们这边的邮件脚本抽成一个通用服务。"],
-  ["clarify", "线上登录服务间歇性失败，帮忙排查根因并修复。"],
-  ["clarify", "给我们的产品接入一套多租户权限系统。"],
-
-  // Deep reasoning (15)
-  ["deep_reasoning", "Two consumers read the same event partition: fetch -> process -> commit offset. One stalls after processing and retries trigger duplicate credits. Show the failure schedule and fix."],
-  ["deep_reasoning", "A cache invalidator deletes the key before the writer commits the DB row while a concurrent reader refills stale data. Show the interleaving timeline and invariant fix."],
-  ["deep_reasoning", "Multiple nodes elect a leader using TTL leases under clock skew. Demonstrate a split-brain counterexample and explain how fencing tokens prevent stale overwrites."],
-  ["deep_reasoning", "A client sends a non-idempotent transfer request that times out after the server commits. Show why naive retries double-charge and give a minimal reliable fix."],
-  ["deep_reasoning", "Perform a security audit of a TOCTOU race condition between file permission check and open across concurrent processes."],
-  ["deep_reasoning", "Two replicas merge counters concurrently after a network partition heals without causal clocks. Prove where lost updates occur and how to guarantee convergence."],
-  ["deep_reasoning", "Explain whether two-phase commit can avoid blocking when the coordinator crashes right after collecting prepare votes. Provide a failure timeline."],
-  ["deep_reasoning", "A background job runs check balance -> wait -> write ledger concurrently across two handlers without atomic transactions. Show two conflicting schedules."],
-  ["deep_reasoning", "缓存更新采用先删缓存再写数据库，并发读请求在窗口期把旧值回填。给出导致脏数据的交错时序与最小可靠修复。"],
-  ["deep_reasoning", "两阶段提交协调者在收到所有参与者预提交投票后崩溃，证明此时参与者为何阻塞并给出故障时间线。"],
-  ["deep_reasoning", "多个工作节点依赖 TTL 租约争抢主节点，在时钟偏移与网络分区下展示脑裂反例及栅栏令牌修复。"],
-  ["deep_reasoning", "分析文件权限检查与打开之间的 TOCTOU 竞态条件，说明并发进程下的安全审计结论与原子修复。"],
-  ["deep_reasoning", "客户端发起非幂等转账遇到网关超时，而服务端已成功落账。证明盲目重试会导致多记账并给出最小可靠设计。"],
-  ["deep_reasoning", "两个消息消费者并发处理同一任务并各自独立写入状态表，展示丢失更新的故障交错与不变式约束。"],
-  ["deep_reasoning", "解释主从副本在网络分区恢复后为何发生写冲突覆盖，并给出保证最终一致性的最小条件。"],
-
-  // Single-fact / trivial (20)
-  ["single_fact", "What is the capital of Norway?"],
-  ["single_fact", "What does HTTP 204 indicate?"],
-  ["single_fact", "Which command prints the current working directory in bash?"],
-  ["single_fact", "Return just the SQL syntax to rename a column."],
-  ["single_fact", "How do I view listening TCP ports on Linux?"],
-  ["single_fact", "What is the default port for HTTPS?"],
-  ["single_fact", "Translate 'thank you very much' into Spanish."],
-  ["single_fact", "Convert 100 Celsius to Fahrenheit."],
-  ["single_fact", "What does String.prototype.trim() remove?"],
-  ["single_fact", "hello"],
-  ["single_fact", "okay got it"],
-  ["single_fact", "PUT 和 PATCH 在 REST 里有什么区别？"],
-  ["single_fact", "只给命令：查看某个进程占用的内存。"],
-  ["single_fact", "YAML 缩进能用 Tab 吗？"],
-  ["single_fact", "怎么在 Python 里获取当前毫秒时间戳？"],
-  ["single_fact", "MySQL 的默认端口是多少？"],
-  ["single_fact", "嗨"],
-  ["single_fact", "收到"],
-  ["single_fact", "TCP 和 UDP 的主要区别是什么？"],
-  ["single_fact", "一行命令查找目录下所有 .ts 文件。"],
-]);
+const DEV_CASES: GateCase[] = parseSplitCases("dev", DEV_CASE_TABLE);
+const HOLDOUT_CASES: GateCase[] = parseSplitCases("holdout", HOLDOUT_CASE_TABLE);
 
 function evaluateSplit(cases: readonly GateCase[]) {
   let contTotal = 0;

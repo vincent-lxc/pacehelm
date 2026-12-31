@@ -94,26 +94,12 @@ const VALID_PHASES = new Set<LifecyclePhase>([
   "awaiting_acceptance",
 ]);
 
-function matchesAny(patterns: readonly RegExp[], text: string): boolean {
-  for (const re of patterns) {
-    if (re.test(text)) return true;
-  }
-  return false;
-}
-
-function includesAny(phrases: readonly string[], text: string): boolean {
-  for (const phrase of phrases) {
-    if (text.includes(phrase)) return true;
-  }
-  return false;
-}
-
-function startsWithAny(prefixes: readonly string[], text: string): boolean {
-  for (const prefix of prefixes) {
-    if (text.startsWith(prefix)) return true;
-  }
-  return false;
-}
+const matchesAny = (patterns: readonly RegExp[], text: string): boolean =>
+  patterns.some((re) => re.test(text));
+const includesAny = (phrases: readonly string[], text: string): boolean =>
+  phrases.some((phrase) => text.includes(phrase));
+const startsWithAny = (prefixes: readonly string[], text: string): boolean =>
+  prefixes.some((prefix) => text.startsWith(prefix));
 
 function hasFencedCodeBlock(text: string): boolean {
   const first = text.indexOf("```");
@@ -254,26 +240,23 @@ const AMBIGUOUS_BROAD_ZH_TERMS = [
   "可配置", "生产可用", "正式版", "完整版", "跨项目", "多项目", "多服务", "多环境", "多租户",
 ] as const;
 
+function isAmbiguousBroadEnPair(w: string, next: string): boolean {
+  if (AMBIGUOUS_BROAD_EN_QUALIFIERS.has(w)) {
+    return w !== "reusable" || next === "version" || next === "versions";
+  }
+  if (AMBIGUOUS_BROAD_EN_CADENCES.has(w) && AMBIGUOUS_BROAD_EN_JOB_NOUNS.has(next)) {
+    return true;
+  }
+  return w === "multi" && AMBIGUOUS_BROAD_MULTI_SCOPES.has(next);
+}
+
 function hasAmbiguousBroadEnTokenPair(lower: string): boolean {
   const words = lower.match(/\w+/g) ?? [];
   for (let i = 0; i < words.length; i += 1) {
     const w = words[i]!;
-    if (AMBIGUOUS_BROAD_EN_WORDS.has(w)) {
-      return true;
-    }
+    if (AMBIGUOUS_BROAD_EN_WORDS.has(w)) return true;
     const next = words[i + 1];
-    if (!next) continue;
-    if (AMBIGUOUS_BROAD_EN_QUALIFIERS.has(w)) {
-      if (w !== "reusable" || next === "version" || next === "versions") {
-        return true;
-      }
-    }
-    if (AMBIGUOUS_BROAD_EN_CADENCES.has(w) && AMBIGUOUS_BROAD_EN_JOB_NOUNS.has(next)) {
-      return true;
-    }
-    if (w === "multi" && AMBIGUOUS_BROAD_MULTI_SCOPES.has(next)) {
-      return true;
-    }
+    if (next && isAmbiguousBroadEnPair(w, next)) return true;
   }
   return false;
 }
@@ -342,23 +325,38 @@ function isEnAckWordPair(tokens: readonly string[], idx: number): boolean {
   return tok === "got" && tokens[idx + 1] === "it";
 }
 
+const DIRECT_META_JUST_VERBS = new Set(["say", "reply", "respond", "acknowledge"]);
+const DIRECT_META_CONFIRM_VERBS = new Set(["confirm", "acknowledge", "respond"]);
+
+function matchesJustAck(tokens: readonly string[], i: number): boolean {
+  const tok = tokens[i]!;
+  if (tok !== "just" && tok !== "only") return false;
+  if (!DIRECT_META_JUST_VERBS.has(tokens[i + 1]!)) return false;
+  const targetIdx = tokens[i + 2] === "with" ? i + 3 : i + 2;
+  return isEnAckWordPair(tokens, targetIdx);
+}
+
+function matchesConfirmAck(tokens: readonly string[], i: number): boolean {
+  return (
+    DIRECT_META_CONFIRM_VERBS.has(tokens[i]!) &&
+    tokens[i + 1] === "with" &&
+    isEnAckWordPair(tokens, i + 2)
+  );
+}
+
+function matchesReplyAck(tokens: readonly string[], i: number): boolean {
+  if (tokens[i] !== "reply") return false;
+  let targetIdx = i + 1;
+  if (tokens[targetIdx] === "with") targetIdx += 1;
+  if (tokens[targetIdx] === "only") targetIdx += 1;
+  return isEnAckWordPair(tokens, targetIdx) && tokens[targetIdx] !== "ack";
+}
+
 function hasEnAckInstruction(lower: string): boolean {
   const tokens = lower.match(/\w+/g) ?? [];
   for (let i = 0; i < tokens.length - 1; i += 1) {
-    const tok = tokens[i]!;
-    const next = tokens[i + 1]!;
-    if (tok === "just" || tok === "only") {
-      if (next === "say" || next === "reply" || next === "respond" || next === "acknowledge") {
-        const targetIdx = tokens[i + 2] === "with" ? i + 3 : i + 2;
-        if (isEnAckWordPair(tokens, targetIdx)) return true;
-      }
-    } else if (tok === "confirm" || tok === "acknowledge" || tok === "respond") {
-      if (next === "with" && isEnAckWordPair(tokens, i + 2)) return true;
-    } else if (tok === "reply") {
-      let targetIdx = i + 1;
-      if (tokens[targetIdx] === "with") targetIdx += 1;
-      if (tokens[targetIdx] === "only") targetIdx += 1;
-      if (isEnAckWordPair(tokens, targetIdx) && tokens[targetIdx] !== "ack") return true;
+    if (matchesJustAck(tokens, i) || matchesConfirmAck(tokens, i) || matchesReplyAck(tokens, i)) {
+      return true;
     }
   }
   return false;
@@ -400,20 +398,24 @@ function hasZhHoldCue(trimmed: string): boolean {
   return false;
 }
 
+const ZH_QUOTE_OPENERS = new Set(['"', "'", "“", "「"]);
+
+function matchesZhAckAt(lower: string, start: number): boolean {
+  let cursor = start;
+  if (lower[cursor] === "我") cursor += 1;
+  while (cursor < lower.length && /\s/.test(lower[cursor]!)) cursor += 1;
+  if (cursor < lower.length && ZH_QUOTE_OPENERS.has(lower[cursor]!)) cursor += 1;
+  return ZH_ACK_WORDS.some((w) => lower.startsWith(w, cursor));
+}
+
 function hasZhAckReplyCue(lower: string): boolean {
   const markers = ["只回复", "先回复", "只回", "先回"] as const;
-  const quotes = new Set(['"', "'", "“", "「"]);
   for (const marker of markers) {
     let idx = lower.indexOf(marker);
     while (idx !== -1) {
-      let cursor = idx + marker.length;
-      if (lower[cursor] === "我") cursor += 1;
-      while (cursor < lower.length && /\s/.test(lower[cursor]!)) cursor += 1;
-      if (cursor < lower.length && quotes.has(lower[cursor]!)) cursor += 1;
-      if (ZH_ACK_WORDS.some((w) => lower.startsWith(w, cursor))) {
-        return true;
-      }
-      idx = lower.indexOf(marker, cursor);
+      const after = idx + marker.length;
+      if (matchesZhAckAt(lower, after)) return true;
+      idx = lower.indexOf(marker, after);
     }
   }
   return false;
@@ -609,28 +611,34 @@ function stemToken(raw: string): string {
   return lower;
 }
 
-function tokenizeDomainTerms(text: string): Set<string> {
-  const tokens = new Set<string>();
+function addAsciiDomainTerms(text: string, tokens: Set<string>): void {
   const asciiMatches = text.toLowerCase().match(/[a-z][a-z0-9_-]+/g) ?? [];
   for (const word of asciiMatches) {
-    if (!ASCII_STOP_WORDS.has(word)) {
-      const stemmed = stemToken(word);
-      if (!ASCII_STOP_WORDS.has(stemmed)) {
-        tokens.add(stemmed);
-      }
-    }
+    if (ASCII_STOP_WORDS.has(word)) continue;
+    const stemmed = stemToken(word);
+    if (!ASCII_STOP_WORDS.has(stemmed)) tokens.add(stemmed);
   }
+}
+
+function addCjkRunGrams(run: string, gramLen: number, tokens: Set<string>): void {
+  for (let i = 0; i <= run.length - gramLen; i += 1) {
+    const gram = run.slice(i, i + gramLen);
+    if (!CJK_FILLER_GRAMS.has(gram)) tokens.add(gram);
+  }
+}
+
+function addCjkDomainTerms(text: string, tokens: Set<string>): void {
   const cjkRuns = text.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
   for (const run of cjkRuns) {
-    for (let i = 0; i <= run.length - 2; i += 1) {
-      const gram2 = run.slice(i, i + 2);
-      if (!CJK_FILLER_GRAMS.has(gram2)) tokens.add(gram2);
-    }
-    for (let i = 0; i <= run.length - 3; i += 1) {
-      const gram3 = run.slice(i, i + 3);
-      if (!CJK_FILLER_GRAMS.has(gram3)) tokens.add(gram3);
-    }
+    addCjkRunGrams(run, 2, tokens);
+    addCjkRunGrams(run, 3, tokens);
   }
+}
+
+function tokenizeDomainTerms(text: string): Set<string> {
+  const tokens = new Set<string>();
+  addAsciiDomainTerms(text, tokens);
+  addCjkDomainTerms(text, tokens);
   return tokens;
 }
 
@@ -1290,18 +1298,37 @@ interface DirectPhaseParams {
   awaitsPayload: boolean;
 }
 
-function classifyDirectPhaseDetailed(params: DirectPhaseParams): CompareDeterministicResult {
-  const {
-    trimmed,
-    topicShiftP,
-    noEdit,
-    vetoAutoFresh,
-    explicitShift,
-    userOverlap,
-    hasPriorExchanges,
-    recentExchanges,
-    awaitsPayload,
-  } = params;
+interface TurnSignals {
+  stripped: string;
+  spec: ReturnType<typeof estimateSpecDensity>;
+  creation: boolean;
+  privRef: boolean;
+  analytical: boolean;
+  reasoning: ReturnType<typeof estimateReasoningDemand>;
+  missingRepro: boolean;
+  hasAuditOrExplain: boolean;
+  broadOnStripped: boolean;
+  hasBroadDeliverable: boolean;
+  isPackaging: boolean;
+  isDirectMeta: boolean;
+  isNumberedQaReply: boolean;
+  hasConcreteCode: boolean;
+  rawCodePayload: boolean;
+  meta: DeterministicMeta;
+  diff: ReturnType<typeof estimateDifficultyWithSignals>;
+}
+
+function extractTurnSignals(params: {
+  trimmed: string;
+  recentExchanges: readonly BriefExchange[];
+  noEdit: boolean;
+  vetoAutoFresh: boolean;
+  userOverlap: number;
+  hasPriorExchanges: boolean;
+  awaitsPayload: boolean;
+  includeNumberedQa: boolean;
+}): TurnSignals {
+  const { trimmed, recentExchanges, noEdit, vetoAutoFresh, userOverlap, hasPriorExchanges, awaitsPayload } = params;
   const stripped = stripCodeForLexicon(trimmed);
   const spec = estimateSpecDensity(trimmed);
   const creation = hasCreationOrChangeIntent(trimmed);
@@ -1317,10 +1344,13 @@ function classifyDirectPhaseDetailed(params: DirectPhaseParams): CompareDetermin
   const isDirectMeta =
     !creation && !missingRepro && !isPackaging && trimmed.length <= 220 && isDirectMetaInstruction(stripped);
   const isNumberedQaReply =
-    !creation && !missingRepro && !isPackaging && isRequirementClosure(trimmed, recentExchanges);
+    params.includeNumberedQa &&
+    !creation &&
+    !missingRepro &&
+    !isPackaging &&
+    isRequirementClosure(trimmed, recentExchanges);
   const hasConcreteCode = hasConcreteCodeExpression(trimmed);
   const rawCodePayload = hasRawCodePayload(trimmed, hasConcreteCode);
-
   const meta = computeDirectMeta({
     trimmed,
     stripped,
@@ -1342,7 +1372,6 @@ function classifyDirectPhaseDetailed(params: DirectPhaseParams): CompareDetermin
     noEdit,
     awaitsPayload,
   });
-
   const diff = estimateDifficultyWithSignals({
     trimmed,
     specScore: spec.score,
@@ -1353,172 +1382,254 @@ function classifyDirectPhaseDetailed(params: DirectPhaseParams): CompareDetermin
     reasoningDeep: reasoning.isDeep,
     constraintLoad,
   });
+  return {
+    stripped,
+    spec,
+    creation,
+    privRef,
+    analytical,
+    reasoning,
+    missingRepro,
+    hasAuditOrExplain,
+    broadOnStripped,
+    hasBroadDeliverable,
+    isPackaging,
+    isDirectMeta,
+    isNumberedQaReply,
+    hasConcreteCode,
+    rawCodePayload,
+    meta,
+    diff,
+  };
+}
 
+function shouldBlockClarifyForAnalytical(sig: TurnSignals): boolean {
+  return (
+    sig.reasoning.isDeep ||
+    sig.meta.isPureAnalyticalQuestion ||
+    (sig.analytical && sig.spec.score >= 1 && !sig.privRef && !sig.missingRepro)
+  );
+}
+
+function shouldEnterDirectClarify(sig: TurnSignals, noEdit: boolean, hasPriorExchanges: boolean): boolean {
+  if (noEdit || shouldBlockClarifyForAnalytical(sig) || sig.isDirectMeta || sig.isNumberedQaReply) {
+    return false;
+  }
+  if (sig.meta.hasConcreteActionSpec || sig.spec.score > 2) return false;
+  const hasScopeVerb =
+    sig.creation || sig.missingRepro || sig.isPackaging || (hasPriorExchanges && sig.hasBroadDeliverable);
+  const hasAmbiguousTarget =
+    sig.privRef || sig.missingRepro || sig.broadOnStripped || sig.hasBroadDeliverable || sig.isPackaging;
+  return hasScopeVerb && hasAmbiguousTarget;
+}
+
+function isClearStandaloneShiftTurn(
+  sig: TurnSignals,
+  trimmed: string,
+  explicitShift: boolean,
+  topicShiftP: number,
+): boolean {
+  if (topicShiftP < 0.84 || sig.missingRepro || sig.privRef || sig.isPackaging) return false;
+  if (sig.spec.hasErrorOrTrace || sig.rawCodePayload) return false;
+  if (hasFencedCodeBlock(trimmed) && !explicitShift && !hasNewTopicFrame(trimmed)) return false;
+  return !(sig.creation && (sig.broadOnStripped || sig.hasBroadDeliverable) && sig.spec.score <= 2);
+}
+
+function isShortDeltaTurn(
+  sig: TurnSignals,
+  trimmed: string,
+  hasPriorExchanges: boolean,
+  vetoAutoFresh: boolean,
+): boolean {
+  if (!hasPriorExchanges || !vetoAutoFresh || trimmed.length > 50) return false;
+  if (sig.creation || sig.missingRepro || sig.broadOnStripped || sig.hasBroadDeliverable) return false;
+  if (sig.isPackaging || sig.analytical || sig.hasAuditOrExplain || sig.reasoning.isDeep) return false;
+  return isShortDeltaModifier(sig.stripped);
+}
+
+function isClearDirectNoJudgeTurn(params: {
+  sig: TurnSignals;
+  isShortDelta: boolean;
+  isShortSingleExchangeFollowUp: boolean;
+  hasPriorExchanges: boolean;
+  vetoAutoFresh: boolean;
+  explicitShift: boolean;
+  topicShiftP: number;
+}): boolean {
+  const { sig } = params;
+  if (sig.isNumberedQaReply || sig.isDirectMeta || params.isShortDelta || params.isShortSingleExchangeFollowUp) {
+    return true;
+  }
+  if (sig.rawCodePayload && !sig.creation && !sig.missingRepro && !sig.isPackaging) return true;
+  const highSpec = sig.meta.hasConcreteActionSpec && sig.spec.score >= 3 && !sig.privRef && !sig.missingRepro && !sig.isPackaging;
+  if (!highSpec) return false;
+  return !params.hasPriorExchanges || params.vetoAutoFresh || params.explicitShift || params.topicShiftP <= 0.15 || params.topicShiftP >= 0.84;
+}
+
+function buildDirectClarifyResult(
+  sig: TurnSignals,
+  trimmed: string,
+  topicShiftP: number,
+  reasons: string[],
+): CompareDeterministicResult {
+  const clarifyKind = classifyClarifyKind(trimmed);
+  const certainty: CompareJudgeCertainty =
+    sig.privRef || sig.missingRepro || sig.isPackaging ? "high" : "medium";
+  reasons.push(`clarify_${clarifyKind}`);
+  return buildDeterministicResult(
+    {
+      intentClarity: "ambiguous_needs_plan",
+      clarityP: 0.88,
+      topicShiftP,
+      planConfirmedP: 0,
+      needsIsolatedExecP: 0.25,
+      taskDifficulty: "standard",
+      taskDifficultyP: 0.82,
+      executionKind: "workspace_build",
+      executionKindP: 0.88,
+      verificationTier: "checkpoint",
+      verificationTierP: 0.72,
+    },
+    certainty,
+    reasons,
+    sig.meta,
+  );
+}
+
+function buildDirectTrivialResult(params: {
+  sig: TurnSignals;
+  topicShiftP: number;
+  noEdit: boolean;
+  hasPriorExchanges: boolean;
+  vetoAutoFresh: boolean;
+  explicitShift: boolean;
+  isShortSingleExchangeFollowUp: boolean;
+  reasons: string[];
+}): CompareDeterministicResult {
+  const { sig, topicShiftP, noEdit } = params;
+  const trivialHigh =
+    !params.hasPriorExchanges ||
+    params.vetoAutoFresh ||
+    params.explicitShift ||
+    params.isShortSingleExchangeFollowUp ||
+    topicShiftP >= 0.84 ||
+    topicShiftP <= 0.15;
+  return buildDeterministicResult(
+    {
+      intentClarity: "clear_small",
+      clarityP: 0.88,
+      topicShiftP,
+      planConfirmedP: 0,
+      needsIsolatedExecP: 0.05,
+      taskDifficulty: "trivial",
+      taskDifficultyP: sig.diff.confidence,
+      executionKind: noEdit ? "research_or_audit" : "interactive_or_coordination",
+      executionKindP: 0.82,
+      verificationTier: "none",
+      verificationTierP: 0.9,
+    },
+    trivialHigh ? "high" : "medium",
+    params.reasons,
+    sig.meta,
+  );
+}
+
+function classifyDirectPhaseDetailed(params: DirectPhaseParams): CompareDeterministicResult {
+  const { trimmed, topicShiftP, noEdit, vetoAutoFresh, explicitShift, userOverlap, hasPriorExchanges, recentExchanges, awaitsPayload } = params;
+  const sig = extractTurnSignals({
+    trimmed,
+    recentExchanges,
+    noEdit,
+    vetoAutoFresh,
+    userOverlap,
+    hasPriorExchanges,
+    awaitsPayload,
+    includeNumberedQa: true,
+  });
   const reasons = collectDirectReasons({
     explicitShift,
     vetoAutoFresh,
-    analytical,
-    reasoningDeep: reasoning.isDeep,
-    dimensionsHit: reasoning.dimensionsHit,
-    specScore: spec.score,
-    constraintLoad,
+    analytical: sig.analytical,
+    reasoningDeep: sig.reasoning.isDeep,
+    dimensionsHit: sig.reasoning.dimensionsHit,
+    specScore: sig.spec.score,
+    constraintLoad: estimateConstraintLoad(trimmed),
   });
-
-  const blockClarifyForAnalytical =
-    reasoning.isDeep ||
-    meta.isPureAnalyticalQuestion ||
-    (analytical && spec.score >= 1 && !privRef && !missingRepro);
-
-  const needsClarify =
-    !noEdit &&
-    !blockClarifyForAnalytical &&
-    !isDirectMeta &&
-    !isNumberedQaReply &&
-    !meta.hasConcreteActionSpec &&
-    (creation || missingRepro || isPackaging || (hasPriorExchanges && hasBroadDeliverable)) &&
-    spec.score <= 2 &&
-    (privRef || missingRepro || broadOnStripped || hasBroadDeliverable || isPackaging);
-
-  if (needsClarify) {
-    const clarifyKind = classifyClarifyKind(trimmed);
-    const certainty: CompareJudgeCertainty =
-      privRef || missingRepro || isPackaging ? "high" : "medium";
-    reasons.push(`clarify_${clarifyKind}`);
-    return buildDeterministicResult(
-      {
-        intentClarity: "ambiguous_needs_plan",
-        clarityP: 0.88,
-        topicShiftP,
-        planConfirmedP: 0,
-        needsIsolatedExecP: 0.25,
-        taskDifficulty: "standard",
-        taskDifficultyP: 0.82,
-        executionKind: "workspace_build",
-        executionKindP: 0.88,
-        verificationTier: "checkpoint",
-        verificationTierP: 0.72,
-      },
-      certainty,
-      reasons,
-      meta,
-    );
+  if (shouldEnterDirectClarify(sig, noEdit, hasPriorExchanges)) {
+    return buildDirectClarifyResult(sig, trimmed, topicShiftP, reasons);
   }
-
   const isShortSingleExchangeFollowUp = isShortSingleExchangeFollowUpTurn({
     trimmed,
-    stripped,
+    stripped: sig.stripped,
     recentExchangesLength: recentExchanges.length,
     explicitShift,
-    needsClarify,
-    creation,
-    missingRepro,
-    privRef,
-    isPackaging,
-    broadOnStripped,
-    hasBroadDeliverable,
-    reasoningDeep: reasoning.isDeep,
-    hasAuditOrExplain,
+    needsClarify: false,
+    creation: sig.creation,
+    missingRepro: sig.missingRepro,
+    privRef: sig.privRef,
+    isPackaging: sig.isPackaging,
+    broadOnStripped: sig.broadOnStripped,
+    hasBroadDeliverable: sig.hasBroadDeliverable,
+    reasoningDeep: sig.reasoning.isDeep,
+    hasAuditOrExplain: sig.hasAuditOrExplain,
     vetoAutoFresh,
-    hasExplicitFormat: spec.hasExplicitFormat,
+    hasExplicitFormat: sig.spec.hasExplicitFormat,
   });
-
-  if (diff.difficulty === "trivial") {
-    const trivialHigh =
-      !hasPriorExchanges ||
-      vetoAutoFresh ||
-      explicitShift ||
-      isShortSingleExchangeFollowUp ||
-      topicShiftP >= 0.84 ||
-      topicShiftP <= 0.15;
-    return buildDeterministicResult(
-      {
-        intentClarity: "clear_small",
-        clarityP: 0.88,
-        topicShiftP,
-        planConfirmedP: 0,
-        needsIsolatedExecP: 0.05,
-        taskDifficulty: "trivial",
-        taskDifficultyP: diff.confidence,
-        executionKind: noEdit ? "research_or_audit" : "interactive_or_coordination",
-        executionKindP: 0.82,
-        verificationTier: "none",
-        verificationTierP: 0.9,
-      },
-      trivialHigh ? "high" : "medium",
+  if (sig.diff.difficulty === "trivial") {
+    return buildDirectTrivialResult({
+      sig,
+      topicShiftP,
+      noEdit,
+      hasPriorExchanges,
+      vetoAutoFresh,
+      explicitShift,
+      isShortSingleExchangeFollowUp,
       reasons,
-      meta,
-    );
+    });
   }
-
-  const isWorkspaceBuild = !noEdit && creation && !analytical && !blockClarifyForAnalytical;
-  const isDeepDirect = diff.difficulty === "deep_reasoning";
-  const hasFencedCode = hasFencedCodeBlock(trimmed);
-  const isClearStandaloneShift =
-    !missingRepro &&
-    !privRef &&
-    !isPackaging &&
-    !spec.hasErrorOrTrace &&
-    !rawCodePayload &&
-    !(hasFencedCode && !explicitShift && !hasNewTopicFrame(trimmed)) &&
-    !(creation && (broadOnStripped || hasBroadDeliverable) && spec.score <= 2) &&
-    topicShiftP >= 0.84;
-  const isShortDelta =
-    hasPriorExchanges &&
-    vetoAutoFresh &&
-    !creation &&
-    !missingRepro &&
-    !broadOnStripped &&
-    !hasBroadDeliverable &&
-    !isPackaging &&
-    !analytical &&
-    !hasAuditOrExplain &&
-    !reasoning.isDeep &&
-    trimmed.length <= 50 &&
-    !(trimmed.startsWith("把") && (creation || broadOnStripped || hasBroadDeliverable || isPackaging)) &&
-    isShortDeltaModifier(stripped);
-  const isClearDirectNoJudge =
-    isNumberedQaReply ||
-    isDirectMeta ||
-    isShortDelta ||
-    isShortSingleExchangeFollowUp ||
-    (rawCodePayload && !creation && !missingRepro && !isPackaging) ||
-    (meta.hasConcreteActionSpec &&
-      spec.score >= 3 &&
-      !privRef &&
-      !missingRepro &&
-      !isPackaging &&
-      (!hasPriorExchanges || vetoAutoFresh || explicitShift || topicShiftP <= 0.15 || topicShiftP >= 0.84));
+  const isWorkspaceBuild = !noEdit && sig.creation && !sig.analytical && !shouldBlockClarifyForAnalytical(sig);
+  const isDeepDirect = sig.diff.difficulty === "deep_reasoning";
+  const isClearStandaloneShift = isClearStandaloneShiftTurn(sig, trimmed, explicitShift, topicShiftP);
+  const isShortDelta = isShortDeltaTurn(sig, trimmed, hasPriorExchanges, vetoAutoFresh);
+  const isClearDirectNoJudge = isClearDirectNoJudgeTurn({
+    sig,
+    isShortDelta,
+    isShortSingleExchangeFollowUp,
+    hasPriorExchanges,
+    vetoAutoFresh,
+    explicitShift,
+    topicShiftP,
+  });
   const certainty = computeDirectCertainty({
     trimmed,
-    diffCertainty: diff.certainty,
+    diffCertainty: sig.diff.certainty,
     isDeepDirect,
-    specScore: spec.score,
+    specScore: sig.spec.score,
     explicitShift,
-    creation,
+    creation: sig.creation,
     hasPriorExchanges,
     vetoAutoFresh,
     isClearStandaloneShift,
     isClearDirectNoJudge,
-    hasConcreteActionSpec: meta.hasConcreteActionSpec,
+    hasConcreteActionSpec: sig.meta.hasConcreteActionSpec,
   });
-
   return buildDeterministicResult(
     {
       intentClarity: "clear_actionable",
-      clarityP: spec.score >= 2 ? 0.9 : 0.82,
+      clarityP: sig.spec.score >= 2 ? 0.9 : 0.82,
       topicShiftP,
       planConfirmedP: 0,
       needsIsolatedExecP: resolveDirectIsolatedExecP(isWorkspaceBuild, isDeepDirect),
-      taskDifficulty: diff.difficulty,
-      taskDifficultyP: diff.confidence,
-      executionKind: resolveDirectExecutionKind(noEdit, analytical, hasAuditOrExplain, isWorkspaceBuild),
+      taskDifficulty: sig.diff.difficulty,
+      taskDifficultyP: sig.diff.confidence,
+      executionKind: resolveDirectExecutionKind(noEdit, sig.analytical, sig.hasAuditOrExplain, isWorkspaceBuild),
       executionKindP: 0.86,
       verificationTier: resolveDirectVerificationTier(isWorkspaceBuild, isDeepDirect),
       verificationTierP: 0.8,
     },
     certainty,
     reasons,
-    meta,
+    sig.meta,
   );
 }
 
@@ -1544,75 +1655,59 @@ interface ClarifyingPhaseParams {
   hasPriorExchanges: boolean;
 }
 
+function isInlineFormatDeliverableTurn(sig: TurnSignals, closedBySpec: boolean): boolean {
+  if (sig.hasBroadDeliverable || sig.isPackaging || sig.privRef) return false;
+  return sig.spec.hasExplicitFormat || (closedBySpec && (sig.spec.hasSignatureOrTypes || sig.hasConcreteCode));
+}
+
+function buildClarifyingExitResult(params: {
+  sig: TurnSignals;
+  noEdit: boolean;
+  explicitShift: boolean;
+  topicShiftP: number;
+  closedBySpec: boolean;
+  isInlineFormatDeliverable: boolean;
+}): CompareDeterministicResult {
+  const { sig, noEdit, closedBySpec, isInlineFormatDeliverable } = params;
+  return buildDeterministicResult(
+    {
+      intentClarity: "clear_actionable",
+      clarityP: 0.9,
+      topicShiftP: params.explicitShift ? params.topicShiftP : 0.05,
+      planConfirmedP: closedBySpec && !noEdit ? 0.55 : 0.05,
+      needsIsolatedExecP: 0.05,
+      taskDifficulty: sig.diff.difficulty,
+      taskDifficultyP: sig.diff.confidence,
+      executionKind: noEdit || sig.analytical ? "research_or_audit" : "interactive_or_coordination",
+      executionKindP: 0.88,
+      verificationTier: "none",
+      verificationTierP: 0.88,
+      clarifyAction: "exit_to_direct",
+      clarifyContinueP: 0.05,
+      clarifyExitP: 0.92,
+    },
+    "high",
+    [resolveClarifyExitReason(noEdit, closedBySpec, isInlineFormatDeliverable), `diff=${sig.diff.difficulty}`],
+    sig.meta,
+  );
+}
+
 function classifyClarifyingPhaseDetailed(
   params: ClarifyingPhaseParams,
 ): CompareDeterministicResult {
-  const {
+  const { trimmed, recentExchanges, topicShiftP, noEdit, vetoAutoFresh, explicitShift, userOverlap, hasPriorExchanges } = params;
+  const sig = extractTurnSignals({
     trimmed,
     recentExchanges,
-    topicShiftP,
     noEdit,
-    vetoAutoFresh,
-    explicitShift,
-    userOverlap,
-    hasPriorExchanges,
-  } = params;
-  const stripped = stripCodeForLexicon(trimmed);
-  const spec = estimateSpecDensity(trimmed);
-  const creation = hasCreationOrChangeIntent(trimmed);
-  const analytical = isAnalyticalDelivery(trimmed);
-  const reasoning = estimateReasoningDemand(trimmed);
-  const constraintLoad = estimateConstraintLoad(trimmed);
-  const privRef = hasPrivateContextRef(trimmed);
-  const missingRepro = hasMissingReproBugCue(trimmed);
-  const hasAuditOrExplain = hasAuditOrExplainCue(stripped);
-  const isPackaging = isPackagingOrSharedRefactor(trimmed);
-  const isDirectMeta =
-    !creation && !missingRepro && !isPackaging && trimmed.length <= 220 && isDirectMetaInstruction(stripped);
-  const hasConcreteCode = hasConcreteCodeExpression(trimmed);
-  const rawCodePayload = hasRawCodePayload(trimmed, hasConcreteCode);
-  const broadOnStripped = hasAmbiguousBroadTerm(stripped);
-  const hasBroadDeliverable = hasBroadDeliverableCue(trimmed);
-
-  const meta = computeDirectMeta({
-    trimmed,
-    stripped,
-    spec,
-    creation,
-    missingRepro,
-    privRef,
-    analytical,
-    broadOnStripped,
-    hasBroadDeliverable,
-    isPackaging,
-    isDirectMeta,
-    isNumberedQaReply: false,
-    hasConcreteCode,
-    rawCodePayload,
     vetoAutoFresh,
     userOverlap,
     hasPriorExchanges,
-    noEdit,
     awaitsPayload: false,
+    includeNumberedQa: false,
   });
-
-  const reestimated = estimateDifficultyWithSignals({
-    trimmed,
-    specScore: spec.score,
-    creation,
-    hasAuditOrExplain,
-    privRef,
-    missingRepro,
-    reasoningDeep: reasoning.isDeep,
-    constraintLoad,
-  });
-
   const closedBySpec = isRequirementClosure(trimmed, recentExchanges);
-  const isInlineFormatDeliverable =
-    !hasBroadDeliverable &&
-    !isPackaging &&
-    !privRef &&
-    (spec.hasExplicitFormat || (closedBySpec && (spec.hasSignatureOrTypes || hasConcreteCode)));
+  const isInlineFormatDeliverable = isInlineFormatDeliverableTurn(sig, closedBySpec);
 
   if (!noEdit && !isInlineFormatDeliverable && isPlanConfirm(trimmed)) {
     return buildDeterministicResult(
@@ -1622,7 +1717,7 @@ function classifyClarifyingPhaseDetailed(
         topicShiftP: 0.05,
         planConfirmedP: 0.92,
         needsIsolatedExecP: 0.85,
-        taskDifficulty: reasoning.isDeep ? "deep_reasoning" : "complex",
+        taskDifficulty: sig.reasoning.isDeep ? "deep_reasoning" : "complex",
         taskDifficultyP: 0.82,
         executionKind: "workspace_build",
         executionKindP: 0.9,
@@ -1634,36 +1729,20 @@ function classifyClarifyingPhaseDetailed(
       },
       "high",
       ["explicit_plan_confirm"],
-      { ...meta, vetoAutoFresh: true },
+      { ...sig.meta, vetoAutoFresh: true },
     );
   }
 
-  const selfContainedQuestion = !creation && (analytical || /[?？]$/.test(trimmed)) && !missingRepro;
+  const selfContainedQuestion = !sig.creation && (sig.analytical || /[?？]$/.test(trimmed)) && !sig.missingRepro;
   if (noEdit || closedBySpec || isInlineFormatDeliverable || selfContainedQuestion) {
-    return buildDeterministicResult(
-      {
-        intentClarity: "clear_actionable",
-        clarityP: 0.9,
-        topicShiftP: explicitShift ? topicShiftP : 0.05,
-        planConfirmedP: closedBySpec && !noEdit ? 0.55 : 0.05,
-        needsIsolatedExecP: 0.05,
-        taskDifficulty: reestimated.difficulty,
-        taskDifficultyP: reestimated.confidence,
-        executionKind: noEdit || analytical ? "research_or_audit" : "interactive_or_coordination",
-        executionKindP: 0.88,
-        verificationTier: "none",
-        verificationTierP: 0.88,
-        clarifyAction: "exit_to_direct",
-        clarifyContinueP: 0.05,
-        clarifyExitP: 0.92,
-      },
-      "high",
-      [
-        resolveClarifyExitReason(noEdit, closedBySpec, isInlineFormatDeliverable),
-        `diff=${reestimated.difficulty}`,
-      ],
-      meta,
-    );
+    return buildClarifyingExitResult({
+      sig,
+      noEdit,
+      explicitShift,
+      topicShiftP,
+      closedBySpec,
+      isInlineFormatDeliverable,
+    });
   }
 
   if (topicShiftP >= 0.82 && !vetoAutoFresh) {
@@ -1698,8 +1777,8 @@ function classifyClarifyingPhaseDetailed(
       topicShiftP,
       planConfirmedP: 0.12,
       needsIsolatedExecP: 0.2,
-      taskDifficulty: reestimated.difficulty,
-      taskDifficultyP: reestimated.confidence,
+      taskDifficulty: sig.diff.difficulty,
+      taskDifficultyP: sig.diff.confidence,
       executionKind: "workspace_build",
       executionKindP: 0.82,
       verificationTier: "none",
@@ -1710,7 +1789,7 @@ function classifyClarifyingPhaseDetailed(
     },
     "medium",
     ["continue_clarifying"],
-    meta,
+    sig.meta,
   );
 }
 
@@ -1954,7 +2033,7 @@ export function buildCompareCatalogModels(
   // Relative in-pool promotion: if a multi-model vendor pool has a fast tier but no named flagship,
   // treat the active requested model (when currently balanced) as that vendor's flagship anchor.
   const activeEntry = entries.find((e) => e.id === active);
-  if (activeEntry && activeEntry.tier === "balanced") {
+  if (activeEntry?.tier === "balanced") {
     const peers = entries.filter((e) => e.provider === activeEntry.provider);
     const hasFlagship = peers.some((e) => e.tier === "flagship");
     const hasFast = peers.some((e) => e.tier === "fast");
