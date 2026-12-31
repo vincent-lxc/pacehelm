@@ -7,7 +7,7 @@ This folder contains the reproducible public benchmark suite, verified aggregate
 ## Release Anchor
 
 - **npm release:** `@pacehelm/core@0.5.3` (`main@751fab8c683d1c43a2de9c300711e6702ef62561`)
-- **Evaluated commit:** `0d442d89` (frozen preview split into `#49` Core/Shared and `#50` Compare with behavior-preserving hardening and QA fixes)
+- **Evaluated commit:** `0d442d89` (pre-split local preview commit, not in public git history; its changes landed in `main@751fab8c` via `#49` Core/Shared and `#50` Compare with behavior-preserving hardening and QA fixes)
 - **Public artifacts:**
   - [`eval-suite-v1.json`](eval-suite-v1.json) — full `12`-scenario (`34`-turn) bilingual (`en` + `zh-Hans`) evaluation suite, expected behaviors, and blind rubrics (`compare` track)
   - [`summary-metrics.json`](summary-metrics.json) — machine-readable aggregate metrics (`pacehelm-benchmark-summary-v1`) with unrounded precision

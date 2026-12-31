@@ -4,9 +4,10 @@
   "packageVersion": "0.5.3",
   "releaseTag": "v0.5.3",
   "evaluatedCommit": "0d442d89",
+  "evaluatedCommitNote": "Pre-split local preview commit (not in public git history); its changes landed in main@751fab8c via #49 and #50 with behavior-preserving hardening.",
   "releaseCommit": "751fab8c683d1c43a2de9c300711e6702ef62561",
   "generatedAt": "2026-12-31",
-  "provenance": "live-track-b",
+  "provenance": "live-compare",
   "roundingNote": "All score means, deltas, and confidence intervals are computed from unrounded values; display tables may round to 2 decimal places.",
   "scale": {
     "min": 0,

@@ -139,7 +139,7 @@ Starting in `@pacehelm/core@0.5.3`, each completed `raw` and `pacehelm` run emit
     "responseModel": "gpt-4.1-mini-2026-04-14",
     "effortRequested": "low",
     "effortApplied": true,
-    "judgeSkipReason": "high_certainty_deterministic",
+    "judgeSkipReason": "high_certainty",
     "judgeLatencyMs": null,
     "llmUsed": false,
     "certainty": "high"
@@ -153,9 +153,9 @@ Starting in `@pacehelm/core@0.5.3`, each completed `raw` and `pacehelm` run emit
 - `responseModel`: model identifier returned by the upstream provider (falls back to `modelLabel`)
 - `effortRequested`: `"low" | "medium" | "high" | null` (or provider-specific effort value)
 - `effortApplied`: `boolean` — whether the requested effort parameter was accepted without single-retry downgrade
-- `judgeSkipReason`: `string | null` (`"raw_lane"` on the Raw arm, or why the auxiliary HTTP judge was skipped/used on `+PaceHelm`)
+- `judgeSkipReason`: `string | null` — one of `"raw_lane" | "high_certainty" | "disabled" | "non_http_transport" | "aborted" | "cooldown" | "judge_failed" | "judge_failed_cooldown" | "layer0_skipped"`, or `null` when the auxiliary HTTP judge returns valid JSON and enters fusion
 - `judgeLatencyMs`: `number | null` — auxiliary HTTP judge duration when called
-- `llmUsed`: `boolean` — whether the compact fast-model HTTP judge ran for this turn
+- `llmUsed`: `boolean` — `true` only when the compact fast-model HTTP judge returns valid JSON and participates in fusion (on HTTP judge failure, timeout, or invalid JSON, `judgeLatencyMs` is still recorded while `llmUsed` stays `false`)
 - `certainty`: `"low" | "medium" | "high" | null` — deterministic classifier certainty used by certainty-gated judge fusion
 
 ## 5. Provenance & Replay Rules
