@@ -124,6 +124,40 @@ Supported event types: `RUN_STARTED`, `TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTEN
 - `turnCount`: `number`
 - `summaryNote`: `string | null`
 
+### `pacehelm.compare.telemetry` (`CUSTOM` Event)
+
+Starting in `@pacehelm/core@0.5.3`, each completed `raw` and `pacehelm` run emits one `CUSTOM` SSE frame named `"pacehelm.compare.telemetry"` immediately after `STATE_DELTA` so clients and offline evaluators can inspect actual routing and judge behavior without exposing prompts or credentials:
+
+```json
+{
+  "type": "CUSTOM",
+  "name": "pacehelm.compare.telemetry",
+  "value": {
+    "lane": "pacehelm",
+    "requestedModel": "gpt-4.1-mini",
+    "effectiveModel": "gpt-4.1-mini",
+    "responseModel": "gpt-4.1-mini-2026-04-14",
+    "effortRequested": "low",
+    "effortApplied": true,
+    "judgeSkipReason": "high_certainty_deterministic",
+    "judgeLatencyMs": null,
+    "llmUsed": false,
+    "certainty": "high"
+  }
+}
+```
+
+- `lane`: `"raw" | "pacehelm"`
+- `requestedModel`: model requested for the turn (or provider default)
+- `effectiveModel`: resolved model sent upstream after clean-boundary tier routing
+- `responseModel`: model identifier returned by the upstream provider (falls back to `modelLabel`)
+- `effortRequested`: `"low" | "medium" | "high" | null` (or provider-specific effort value)
+- `effortApplied`: `boolean` — whether the requested effort parameter was accepted without single-retry downgrade
+- `judgeSkipReason`: `string | null` (`"raw_lane"` on the Raw arm, or why the auxiliary HTTP judge was skipped/used on `+PaceHelm`)
+- `judgeLatencyMs`: `number | null` — auxiliary HTTP judge duration when called
+- `llmUsed`: `boolean` — whether the compact fast-model HTTP judge ran for this turn
+- `certainty`: `"low" | "medium" | "high" | null` — deterministic classifier certainty used by certainty-gated judge fusion
+
 ## 5. Provenance & Replay Rules
 
 - Preset scenarios exported by `COMPARE_REPLAY_SCENARIOS` (`@pacehelm/core/ag-ui`) and returned in `/health` are **isomorphic** to live SSE event streams.

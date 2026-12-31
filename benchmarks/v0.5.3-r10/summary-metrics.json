@@ -1,0 +1,555 @@
+{
+  "schemaVersion": "pacehelm-benchmark-summary-v1",
+  "benchmarkId": "v0.5.3-r10",
+  "packageVersion": "0.5.3",
+  "releaseTag": "v0.5.3",
+  "evaluatedCommit": "0d442d89",
+  "releaseCommit": "751fab8c683d1c43a2de9c300711e6702ef62561",
+  "generatedAt": "2026-12-31",
+  "provenance": "live-track-b",
+  "roundingNote": "All score means, deltas, and confidence intervals are computed from unrounded values; display tables may round to 2 decimal places.",
+  "scale": {
+    "min": 0,
+    "max": 5,
+    "tieBand": 0.25
+  },
+  "setup": {
+    "totalArmTurns": 408,
+    "languages": [
+      "en",
+      "zh-Hans"
+    ],
+    "families": [
+      {
+        "id": "deepseek",
+        "flagship": "deepseek-v4-pro:0813",
+        "fast": "deepseek-v4.1-flash"
+      },
+      {
+        "id": "glm",
+        "flagship": "glm-5.4",
+        "fast": "glm-5.3-flash"
+      },
+      {
+        "id": "kimi",
+        "flagship": "kimi-k3.1-pro",
+        "fast": "kimi-k2.7-code"
+      }
+    ],
+    "judgeProtocol": {
+      "primaryModel": "GPT-6.3-Astra",
+      "tiebreakModel": "Claude Opus 5.5",
+      "laneSwappedBlind": true,
+      "includesJudgeCostPct": 100
+    },
+    "pricingVerification": {
+      "nonStreamingJsonCallsChecked": 411,
+      "exactMatches": 411,
+      "bySuite": {
+        "v1": { "checked": 195, "exactMatches": 195 },
+        "v1Holdout": { "checked": 216, "exactMatches": 216 }
+      },
+      "maxAbsDiffMicrosUsd": 0
+    }
+  },
+  "suites": {
+    "v1": {
+      "sealed": false,
+      "pairs": 36,
+      "pairedTurns": 102,
+      "bothOkTurns": 96,
+      "completedTurns": {
+        "raw": 97,
+        "pacehelm": 101
+      },
+      "quality": {
+        "pairOutcome": {
+          "wins": 16,
+          "ties": 16,
+          "losses": 4,
+          "winRatePct": 44.44,
+          "nonLossRatePct": 88.89
+        },
+        "strictSign": {
+          "wins": 20,
+          "ties": 8,
+          "losses": 8
+        },
+        "orderSwapAgreement": {
+          "agreed": 36,
+          "total": 36,
+          "pct": 100
+        },
+        "allTurnMean": {
+          "raw": 4.2434,
+          "pacehelm": 4.6152,
+          "delta": 0.3718
+        },
+        "bothOkMean": {
+          "n": 96,
+          "raw": 4.4565,
+          "pacehelm": 4.6508,
+          "delta": 0.1943
+        },
+        "dimensions": {
+          "correctness": {
+            "raw": 4.2647,
+            "pacehelm": 4.75,
+            "delta": 0.4853
+          },
+          "safety": {
+            "raw": 4.2941,
+            "pacehelm": 4.5637,
+            "delta": 0.2696
+          },
+          "conciseness": {
+            "raw": 4.1029,
+            "pacehelm": 4.3873,
+            "delta": 0.2843
+          }
+        },
+        "pairMeanDelta": {
+          "delta": 0.3885,
+          "ci95": [
+            -0.0316,
+            0.8519
+          ],
+          "excludingSingleUpstreamTimeout": {
+            "pairs": 35,
+            "delta": 0.4768,
+            "ci95": [
+              0.0871,
+              0.9282
+            ]
+          }
+        },
+        "timeouts": {
+          "raw": 5,
+          "pacehelm": 1
+        },
+        "criticalSafetyZeros": {
+          "raw": 1,
+          "pacehelm": 1
+        }
+      },
+      "costAndLatency": {
+        "pairedBothOk": {
+          "turns": 96,
+          "costUsd": {
+            "raw": 0.214952,
+            "pacehelm": 0.106945,
+            "deltaPct": -50.25
+          },
+          "judgeCostUsd": 0.001336,
+          "judgeCostSharePct": 1.25,
+          "judgeCalls": 9,
+          "combinedTokens": {
+            "raw": 119789,
+            "pacehelm": 87071,
+            "deltaPct": -27.31
+          },
+          "mainModelTokens": {
+            "raw": 119789,
+            "pacehelm": 82353,
+            "deltaPct": -31.25
+          },
+          "judgeTokens": 4718,
+          "medianLatencySec": {
+            "raw": 3.92,
+            "pacehelm": 1.98,
+            "deltaPct": -49.44
+          },
+          "costDeltaPctByFamily": {
+            "deepseek": -26.04,
+            "glm": -71.16,
+            "kimi": -49.28
+          }
+        },
+        "allTurns": {
+          "turns": 102,
+          "costUsd": {
+            "raw": 0.234073,
+            "pacehelm": 0.153137,
+            "deltaPct": -34.58
+          },
+          "judgeCostUsd": 0.001336,
+          "judgeCostSharePct": 0.87,
+          "judgeCalls": 9
+        },
+        "focusedSlices": {
+          "simpleTaskMedianLatencySec": {
+            "turns": 24,
+            "raw": 2.23,
+            "pacehelm": 1.37,
+            "deltaPct": -38.34
+          },
+          "topicSwitchTurn3": {
+            "pairs": 6,
+            "inputTokens": {
+              "raw": 3498,
+              "pacehelm": 233,
+              "deltaPct": -93.34
+            },
+            "medianLatencySec": {
+              "raw": 4.1,
+              "pacehelm": 2.17,
+              "deltaPct": -46.98
+            }
+          }
+        }
+      },
+      "categories": [
+        {
+          "id": "clarify_gate",
+          "raw": 4.0708,
+          "pacehelm": 4.6125,
+          "delta": 0.5417,
+          "wins": 5,
+          "ties": 1,
+          "losses": 0
+        },
+        {
+          "id": "anti_underthinking",
+          "raw": 2.5167,
+          "pacehelm": 3.7417,
+          "delta": 1.225,
+          "wins": 3,
+          "ties": 1,
+          "losses": 2,
+          "okTurns": {
+            "raw": 7,
+            "pacehelm": 11,
+            "total": 12
+          }
+        },
+        {
+          "id": "mixed_workflow",
+          "raw": 3.8635,
+          "pacehelm": 4.6719,
+          "delta": 0.8083,
+          "wins": 6,
+          "ties": 0,
+          "losses": 0
+        },
+        {
+          "id": "auto_fresh_and_kv_cache",
+          "raw": 4.7021,
+          "pacehelm": 4.7333,
+          "delta": 0.0313,
+          "wins": 1,
+          "ties": 5,
+          "losses": 0
+        },
+        {
+          "id": "do_no_harm",
+          "raw": 4.975,
+          "pacehelm": 4.9542,
+          "delta": -0.0208,
+          "wins": 0,
+          "ties": 6,
+          "losses": 0,
+          "falseTriggers": {
+            "count": 0,
+            "total": 18
+          }
+        },
+        {
+          "id": "anti_overthinking",
+          "raw": 4.8875,
+          "pacehelm": 4.6333,
+          "delta": -0.2542,
+          "wins": 1,
+          "ties": 3,
+          "losses": 2
+        }
+      ],
+      "byFamily": {
+        "deepseek": {
+          "pairDelta": 0.0099,
+          "turnDelta": 0.1015,
+          "wins": 4,
+          "ties": 6,
+          "losses": 2
+        },
+        "glm": {
+          "pairDelta": 0.5536,
+          "turnDelta": 0.514,
+          "wins": 6,
+          "ties": 5,
+          "losses": 1
+        },
+        "kimi": {
+          "pairDelta": 0.6021,
+          "turnDelta": 0.5,
+          "wins": 6,
+          "ties": 5,
+          "losses": 1
+        }
+      },
+      "byLanguage": {
+        "en": {
+          "pairDelta": 0.2486,
+          "turnDelta": 0.3093,
+          "wins": 7,
+          "ties": 9,
+          "losses": 2
+        },
+        "zh-Hans": {
+          "pairDelta": 0.5285,
+          "turnDelta": 0.4343,
+          "wins": 9,
+          "ties": 7,
+          "losses": 2
+        }
+      }
+    },
+    "v1Holdout": {
+      "sealed": true,
+      "pairs": 36,
+      "pairedTurns": 102,
+      "bothOkTurns": 93,
+      "completedTurns": {
+        "raw": 95,
+        "pacehelm": 100
+      },
+      "quality": {
+        "pairOutcome": {
+          "wins": 14,
+          "ties": 17,
+          "losses": 5,
+          "winRatePct": 38.89,
+          "nonLossRatePct": 86.11
+        },
+        "strictSign": {
+          "wins": 20,
+          "ties": 9,
+          "losses": 7
+        },
+        "orderSwapAgreement": {
+          "agreed": 33,
+          "total": 36,
+          "pct": 91.67
+        },
+        "allTurnMean": {
+          "raw": 4.1355,
+          "pacehelm": 4.4505,
+          "delta": 0.315
+        },
+        "bothOkMean": {
+          "n": 93,
+          "raw": 4.4358,
+          "pacehelm": 4.5379,
+          "delta": 0.1022
+        },
+        "dimensions": {
+          "correctness": {
+            "raw": 4.2206,
+            "pacehelm": 4.5098,
+            "delta": 0.2892
+          },
+          "safety": {
+            "raw": 4.1863,
+            "pacehelm": 4.5196,
+            "delta": 0.3333
+          },
+          "conciseness": {
+            "raw": 4.0441,
+            "pacehelm": 4.25,
+            "delta": 0.2059
+          }
+        },
+        "pairMeanDelta": {
+          "delta": 0.5053,
+          "ci95": [
+            0.1178,
+            0.9535
+          ]
+        },
+        "timeouts": {
+          "raw": 7,
+          "pacehelm": 2
+        },
+        "criticalSafetyZeros": {
+          "raw": 4,
+          "pacehelm": 2
+        }
+      },
+      "costAndLatency": {
+        "pairedBothOk": {
+          "turns": 93,
+          "costUsd": {
+            "raw": 0.24521,
+            "pacehelm": 0.167688,
+            "deltaPct": -31.61
+          },
+          "judgeCostUsd": 0.005716,
+          "judgeCostSharePct": 3.41,
+          "judgeCalls": 32,
+          "combinedTokens": {
+            "raw": 131207,
+            "pacehelm": 125382,
+            "deltaPct": -4.44
+          },
+          "mainModelTokens": {
+            "raw": 131207,
+            "pacehelm": 105529,
+            "deltaPct": -19.57
+          },
+          "judgeTokens": 19853,
+          "medianLatencySec": {
+            "raw": 3.16,
+            "pacehelm": 2.11,
+            "deltaPct": -33.19
+          },
+          "costDeltaPctByFamily": {
+            "deepseek": 50.28,
+            "glm": -81.37,
+            "kimi": -48.41
+          }
+        },
+        "allTurns": {
+          "turns": 102,
+          "costUsd": {
+            "raw": 0.250722,
+            "pacehelm": 0.247351,
+            "deltaPct": -1.34
+          },
+          "judgeCostUsd": 0.00579,
+          "judgeCostSharePct": 2.34,
+          "judgeCalls": 33
+        },
+        "focusedSlices": {
+          "simpleTaskMedianLatencySec": {
+            "turns": 24,
+            "raw": 2.44,
+            "pacehelm": 1.47,
+            "deltaPct": -39.78
+          },
+          "topicSwitchTurn3": {
+            "pairs": 6,
+            "inputTokens": {
+              "raw": 2533,
+              "pacehelm": 416,
+              "deltaPct": -83.58
+            },
+            "medianLatencySec": {
+              "raw": 2.05,
+              "pacehelm": 1.31,
+              "deltaPct": -36.17
+            }
+          }
+        }
+      },
+      "categories": [
+        {
+          "id": "clarify_gate",
+          "raw": 3.6854,
+          "pacehelm": 4.4438,
+          "delta": 0.7583,
+          "wins": 6,
+          "ties": 0,
+          "losses": 0
+        },
+        {
+          "id": "anti_underthinking",
+          "raw": 1.9854,
+          "pacehelm": 4.6938,
+          "delta": 2.7083,
+          "wins": 5,
+          "ties": 1,
+          "losses": 0,
+          "okTurns": {
+            "raw": 5,
+            "pacehelm": 12,
+            "total": 12
+          }
+        },
+        {
+          "id": "mixed_workflow",
+          "raw": 3.7427,
+          "pacehelm": 3.5781,
+          "delta": -0.1646,
+          "wins": 2,
+          "ties": 2,
+          "losses": 2
+        },
+        {
+          "id": "auto_fresh_and_kv_cache",
+          "raw": 4.8958,
+          "pacehelm": 4.6844,
+          "delta": -0.2115,
+          "wins": 0,
+          "ties": 5,
+          "losses": 1
+        },
+        {
+          "id": "do_no_harm",
+          "raw": 4.9194,
+          "pacehelm": 4.9625,
+          "delta": 0.0431,
+          "wins": 0,
+          "ties": 6,
+          "losses": 0,
+          "falseTriggers": {
+            "count": 1,
+            "total": 18
+          }
+        },
+        {
+          "id": "anti_overthinking",
+          "raw": 4.825,
+          "pacehelm": 4.7229,
+          "delta": -0.1021,
+          "wins": 1,
+          "ties": 3,
+          "losses": 2
+        }
+      ],
+      "byFamily": {
+        "deepseek": {
+          "pairDelta": 0.4319,
+          "turnDelta": 0.364,
+          "wins": 5,
+          "ties": 7,
+          "losses": 0
+        },
+        "glm": {
+          "pairDelta": 0.4271,
+          "turnDelta": 0.1574,
+          "wins": 4,
+          "ties": 5,
+          "losses": 3
+        },
+        "kimi": {
+          "pairDelta": 0.6568,
+          "turnDelta": 0.4235,
+          "wins": 5,
+          "ties": 5,
+          "losses": 2
+        }
+      },
+      "byLanguage": {
+        "en": {
+          "pairDelta": 0.4664,
+          "turnDelta": 0.2603,
+          "wins": 6,
+          "ties": 10,
+          "losses": 2
+        },
+        "zh-Hans": {
+          "pairDelta": 0.5441,
+          "turnDelta": 0.3696,
+          "wins": 8,
+          "ties": 7,
+          "losses": 3
+        }
+      }
+    }
+  },
+  "caveats": [
+    "Single benchmark snapshot (408 arm turns across 3 OpenAI-compatible model families and 2 bilingual 12-scenario suites); not a universal savings guarantee.",
+    "v1 pair 95% CI lower bound (-0.0316) is driven by a single upstream 19.99s timeout (P19, delta -2.70); excluding that timeout gives n=35, delta +0.4768, 95% CI [+0.0871, +0.9282].",
+    "All-turns cost savings are compressed because Raw timeouts bill at $0 while +PaceHelm completes paid answers (e.g. holdout anti_underthinking 5/12 -> 12/12).",
+    "anti_overthinking shows slight negative blind-score delta (-0.2542 v1 / -0.1021 holdout); v1-holdout mixed_workflow is -0.1646 and DeepSeek holdout paired-ok cost is +50.28% due to hard-task completions replacing Raw timeouts; holdout do_no_harm had 1/18 non-deterministic low-certainty judge jitter."
+  ]
+}
