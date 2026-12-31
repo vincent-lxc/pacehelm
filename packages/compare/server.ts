@@ -63,6 +63,8 @@ export interface CompareBridgeServerHandle {
 }
 
 const DEFAULT_RESCAN_COOLDOWN_MS = 2_000;
+/** HTTP request timeout for the loopback SSE bridge, kept above the 300s upstream stream wall-clock cap. */
+export const COMPARE_BRIDGE_REQUEST_TIMEOUT_MS = 360_000;
 
 const ThreadActionSchema = z.object({
   threadId: z.string().min(1).max(160),
@@ -247,6 +249,7 @@ export async function startCompareBridgeServer(
       }
     });
   });
+  server.requestTimeout = COMPARE_BRIDGE_REQUEST_TIMEOUT_MS;
 
   async function handleAuthenticatedSse(
     req: http.IncomingMessage,
