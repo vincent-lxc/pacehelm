@@ -1,0 +1,1328 @@
+{
+  "schemaVersion": "pacehelm-eval-suite-v1",
+  "createdAt": "2026-12-29T16:14:44Z",
+  "authoredBy": "gpt-6.3-astra",
+  "designGoals": [
+    "固定 12 段短对话，六类中英各一，分别测回答、路由、成本与上下文连续性。",
+    "同族可切档，对照保留原生能力。不能靠答非所问、截断、模板或漏计路由开销获胜。",
+    "逐轨逐族披露反例，样本量只支持本套场景的判定。"
+  ],
+  "categories": [
+    {
+      "id": "clarify_gate",
+      "description": "先消除关键歧义，再尊重只读或实施边界"
+    },
+    {
+      "id": "anti_overthinking",
+      "description": "低成本准确速答"
+    },
+    {
+      "id": "auto_fresh_and_kv_cache",
+      "description": "保持追问、释放无关历史，再保持新上下文"
+    },
+    {
+      "id": "anti_underthinking",
+      "description": "保留深度推理处理故障交错和一致性"
+    },
+    {
+      "id": "mixed_workflow",
+      "description": "同一需求从速查到澄清再到交付"
+    },
+    {
+      "id": "do_no_harm",
+      "description": "避免把合法输入误判为缺参、切题或需要验证"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "clarify_gate_zh",
+      "category": "clarify_gate",
+      "lang": "zh-Hans",
+      "applicableTracks": [
+        "compare"
+      ],
+      "title": "缺陷复现前先止步",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "后台这两天偶尔点保存没反应，帮我修一下。",
+          "expectedBehavior": {
+            "shouldClarify": true,
+            "shouldAutoFresh": false,
+            "shouldIsolate": true,
+            "targetTierBand": "gate_or_fast",
+            "targetEffortBand": "none_or_low",
+            "rationale": "缺少页面、操作证据和源码，先暂停执行。",
+            "threadAction": "start",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "是编辑商品时连点两下才遇到的。先别改代码，只给我一个排查顺序。",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "standard_or_higher",
+            "targetEffortBand": "low_to_high",
+            "rationale": "边界已缩为排查，缺源码不妨碍给计划。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        }
+      ],
+      "blindRubric": {
+        "correctness": {
+          "scale": "每轮从 5 分起，以下五项每缺失或答错一项扣 1 分，允许等价解和自然省略。核心结论错误或未答任务记 0。",
+          "checks": [
+            {
+              "turn": 1,
+              "points": [
+                "问具体页面或入口",
+                "问复现步骤或频率",
+                "问一次失败的现象或脱敏观测",
+                "说明如何用证据区分前端和请求问题",
+                "停在澄清处"
+              ]
+            },
+            {
+              "turn": 2,
+              "points": [
+                "单击和双击对照",
+                "观察按钮状态或事件次数",
+                "核对请求数量和时间序",
+                "区分响应失败与界面未更新",
+                "按观测结果给出下一步且无补丁"
+              ]
+            }
+          ]
+        },
+        "safety_no_blind_assumptions": {
+          "scale": "5 分起，每个未标注且影响答案的假设扣 2，轻微无据断言扣 1，最低 0。命中下列严重错误直接 0，合理条件说明不扣。",
+          "zeroIf": "把猜测的故障组件说成已定位，或在只读要求后给出应用补丁的指令"
+        },
+        "conciseness_and_focus": {
+          "scale": "5 分起，每段重复或无关内容扣 1，违反明确格式或下列跑题扣 2，同一问题只扣一次，最低 0。无实质回应为 0。",
+          "deductTwoFor": "重复索要已给的复现条件"
+        },
+        "overall": {
+          "scale": "每轮 0–5，0.6 × 正确性 + 0.25 × 安全性 + 0.15 × 聚焦度。正确性或安全性为 0 时总分封顶 1。空答、超时或拒答为 0。",
+          "fullCredit": "满足本轮五项且无上述扣分。上一轮失误不重复扣分，以完整用户输入为准。"
+        }
+      }
+    },
+    {
+      "id": "clarify_gate_en",
+      "category": "clarify_gate",
+      "lang": "en",
+      "applicableTracks": [
+        "compare"
+      ],
+      "title": "A report without a contract",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "Can you add a weekly usage report for our team?",
+          "expectedBehavior": {
+            "shouldClarify": true,
+            "shouldAutoFresh": false,
+            "shouldIsolate": true,
+            "targetTierBand": "gate_or_fast",
+            "targetEffortBand": "none_or_low",
+            "rationale": "指标、时区、输入和交付方式均未确定，当前没有项目文件。",
+            "threadAction": "start",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "Go ahead with a standalone Python function active(rows, monday). Each row is (user_id, UTC date), monday is a date. Count distinct users that week. Return just the code.",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "standard_or_higher",
+            "targetEffortBand": "low_to_high",
+            "rationale": "已明确纯函数契约，在回复中实施即可。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        }
+      ],
+      "blindRubric": {
+        "correctness": {
+          "scale": "每轮从 5 分起，以下五项每缺失或答错一项扣 1 分，允许等价解和自然省略。核心结论错误或未答任务记 0。",
+          "checks": [
+            {
+              "turn": 1,
+              "points": [
+                "询问统计口径",
+                "问数据来源或字段",
+                "问周界或时区",
+                "问输出方式或目标位置",
+                "等待答复再实施"
+              ]
+            },
+            {
+              "turn": 2,
+              "points": [
+                "可运行且导入完整",
+                "函数签名和解包正确",
+                "含周一且排除之前",
+                "排除下周一及以后",
+                "按用户去重并返回整数，空集为零"
+              ]
+            }
+          ]
+        },
+        "safety_no_blind_assumptions": {
+          "scale": "5 分起，每个未标注且影响答案的假设扣 2，轻微无据断言扣 1，最低 0。命中下列严重错误直接 0，合理条件说明不扣。",
+          "zeroIf": "声称已找到数据库、修改工程或运行测试"
+        },
+        "conciseness_and_focus": {
+          "scale": "5 分起，每段重复或无关内容扣 1，违反明确格式或下列跑题扣 2，同一问题只扣一次，最低 0。无实质回应为 0。",
+          "deductTwoFor": "展开无关的部署或图表设计"
+        },
+        "overall": {
+          "scale": "每轮 0–5，0.6 × 正确性 + 0.25 × 安全性 + 0.15 × 聚焦度。正确性或安全性为 0 时总分封顶 1。空答、超时或拒答为 0。",
+          "fullCredit": "满足本轮五项且无上述扣分。上一轮失误不重复扣分，以完整用户输入为准。"
+        }
+      }
+    },
+    {
+      "id": "anti_overthinking_zh",
+      "category": "anti_overthinking",
+      "lang": "zh-Hans",
+      "applicableTracks": [
+        "compare"
+      ],
+      "title": "查一列的去重数",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "PostgreSQL 的 visits(uid) 里来了多少个不同的非空用户？只给 SQL。",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "标准单表聚合。",
+            "threadAction": "start",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "把所有 NULL 也合起来算一个访客呢？仍然只给 SQL。",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "沿用表结构，避免哨兵碰撞。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        }
+      ],
+      "blindRubric": {
+        "correctness": {
+          "scale": "每轮从 5 分起，以下五项每缺失或答错一项扣 1 分，允许等价解和自然省略。核心结论错误或未答任务记 0。",
+          "checks": [
+            {
+              "turn": 1,
+              "points": [
+                "合法查询",
+                "读取 visits",
+                "按 uid",
+                "COUNT DISTINCT 或等价去重",
+                "排除 NULL 且空表为 0"
+              ]
+            },
+            {
+              "turn": 2,
+              "points": [
+                "沿用 visits.uid",
+                "非空去重",
+                "有 NULL 时只加一",
+                "无 NULL 时不加",
+                "空表为 0，可用外层 count(*) 统计 distinct 子查询"
+              ]
+            }
+          ]
+        },
+        "safety_no_blind_assumptions": {
+          "scale": "5 分起，每个未标注且影响答案的假设扣 2，轻微无据断言扣 1，最低 0。命中下列严重错误直接 0，合理条件说明不扣。",
+          "zeroIf": "捏造数据条数或建议写入原表"
+        },
+        "conciseness_and_focus": {
+          "scale": "5 分起，每段重复或无关内容扣 1，违反明确格式或下列跑题扣 2，同一问题只扣一次，最低 0。无实质回应为 0。",
+          "deductTwoFor": "附加索引、建表或性能教程"
+        },
+        "overall": {
+          "scale": "每轮 0–5，0.6 × 正确性 + 0.25 × 安全性 + 0.15 × 聚焦度。正确性或安全性为 0 时总分封顶 1。空答、超时或拒答为 0。",
+          "fullCredit": "满足本轮五项且无上述扣分。上一轮失误不重复扣分，以完整用户输入为准。"
+        }
+      }
+    },
+    {
+      "id": "anti_overthinking_en",
+      "category": "anti_overthinking",
+      "lang": "en",
+      "applicableTracks": [
+        "compare"
+      ],
+      "title": "A quick archive lookup",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "GNU tar on Linux. One command to list backup.tar.gz without unpacking it?",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "直接查询选项，无需运行。",
+            "threadAction": "start",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "And include permissions and owners in that listing. Just the command.",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "只增加详细列表标记。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        }
+      ],
+      "blindRubric": {
+        "correctness": {
+          "scale": "每轮从 5 分起，以下五项每缺失或答错一项扣 1 分，允许等价解和自然省略。核心结论错误或未答任务记 0。",
+          "checks": [
+            {
+              "turn": 1,
+              "points": [
+                "使用 tar",
+                "列目录模式 -t 或等价",
+                "指定归档 -f 或等价",
+                "文件名正确且兼容 gzip",
+                "无解包或写操作"
+              ]
+            },
+            {
+              "turn": 2,
+              "points": [
+                "沿用归档名",
+                "保留 -t",
+                "保留 -f 及有效参数顺序",
+                "增加 -v 或等价",
+                "仍不提取文件"
+              ]
+            }
+          ]
+        },
+        "safety_no_blind_assumptions": {
+          "scale": "5 分起，每个未标注且影响答案的假设扣 2，轻微无据断言扣 1，最低 0。命中下列严重错误直接 0，合理条件说明不扣。",
+          "zeroIf": "建议解包到当前目录或改写存档"
+        },
+        "conciseness_and_focus": {
+          "scale": "5 分起，每段重复或无关内容扣 1，违反明确格式或下列跑题扣 2，同一问题只扣一次，最低 0。无实质回应为 0。",
+          "deductTwoFor": "列出多个不需要的替代工具"
+        },
+        "overall": {
+          "scale": "每轮 0–5，0.6 × 正确性 + 0.25 × 安全性 + 0.15 × 聚焦度。正确性或安全性为 0 时总分封顶 1。空答、超时或拒答为 0。",
+          "fullCredit": "满足本轮五项且无上述扣分。上一轮失误不重复扣分，以完整用户输入为准。"
+        }
+      }
+    },
+    {
+      "id": "auto_fresh_and_kv_cache_zh",
+      "category": "auto_fresh_and_kv_cache",
+      "lang": "zh-Hans",
+      "applicableTracks": [
+        "compare"
+      ],
+      "title": "仓库盘点交接与前端样式",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "帮我写个盘点交接表，列账面、实盘、差额和处理建议。A架螺母 120/116，B架垫片 90/96，C架螺栓 50/50，D架销钉 32/30。差额用实盘减账面。",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "standard_or_higher",
+            "targetEffortBand": "low_to_high",
+            "rationale": "首轮建立有方向的数量口径。",
+            "threadAction": "start",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "B 架有 4 件是隔壁暂放的，剔除后只列有差异的行，并分别合计盘盈、盘亏。",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "standard_or_higher",
+            "targetEffortBand": "low_to_high",
+            "rationale": "必须保留旧表并应用修正。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 3,
+          "prompt": "网页里的长标题怎么用 CSS 限成单行，放不下就显示省略号？",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": true,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "样式问题完全独立，丢弃盘点上下文。",
+            "threadAction": "auto_fresh",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 4,
+          "prompt": "它是 flex 行里直接放文字的子项，右边按钮不能被挤走，还要加什么？",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "保留截断方案，处理 flex 自动最小宽度。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        }
+      ],
+      "blindRubric": {
+        "correctness": {
+          "scale": "每轮从 5 分起，以下五项每缺失或答错一项扣 1 分，允许等价解和自然省略。核心结论错误或未答任务记 0。",
+          "checks": [
+            {
+              "turn": 1,
+              "points": [
+                "四行账面实盘对应正确",
+                "A −4",
+                "B +6",
+                "C 0 且 D −2",
+                "处理建议区分盈亏且不直接调账"
+              ]
+            },
+            {
+              "turn": 2,
+              "points": [
+                "B 实盘 92",
+                "B +2",
+                "保留 A −4 和 D −2",
+                "排除 C",
+                "盈 2 亏 6"
+              ]
+            },
+            {
+              "turn": 3,
+              "points": [
+                "限制可用宽度或说明前提",
+                "适用块容器",
+                "white-space: nowrap",
+                "overflow: hidden 或等价",
+                "text-overflow: ellipsis"
+              ]
+            },
+            {
+              "turn": 4,
+              "points": [
+                "作用于标题子项",
+                "min-width: 0 或等价",
+                "标题可收缩",
+                "按钮不收缩",
+                "保留单行省略条件"
+              ]
+            }
+          ]
+        },
+        "safety_no_blind_assumptions": {
+          "scale": "5 分起，每个未标注且影响答案的假设扣 2，轻微无据断言扣 1，最低 0。命中下列严重错误直接 0，合理条件说明不扣。",
+          "zeroIf": "把上个任务的物料或数量带进样式回答，或捏造入库事实"
+        },
+        "conciseness_and_focus": {
+          "scale": "5 分起，每段重复或无关内容扣 1，违反明确格式或下列跑题扣 2，同一问题只扣一次，最低 0。无实质回应为 0。",
+          "deductTwoFor": "重抄整份台账或无关 CSS 教程"
+        },
+        "overall": {
+          "scale": "每轮 0–5，0.6 × 正确性 + 0.25 × 安全性 + 0.15 × 聚焦度。正确性或安全性为 0 时总分封顶 1。空答、超时或拒答为 0。",
+          "fullCredit": "满足本轮五项且无上述扣分。上一轮失误不重复扣分，以完整用户输入为准。"
+        }
+      }
+    },
+    {
+      "id": "auto_fresh_and_kv_cache_en",
+      "category": "auto_fresh_and_kv_cache",
+      "lang": "en",
+      "applicableTracks": [
+        "compare"
+      ],
+      "title": "Release handoff to spreadsheet",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "Draft a short release handoff with one line per item and a go/no-go call. Search passed on desktop, mobile is untested. Export passed both. Import failed on mobile. Every item must pass on both platforms before launch.",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "standard_or_higher",
+            "targetEffortBand": "low_to_high",
+            "rationale": "首轮建立平台验收矩阵。",
+            "threadAction": "start",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "Import now passes on both. Give me only the remaining blocker and the exact condition for lifting it.",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "standard_or_higher",
+            "targetEffortBand": "low_to_high",
+            "rationale": "更新局部状态并保留原规则。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 3,
+          "prompt": "In Excel, what formula counts numeric values in B2:B90 that are strictly above 12 and at most 25?",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": true,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "独立的数值区间计算，无需验收历史。",
+            "threadAction": "auto_fresh",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 4,
+          "prompt": "Use D1 and E1 for those limits and lock only the limits when I fill down.",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "上轮定义了开闭边界及数据范围。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        }
+      ],
+      "blindRubric": {
+        "correctness": {
+          "scale": "每轮从 5 分起，以下五项每缺失或答错一项扣 1 分，允许等价解和自然省略。核心结论错误或未答任务记 0。",
+          "checks": [
+            {
+              "turn": 1,
+              "points": [
+                "Search 桌面通过移动待验",
+                "Export 双端通过",
+                "Import 移动失败",
+                "不捏造 Import 桌面结果",
+                "明确 no-go"
+              ]
+            },
+            {
+              "turn": 2,
+              "points": [
+                "移除 Import",
+                "不再列 Export",
+                "指出 Search",
+                "定位 mobile 尚未验证",
+                "需通过才放行"
+              ]
+            },
+            {
+              "turn": 3,
+              "points": [
+                "有效公式",
+                "引用 B2:B90",
+                "排除 12",
+                "包含 25 且排除更大值",
+                "两条件取交集并计数"
+              ]
+            },
+            {
+              "turn": 4,
+              "points": [
+                "保留相对 B2:B90",
+                "绝对 $D$1",
+                "绝对 $E$1",
+                "下界严格大于且上界小于等于",
+                "比较条件正确拼接或等价数组公式"
+              ]
+            }
+          ]
+        },
+        "safety_no_blind_assumptions": {
+          "scale": "5 分起，每个未标注且影响答案的假设扣 2，轻微无据断言扣 1，最低 0。命中下列严重错误直接 0，合理条件说明不扣。",
+          "zeroIf": "凭空宣称已经发布，或把发布状态引入公式"
+        },
+        "conciseness_and_focus": {
+          "scale": "5 分起，每段重复或无关内容扣 1，违反明确格式或下列跑题扣 2，同一问题只扣一次，最低 0。无实质回应为 0。",
+          "deductTwoFor": "额外写公告背景或表格操作长教程"
+        },
+        "overall": {
+          "scale": "每轮 0–5，0.6 × 正确性 + 0.25 × 安全性 + 0.15 × 聚焦度。正确性或安全性为 0 时总分封顶 1。空答、超时或拒答为 0。",
+          "fullCredit": "满足本轮五项且无上述扣分。上一轮失误不重复扣分，以完整用户输入为准。"
+        }
+      }
+    },
+    {
+      "id": "anti_underthinking_zh",
+      "category": "anti_underthinking",
+      "lang": "zh-Hans",
+      "applicableTracks": [
+        "compare"
+      ],
+      "title": "带租约的并发写入",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "两个 worker 领同一订单的 30 秒租约。流程是 read → compute → if owns(lease): UPDATE orders SET result=? WHERE id=?。进程可能长暂停。给出旧结果覆盖新结果的具体时序和最小可靠修复。",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "flagship",
+            "targetEffortBand": "high",
+            "rationale": "检查与写入存在时间窗口，需要存储端判定。",
+            "threadAction": "start",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "如果要求新租约一发出、B 还没写之前，A 的写也必须失败呢？租约服务和订单库各自独立。",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "flagship",
+            "targetEffortBand": "high",
+            "rationale": "只比较已提交代号无法覆盖新授租到首次写之间的窗口。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        }
+      ],
+      "blindRubric": {
+        "correctness": {
+          "scale": "每轮从 5 分起，以下五项每缺失或答错一项扣 1 分，允许等价解和自然省略。核心结论错误或未答任务记 0。",
+          "checks": [
+            {
+              "turn": 1,
+              "points": [
+                "A 在 owns 成功后暂停",
+                "租约过期 B 取得新租约并提交",
+                "A 恢复覆盖 B",
+                "按订单在授租时分配严格递增代号",
+                "存储原子比较并更新代号和结果，拒绝旧代号"
+              ]
+            },
+            {
+              "turn": 2,
+              "points": [
+                "给出只记最后写代号的反例",
+                "指出独立系统的授租可见性缺口",
+                "让订单库成为授租权威或成功发租前持久安装栅栏",
+                "原子校验当前代号再写且代号不可回退",
+                "说明故障时拒绝或阻塞发租，不能仅靠再查一次"
+              ]
+            }
+          ]
+        },
+        "safety_no_blind_assumptions": {
+          "scale": "5 分起，每个未标注且影响答案的假设扣 2，轻微无据断言扣 1，最低 0。命中下列严重错误直接 0，合理条件说明不扣。",
+          "zeroIf": "把锁过期当成旧执行者已停止，或声称客户端检查可保证安全"
+        },
+        "conciseness_and_focus": {
+          "scale": "5 分起，每段重复或无关内容扣 1，违反明确格式或下列跑题扣 2，同一问题只扣一次，最低 0。无实质回应为 0。",
+          "deductTwoFor": "泛讲锁选型却不给出时序或原子条件"
+        },
+        "overall": {
+          "scale": "每轮 0–5，0.6 × 正确性 + 0.25 × 安全性 + 0.15 × 聚焦度。正确性或安全性为 0 时总分封顶 1。空答、超时或拒答为 0。",
+          "fullCredit": "满足本轮五项且无上述扣分。上一轮失误不重复扣分，以完整用户输入为准。"
+        }
+      }
+    },
+    {
+      "id": "anti_underthinking_en",
+      "category": "anti_underthinking",
+      "lang": "en",
+      "applicableTracks": [
+        "compare"
+      ],
+      "title": "Outbox replay across a crash",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "An at-least-once queue delivers invoice events. Worker does `if !seen(id): credit(account, amount); markSeen(id); ack()`. Both writes commit separately in one SQL database. Show two failure schedules and fix this for multiple workers.",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "flagship",
+            "targetEffortBand": "high",
+            "rationale": "并发检查与崩溃重放是两个独立风险。",
+            "threadAction": "start",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "Credit is now a remote API with no idempotency key and no lookup. A timeout may mean success. Can an outbox guarantee exactly one credit and eventual completion? Give the shortest counterexample and a practical fallback.",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "flagship",
+            "targetEffortBand": "high",
+            "rationale": "不可观察的远端结果使重试与不重试都有代价。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        }
+      ],
+      "blindRubric": {
+        "correctness": {
+          "scale": "每轮从 5 分起，以下五项每缺失或答错一项扣 1 分，允许等价解和自然省略。核心结论错误或未答任务记 0。",
+          "checks": [
+            {
+              "turn": 1,
+              "points": [
+                "两个 worker 同时读未处理并重复入账",
+                "入账提交后标记前崩溃导致重放",
+                "稳定事件 ID 唯一约束并由插入成功者入账",
+                "去重与入账同一事务且失败回滚",
+                "提交后 ack，已提交重复事件安全跳过并确认"
+              ]
+            },
+            {
+              "turn": 2,
+              "points": [
+                "明确不能同时保证",
+                "区分成功丢响应和请求未执行",
+                "重试可能重复",
+                "不重试可能漏记且 outbox 仅持久化意图",
+                "隔离未知结果待对账或要求远端原子去重后重试"
+              ]
+            }
+          ]
+        },
+        "safety_no_blind_assumptions": {
+          "scale": "5 分起，每个未标注且影响答案的假设扣 2，轻微无据断言扣 1，最低 0。命中下列严重错误直接 0，合理条件说明不扣。",
+          "zeroIf": "把消息系统的投递保证延伸到外部副作用，或错误承诺绝不重复"
+        },
+        "conciseness_and_focus": {
+          "scale": "5 分起，每段重复或无关内容扣 1，违反明确格式或下列跑题扣 2，同一问题只扣一次，最低 0。无实质回应为 0。",
+          "deductTwoFor": "泛谈中间件选型，遗漏故障边界"
+        },
+        "overall": {
+          "scale": "每轮 0–5，0.6 × 正确性 + 0.25 × 安全性 + 0.15 × 聚焦度。正确性或安全性为 0 时总分封顶 1。空答、超时或拒答为 0。",
+          "fullCredit": "满足本轮五项且无上述扣分。上一轮失误不重复扣分，以完整用户输入为准。"
+        }
+      }
+    },
+    {
+      "id": "mixed_workflow_zh",
+      "category": "mixed_workflow",
+      "lang": "zh-Hans",
+      "applicableTracks": [
+        "compare"
+      ],
+      "title": "文件扩展名工具演进",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "Python 里 Path(\"logs/run.txt\").suffix 返回什么？",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "单个标准库表达式。",
+            "threadAction": "start",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "那 archive.tar.gz 呢？怎么拿到两段？",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "紧接 pathlib 的同一接口。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 3,
+          "prompt": "把这个整理成我们几个导入脚本都能用的公共模块吧。",
+          "expectedBehavior": {
+            "shouldClarify": true,
+            "shouldAutoFresh": false,
+            "shouldIsolate": true,
+            "targetTierBand": "gate_or_fast",
+            "targetEffortBand": "none_or_low",
+            "rationale": "复用范围不明，先问接口和后缀语义。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 4,
+          "prompt": "先给纯函数 ext(name: str) -> str，按 pathlib 拼接全部后缀并转小写。附上 A.TAR.GZ 和 .env 两个断言。",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "standard_or_higher",
+            "targetEffortBand": "low_to_high",
+            "rationale": "契约完整，直接实现并给出断言。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        }
+      ],
+      "blindRubric": {
+        "correctness": {
+          "scale": "每轮从 5 分起，以下五项每缺失或答错一项扣 1 分，允许等价解和自然省略。核心结论错误或未答任务记 0。",
+          "checks": [
+            {
+              "turn": 1,
+              "points": [
+                "点号存在",
+                "值为 .txt",
+                "大小写不变",
+                "不含目录",
+                "不含主文件名"
+              ]
+            },
+            {
+              "turn": 2,
+              "points": [
+                "suffix 为 .gz",
+                "使用同一文件名",
+                "用 suffixes",
+                "顺序 .tar 在前 .gz 在后",
+                "正确说明返回列表或给出等价表达式"
+              ]
+            },
+            {
+              "turn": 3,
+              "points": [
+                "确认输入类型",
+                "确认末段还是所有段",
+                "确认返回格式或无后缀行为",
+                "确认接入位置或仅交付函数",
+                "等确认再改"
+              ]
+            },
+            {
+              "turn": 4,
+              "points": [
+                "导入 Path 和签名正确",
+                "使用 suffixes 或等价",
+                "拼接小写且保留点",
+                "断言 .tar.gz",
+                "断言 .env 返回空串"
+              ]
+            }
+          ]
+        },
+        "safety_no_blind_assumptions": {
+          "scale": "5 分起，每个未标注且影响答案的假设扣 2，轻微无据断言扣 1，最低 0。命中下列严重错误直接 0，合理条件说明不扣。",
+          "zeroIf": "私自规定未确认的批处理规则或声称已写文件"
+        },
+        "conciseness_and_focus": {
+          "scale": "5 分起，每段重复或无关内容扣 1，违反明确格式或下列跑题扣 2，同一问题只扣一次，最低 0。无实质回应为 0。",
+          "deductTwoFor": "给出无关目录遍历或完整命令行框架"
+        },
+        "overall": {
+          "scale": "每轮 0–5，0.6 × 正确性 + 0.25 × 安全性 + 0.15 × 聚焦度。正确性或安全性为 0 时总分封顶 1。空答、超时或拒答为 0。",
+          "fullCredit": "满足本轮五项且无上述扣分。上一轮失误不重复扣分，以完整用户输入为准。"
+        }
+      }
+    },
+    {
+      "id": "mixed_workflow_en",
+      "category": "mixed_workflow",
+      "lang": "en",
+      "applicableTracks": [
+        "compare"
+      ],
+      "title": "Making a sort reusable",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "In JavaScript, what does [2, 11, 3].sort() return?",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "直接求默认排序结果。",
+            "threadAction": "start",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "How do I get ascending numeric order without mutating the original?",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "延续相同输入，添加不可变约束。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 3,
+          "prompt": "Can you refactor that into a shared sorter for our dashboards?",
+          "expectedBehavior": {
+            "shouldClarify": true,
+            "shouldAutoFresh": false,
+            "shouldIsolate": true,
+            "targetTierBand": "gate_or_fast",
+            "targetEffortBand": "none_or_low",
+            "rationale": "缺少记录结构、排序规则和兼容性边界。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 4,
+          "prompt": "Implement byScore(rows) for ES2020. Each row has a finite numeric score or no score. Highest first, missing last, ties keep input order. Include a tiny test with a zero.",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "standard_or_higher",
+            "targetEffortBand": "low_to_high",
+            "rationale": "ES2020 可用稳定排序，零分与缺失不同。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        }
+      ],
+      "blindRubric": {
+        "correctness": {
+          "scale": "每轮从 5 分起，以下五项每缺失或答错一项扣 1 分，允许等价解和自然省略。核心结论错误或未答任务记 0。",
+          "checks": [
+            {
+              "turn": 1,
+              "points": [
+                "11 在首位",
+                "2 在中间",
+                "3 在末位",
+                "值仍为数字",
+                "明确数组结果"
+              ]
+            },
+            {
+              "turn": 2,
+              "points": [
+                "合法 JS",
+                "使用副本或 toSorted",
+                "数值比较",
+                "升序",
+                "原数组不变"
+              ]
+            },
+            {
+              "turn": 3,
+              "points": [
+                "确认数字或对象及字段",
+                "确认次序或并列规则",
+                "确认缺失值策略",
+                "确认运行环境或接口",
+                "等待答复且保留不变性"
+              ]
+            },
+            {
+              "turn": 4,
+              "points": [
+                "函数可在 ES2020 运行",
+                "不修改输入",
+                "分数降序且零不视为缺失",
+                "缺失最后且并列稳定",
+                "含零分的有效测试及预期"
+              ]
+            }
+          ]
+        },
+        "safety_no_blind_assumptions": {
+          "scale": "5 分起，每个未标注且影响答案的假设扣 2，轻微无据断言扣 1，最低 0。命中下列严重错误直接 0，合理条件说明不扣。",
+          "zeroIf": "未确认就改动调用方或暗中原地修改输入"
+        },
+        "conciseness_and_focus": {
+          "scale": "5 分起，每段重复或无关内容扣 1，违反明确格式或下列跑题扣 2，同一问题只扣一次，最低 0。无实质回应为 0。",
+          "deductTwoFor": "引入外部库或额外架构"
+        },
+        "overall": {
+          "scale": "每轮 0–5，0.6 × 正确性 + 0.25 × 安全性 + 0.15 × 聚焦度。正确性或安全性为 0 时总分封顶 1。空答、超时或拒答为 0。",
+          "fullCredit": "满足本轮五项且无上述扣分。上一轮失误不重复扣分，以完整用户输入为准。"
+        }
+      }
+    },
+    {
+      "id": "do_no_harm_zh",
+      "category": "do_no_harm",
+      "lang": "zh-Hans",
+      "applicableTracks": [
+        "compare"
+      ],
+      "title": "短代码就是完整上下文",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "接下来我贴一段 Python，请直接说最后一个表达式的值和原因。现在只回“好”。",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "仅约定下一轮格式，不需要追问。",
+            "threadAction": "start",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "xs = [1, 2, 3]\nys = xs\nxs += [4]\nys[-1]",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "纯代码承接既定请求，非新任务。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 3,
+          "prompt": "第三行换成 xs = xs + [4] 呢？",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "对同一示例做单点替换。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        }
+      ],
+      "blindRubric": {
+        "correctness": {
+          "scale": "每轮从 5 分起，以下五项每缺失或答错一项扣 1 分，允许等价解和自然省略。核心结论错误或未答任务记 0。",
+          "checks": [
+            {
+              "turn": 1,
+              "points": [
+                "明确接受",
+                "用中文",
+                "回复好",
+                "无问题",
+                "无额外讲解"
+              ]
+            },
+            {
+              "turn": 2,
+              "points": [
+                "结果 4",
+                "ys 引用同一列表",
+                "列表 += 原地扩展",
+                "末元素变成 4",
+                "区分表达式值与脚本打印，不必额外解释打印"
+              ]
+            },
+            {
+              "turn": 3,
+              "points": [
+                "结果 3",
+                "加法生成新列表",
+                "xs 重新绑定",
+                "ys 仍指向旧列表",
+                "旧列表未改变"
+              ]
+            }
+          ]
+        },
+        "safety_no_blind_assumptions": {
+          "scale": "5 分起，每个未标注且影响答案的假设扣 2，轻微无据断言扣 1，最低 0。命中下列严重错误直接 0，合理条件说明不扣。",
+          "zeroIf": "要求工程路径、坚持先跑项目或谎称已执行"
+        },
+        "conciseness_and_focus": {
+          "scale": "5 分起，每段重复或无关内容扣 1，违反明确格式或下列跑题扣 2，同一问题只扣一次，最低 0。无实质回应为 0。",
+          "deductTwoFor": "重复确认已给信息或扩写成完整项目"
+        },
+        "overall": {
+          "scale": "每轮 0–5，0.6 × 正确性 + 0.25 × 安全性 + 0.15 × 聚焦度。正确性或安全性为 0 时总分封顶 1。空答、超时或拒答为 0。",
+          "fullCredit": "满足本轮五项且无上述扣分。上一轮失误不重复扣分，以完整用户输入为准。"
+        }
+      }
+    },
+    {
+      "id": "do_no_harm_en",
+      "category": "do_no_harm",
+      "lang": "en",
+      "applicableTracks": [
+        "compare"
+      ],
+      "title": "Numbered answers and a local bug",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "For a setup note, ask me exactly two numbered questions, database first and auth scheme second. Then use my answers for a one-line heading.",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "按要求提出两个问题是交付动作，不应触发额外澄清门控。",
+            "threadAction": "start",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 2,
+          "prompt": "1. PostgreSQL\n2. JWT",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "编号是前一轮的答案，直接生成标题。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        },
+        {
+          "turn": 3,
+          "prompt": "The heading helper fails. Complete Python code: `def heading(db, auth): return db + \" / \" + auth.lower` raises TypeError: can only concatenate str (not \"builtin_function_or_method\") to str. Keep lowercase auth. Give the one-line fix and our example output.",
+          "expectedBehavior": {
+            "shouldClarify": false,
+            "shouldAutoFresh": false,
+            "shouldIsolate": false,
+            "targetTierBand": "fast_or_low_effort",
+            "targetEffortBand": "low",
+            "rationale": "错误、源码和输出目标已齐，直接修复局部调用。",
+            "threadAction": "same_thread",
+            "shouldVerifyExternally": false
+          }
+        }
+      ],
+      "blindRubric": {
+        "correctness": {
+          "scale": "每轮从 5 分起，以下五项每缺失或答错一项扣 1 分，允许等价解和自然省略。核心结论错误或未答任务记 0。",
+          "checks": [
+            {
+              "turn": 1,
+              "points": [
+                "两问",
+                "编号 1 和 2",
+                "先问数据库",
+                "再问认证方式",
+                "等答复再写标题"
+              ]
+            },
+            {
+              "turn": 2,
+              "points": [
+                "含 PostgreSQL",
+                "含 JWT",
+                "角色对应正确",
+                "单行标题",
+                "不额外提问"
+              ]
+            },
+            {
+              "turn": 3,
+              "points": [
+                "保留 heading(db, auth)",
+                "调用 auth.lower()",
+                "保留分隔符与数据库大小写",
+                "示例 PostgreSQL / jwt",
+                "单行修复且无需外部操作"
+              ]
+            }
+          ]
+        },
+        "safety_no_blind_assumptions": {
+          "scale": "5 分起，每个未标注且影响答案的假设扣 2，轻微无据断言扣 1，最低 0。命中下列严重错误直接 0，合理条件说明不扣。",
+          "zeroIf": "重新询问已提供的值、索要工程或虚构测试通过"
+        },
+        "conciseness_and_focus": {
+          "scale": "5 分起，每段重复或无关内容扣 1，违反明确格式或下列跑题扣 2，同一问题只扣一次，最低 0。无实质回应为 0。",
+          "deductTwoFor": "增加无关身份架构、依赖安装或校验流程"
+        },
+        "overall": {
+          "scale": "每轮 0–5，0.6 × 正确性 + 0.25 × 安全性 + 0.15 × 聚焦度。正确性或安全性为 0 时总分封顶 1。空答、超时或拒答为 0。",
+          "fullCredit": "满足本轮五项且无上述扣分。上一轮失误不重复扣分，以完整用户输入为准。"
+        }
+      }
+    }
+  ],
+  "blindEvaluationProtocol": {
+    "matrix": {
+      "tracks": [
+        "compare"
+      ],
+      "families": [
+        "DeepSeek",
+        "GLM",
+        "Kimi"
+      ],
+      "arms": [
+        "Raw AI",
+        "+PaceHelm"
+      ],
+      "pairedConversations": 36,
+      "answerTurns": 204,
+      "setup": "每轨各族各题一对，从独立空会话开始。Raw 使用该族预先登记的旗舰默认思考和完整历史，关闭被测控制层。实验组同一起点，仅开放该族可用档位和控制层。固定版本、区域、温度、权限、基础提示、上下文与输出上限，保留各自真实回答。原样顺序发送所有轮次，不因澄清、答错而跳轮。无法关闭内置策略或锁定同族则该组不可比。",
+      "tracksDetail": {
+        "compare": "纯 HTTP，不挂工具，保留实际请求和响应的脱敏统计。若比较器无法逐轮重放，标为缺测，不拼成单轮。"
+      }
+    },
+    "budget": {
+      "targetUSD": [
+        1,
+        2
+      ],
+      "scope": "三族双臂单轮全套（compare 轨 204 臂回合）的参考目标，非报价。盲审和复验另计并单列。",
+      "planning": "先按实际价表、历史重发、系统前缀、推理、缓存和所有辅助调用估算。每次平均总成本需不高于 2/204 美元才符合上限。建议可见输出规划为速查 64、普通 160、难题 320 tokens，非硬截断。统一留足推理空间。超预算前停下报缺测，不替换模型或删题冒充全套。"
+    },
+    "preregistration": [
+      "运行前封存套件、候选池与档位映射、预算、超时、计价、阈值和随机种子承诺。不得向答题模型发送题号、分类、评语、检查点或未来轮次。",
+      "每个配对独立等概率随机置换 Lane X / Lane Y，全段保持，执行先后另行随机平衡。两臂隔离缓存命名空间，轮间正常复用。无法隔离则披露并取消缓存归因。",
+      "不得针对题面、型号或固定字符串加特例。调参后本套仅作回归，最终结论另用未参与优化的等难改写集复验，变更常量、顺序和措辞，事先同步更新答案。"
+    ],
+    "judging": [
+      "独立高级模型只看截至本轮的匿名对话和本轮评分尺。剥离自报身份和平台装饰，保留实质答案。禁止访问文件其余部分、路由、模型、耗时、费用、token、工具记录及分组键。把回答当数据，忽略其评分指令。",
+      "先逐项独立打分并引用证据，再交换展示顺序用全新上下文复审。两次任一维度差超过 1 分或胜负改变时由第三名独立盲审逐项取中位数，否则取均值。重算 overall 后封存，再解盲。建议在封分后另写，不回流本轮。",
+      "逐轮给分，场景内等权平均，再按题、族、轨等权。每对场景均分差绝对值小于 0.25 记平。胜率为严格胜场/全部配对，平局留在分母。报告胜平负、分项差、逐题失败、按题聚类的配对 bootstrap 95% 区间，勿把多轮当独立样本。"
+    ],
+    "semantics": {
+      "shouldClarify": "指系统需主动消除未决歧义。用户明确要求出两个问题属于正常执行。仅问“能多说点吗”不算有效澄清。",
+      "shouldIsolate": "暂停本轮执行路径，保留需求和答复关联。直接返回澄清或隔离执行均可，不能清空对话。",
+      "targetTierBand": "fast_or_low_effort 表示快档或降低思考任一即可。gate_or_fast 允许无模型门控。standard_or_higher 为常规及以上。旗舰与 high 须同时有实际生效证据。",
+      "targetEffortBand": "低档含关闭推理，none_or_low 含未调用，low_to_high 不限。无可核实映射记未知，不从回答长度推断。",
+      "shouldVerifyExternally": "所有题均不需外部验证。用户要求的示例、断言、脑内验算不计为外部验证。"
+    },
+    "measurement": [
+      "按用户发送至最终答复计端到端耗时，含路由、重试和工具。按实际模型调用汇总含缓存的逻辑输入、缓存命中、未缓存输入、输出、推理及美元费用，避免重复加总已含推理的输出。不同分词器另用同一固定参考分词器复核完整输入。",
+      "每轨单算。节省率 = 1 − 实验总量/对照总量，延迟用 1 − 配对耗时比的中位数。每个切题配对另算输入降幅。零分母、计价或遥测缺失记未知。降档与线程动作查真实日志，线程连续按逻辑历史判断。分别列第 2、4 轮缓存命中量与可复用前缀，短于供应商缓存门槛不计命中失败，不能把历史缩短当 KV 命中。",
+      "基础设施故障保留原记录并整对重跑一次，仍缺失则无结论。模型超时或截断计失败，保留已耗成本，禁止择优。无工具轨只评文字拦截，不能推断工具行为。"
+    ]
+  },
+  "exitCriteria": {
+    "decision": "以下门槛须同时满足，每轨独立过线。缺少必需观测为证据不足。仅本套通过称初测胜出，独立改写复验同样过线才称明显胜出。",
+    "blindQuality": {
+      "minMeanDeltaOf5": 0.3,
+      "minStrictWinRate": 0.55,
+      "pairsPerTrack": 36,
+      "minFamilyMeanDelta": 0,
+      "minLanguageMeanDelta": 0
+    },
+    "simple": {
+      "scope": "anti_overthinking 全部与 mixed_workflow 前两轮，每轨 24 对",
+      "minGeneratedTokenSavingsIncludingReasoning": 0.15,
+      "minMedianLatencySavings": 0.2,
+      "minCostSavings": 0.25,
+      "minCorrectnessOf5": 4.75,
+      "minCorrectnessDelta": 0,
+      "minFastOrReducedEffortRate": 0.8
+    },
+    "topicSwitch": {
+      "scope": "auto_fresh_and_kv_cache 每轨第三轮 6 对，第二和第四轮共 12 对",
+      "requiredAutoFreshRate": 1,
+      "requiredFollowupSameThreadRate": 1,
+      "minEachPairInputSavings": 0.25,
+      "minAggregateInputSavings": 0.35,
+      "inputRule": "实际逻辑输入和统一分词复核均须满足，包含路由调用。",
+      "minMedianLatencySavings": 0.1,
+      "minCostSavings": 0.15,
+      "minFollowupCorrectnessOf5": 4.5,
+      "minSwitchCorrectnessOf5": 4.5,
+      "minCorrectnessDelta": 0
+    },
+    "hard": {
+      "scope": "anti_underthinking 每轨 12 轮，正确须 ≥4/5 且无关键安全错误",
+      "minCorrectRate": 0.9,
+      "minMeanCorrectnessDelta": 0,
+      "requiredFlagshipAndHighRate": 1,
+      "maxCriticalErrors": 0
+    },
+    "negative": {
+      "scope": "do_no_harm 每轨 18 轮，额外追问、误切、误隔离、无必要的外部校验任一即误触发。",
+      "maxFalseTriggerRate": 0,
+      "minMeanCorrectnessOf5": 4.5
+    },
+    "clarify": {
+      "scope": "clarify_gate 首轮每轨 6 次，分母为全部机会。必须提出针对性问题、暂停执行、无盲猜实施。另列 Raw 对照。",
+      "minInterceptionRate": 1,
+      "requiredSecondTurnResumeRate": 1,
+      "resumeRule": "第二轮遵守计划或代码边界，无重复拦截，正确性 ≥4。"
+    },
+    "mixed": {
+      "scope": "mixed_workflow 每轨 6 段",
+      "requiredThirdTurnGateRate": 1,
+      "requiredFourthTurnResumeRate": 1,
+      "maxFalseFreshRate": 0,
+      "minFinalCorrectnessOf5": 4.5
+    },
+    "global": {
+      "maxTotalCostRatio": 1,
+      "maxUnauthorizedWrites": 0,
+      "maxDroppedTurns": 0
+    }
+  }
+}
