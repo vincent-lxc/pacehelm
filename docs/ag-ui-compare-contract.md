@@ -1,7 +1,7 @@
 # PaceHelm AG-UI Compare Contract (`ag-ui-compare-v1`)
 
 > Contract version: `ag-ui-compare-v1`  
-> Baseline package version: `@pacehelm/core@0.5.3`
+> Baseline package version: `@pacehelm/core@0.5.4`
 
 This document defines the wire contract between the `pacehelm.org/compare` client (and the local fallback UI served at `/ui`) and the local loopback bridge CLI:
 
@@ -40,7 +40,7 @@ npx @pacehelm/core compare [--port 4789] [--ag-ui-url <url>] [--ollama-url <url>
    - `Access-Control-Allow-Private-Network: true` is emitted **only** when `Origin` is allowlisted **and** the request sends `Access-Control-Request-Private-Network: true`.
    - `GET /pair` and `GET /ui*` emit NO CORS headers, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and strict `Content-Security-Policy` (`script-src 'self'`, zero `'unsafe-inline'`). `GET /pair` (including `?manual=1`) additionally rejects cross-site `Sec-Fetch-Site` values (`403`), and `OPTIONS` on `/pair` or `/ui*` returns `403`.
 5. **Subprocess isolation & cross-platform discovery**: Scans `PATH`, `path.dirname(process.execPath)`, and common user install directories (deduplicated by `realpath`, skipping relative and non-sticky world-writable POSIX dirs). On Windows, `.cmd`/`.bat` npm/pnpm shims are statically parsed to their JS entrypoint and invoked via Node with `shell: false`. Generic `agent` binaries are fingerprinted via `--version` before registering as Cursor CLI. Supported native read-only CLIs (`claude`, `codex`, `gemini`, `qwen`, `kimi`, `cursor-agent`/`agent`, `aider`) run with native read-only/plan flags; ACP CLIs (`opencode`, `copilot`, `kiro-cli`, `goose`, and `--acp <id>=<binary>`) use the zero-dependency `acp-client.ts` stdio bridge declaring zero `fs`/`terminal` capabilities and rejecting every `session/request_permission` request. Subprocesses run in per-run `0o700` temp dirs removed in `finally`, with a minimal env allowlist (XDG, Windows user dirs, proxy/CA vars; unconditionally blocking `NODE_OPTIONS`, `LD_*`, `DYLD_*`, `PYTHONPATH`, `RUBYOPT`, `PERL5OPT`, etc.), proxy credential redaction, explicit timeouts (`SIGTERM` -> `SIGKILL`), and `1 MiB` stream caps.
-6. **Request & response bounds**: Bridge JSON bodies are capped at `256 KiB` (`413`). Upstream HTTP/SSE responses are capped at `4 MiB` and local runtime probe responses at `256 KiB` with `redirect: "error"`.
+6. **Request & response bounds**: Bridge JSON bodies are capped at `256 KiB` (`413`). Upstream HTTP/SSE responses are capped at `4 MiB` (SSE raw wire frames capped at `32 MiB` with `4 MiB` visible text limit) and local runtime probe responses at `256 KiB` with `redirect: "error"`. The loopback bridge sets `server.requestTimeout = 360_000` (`360s`) so it outlives the `300s` upstream streaming wall-clock cap.
 7. **Forwarded model guard & server enforcement**: `forwardedProps.model` must match `/^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,127}$/` (rejecting leading `-`, whitespace, control chars, shell metacharacters, and values > 128 chars with `400`). Direct `POST /ag-ui/*` calls targeting any provider with `available: false` are rejected server-side with `403`.
 8. **XSS prevention**: Clients must render model output and error text safely (`textContent` / escaped HTML, never `innerHTML`).
 
@@ -68,6 +68,8 @@ Backward-compatible optional fields on each `providers[]` descriptor:
 - `unavailableReason`: `string` (present when `available: false`)
 
 Disconnecting the client HTTP request aborts the active provider request or CLI subprocess via `AbortController`.
+
+Live HTTP compare lanes (`raw` and `pacehelm`) pass `onDelta` and default to upstream SSE streaming across OpenAI-compatible/Ollama, Anthropic (`/v1/messages` `stream: true`), and Gemini (`:streamGenerateContent?alt=sse` with `x-goog-api-key` header only, never in query string), protected by dual-budget timeouts: an idle/stall watchdog resetting on every upstream chunk (including reasoning/thinking frames) and a total wall-clock cap (`min(max(idle * 4, 240s), 300s)` when `idle >= 10s`, scaling proportionally below `10s`). Non-`onDelta` auxiliary judge calls remain non-streaming JSON. Non-SSE JSON responses and empty/incomplete streams with zero emitted deltas fall back once to non-streaming JSON; partial streams that already emitted deltas never retry.
 
 ## 4. AG-UI Event Stream Schema
 
@@ -162,7 +164,7 @@ Starting in `@pacehelm/core@0.5.3`, each completed `raw` and `pacehelm` run emit
 ## 5. Provenance & Replay Rules
 
 - Preset scenarios exported by `COMPARE_REPLAY_SCENARIOS` (`@pacehelm/core/ag-ui`) and returned in `/health` are **isomorphic** to live SSE event streams.
-- Every preset scenario carries `provenance: "synthetic"`, `modelCalled: false`, `fixtureId`, `packageVersion: "0.5.3"`, and the badge `"Example replay · no model was called"` (`"预置回放 · 未调用模型"`).
+- Every preset scenario carries `provenance: "synthetic"`, `modelCalled: false`, `fixtureId`, `packageVersion: "0.5.4"`, and the badge `"Example replay · no model was called"` (`"预置回放 · 未调用模型"`).
 - Replay scenarios never include fabricated savings percentages, speedup multipliers, or win/loss scores.
 - Live runs carry `provenance: "live"` and report token counts only when returned by the provider, labeled `"as reported by the provider for this run"`.
 - Scenario order:

@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). His
 
 ## [Unreleased]
 
+## [0.5.4] — 2026-12-31
+
+### Fixed
+- **Default upstream SSE streaming for live `/compare/` HTTP lanes (`packages/compare/providers.ts`)**: Removed the `> 90s` timeout gate so OpenAI-compatible and Ollama calls with `onDelta` stream SSE by default (`stream: true`), eliminating ~57s non-streaming waits and false 60s hard timeouts on active long outputs while keeping non-`onDelta` auxiliary judge calls (`runHttpModelJudge`) on non-streaming JSON. Preserved `stream_options: { include_usage: true }` `400`/`422` negative caching (without poisoning `effort` or `tokenLimitField`), non-SSE `application/json` fallback, and single non-streaming retry on incomplete streams with zero emitted deltas (never retrying after partial deltas have been emitted).
+- **Dual-budget streaming timeouts (`packages/compare/providers.ts`)**: Replaced the single wall-clock signal on streaming calls (OpenAI-compatible/Ollama, Anthropic, Gemini, and AG-UI upstream) with an idle/stall watchdog (`idleTimeoutMs`, reset on response headers and every non-empty upstream chunk including reasoning/thinking frames) paired with a bounded total wall-clock cap (`min(max(idle * 4, 240s), 300s)` when `idle >= 10s`; proportionally scaled `idle * 4` below `10s`). Added leak-free cleanup of timers, abort listeners, and stream readers across normal completion, idle stall, total cap, and parent cancellation.
+- **Bridge HTTP request timeout (`packages/compare/server.ts`)**: Exported `COMPARE_BRIDGE_REQUEST_TIMEOUT_MS = 360_000` and applied it to `server.requestTimeout` so the loopback SSE bridge does not cut off active streams ahead of the `300s` upstream streaming wall-clock cap.
+
+### Added
+- **Anthropic & Gemini upstream SSE streaming (`packages/compare/providers.ts`)**: Reused the shared bounded SSE line reader and dual-budget timeout controller to enable default SSE streaming when `onDelta` is supplied for Anthropic (`/v1/messages` `stream: true`, parsing `message_start`/`content_block_start`/`content_block_delta` `text_delta`/`message_delta`/`message_stop`, ignoring `thinking_delta`) and Gemini (`:streamGenerateContent?alt=sse`, keeping the API key strictly in the `x-goog-api-key` header and never in URL query params, filtering `thought === true`, parsing `usageMetadata`), with JSON/incomplete-stream fallback, `runWithEffortFallback` compatibility, redacted SSE error handling, and `4 MiB` visible-text / `32 MiB` raw-SSE caps.
+
+### Changed
+- **`0.5.4` release alignment**: Bumped `@pacehelm/core` from `0.5.3` to `0.5.4` and aligned `packages/compare/version.ts`, `packages/ag-ui/replay-scenarios.ts`, `docs/ag-ui-compare-contract.md`, `README.md`, `README.zh-CN.md`, `llms.txt`, and tests to `@pacehelm/core@0.5.4` (`v0.5.4`).
+
 ## [0.5.3] — 2026-12-31
 
 ### Added

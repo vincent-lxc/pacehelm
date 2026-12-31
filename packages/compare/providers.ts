@@ -143,6 +143,10 @@ export interface DetectedProvidersResult {
 }
 
 const DEFAULT_HTTP_TIMEOUT_MS = 60_000;
+const STREAM_CAP_SCALING_THRESHOLD_MS = 10_000;
+const STREAM_TOTAL_CAP_MIN_MS = 240_000;
+const STREAM_TOTAL_CAP_MAX_MS = 300_000;
+const STREAM_TOTAL_CAP_MULTIPLIER = 4;
 const DEFAULT_CLI_TIMEOUT_MS = 90_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 500;
 const DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434";
@@ -181,6 +185,352 @@ function assertValidRequestedModel(model: string | undefined): string | undefine
 
 function combineSignal(signal: AbortSignal, timeoutMs: number): AbortSignal {
   return AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+}
+
+/**
+ * Resolves dual-budget timeouts for upstream SSE streams:
+ * an idle/stall watchdog resetting on every upstream chunk, and a total wall-clock cap.
+ * Values below 10s scale proportionally so small unit-test timeouts stay fast.
+ */
+export function resolveStreamTimeoutBudgets(rawTimeoutMs: number | undefined): {
+  idleTimeoutMs: number;
+  totalTimeoutMs: number;
+} {
+  const idleTimeoutMs =
+    typeof rawTimeoutMs === "number" && Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0
+      ? rawTimeoutMs
+      : DEFAULT_HTTP_TIMEOUT_MS;
+  const totalTimeoutMs =
+    idleTimeoutMs >= STREAM_CAP_SCALING_THRESHOLD_MS
+      ? Math.min(
+          Math.max(idleTimeoutMs * STREAM_TOTAL_CAP_MULTIPLIER, STREAM_TOTAL_CAP_MIN_MS),
+          STREAM_TOTAL_CAP_MAX_MS,
+        )
+      : Math.max(1, idleTimeoutMs * STREAM_TOTAL_CAP_MULTIPLIER);
+  return { idleTimeoutMs, totalTimeoutMs };
+}
+
+interface StreamBudgetController {
+  readonly signal: AbortSignal;
+  resetIdle: () => void;
+  abortReasonError: () => Error | null;
+  dispose: () => void;
+}
+
+function toAbortError(reason: unknown, fallbackMessage: string): Error {
+  if (reason instanceof Error) return reason;
+  if (typeof reason === "string" && reason.trim().length > 0) return new Error(reason);
+  return new Error(fallbackMessage);
+}
+
+function createStreamBudgetController(
+  parentSignal: AbortSignal,
+  rawTimeoutMs: number,
+  errorPrefix: string,
+): StreamBudgetController {
+  const { idleTimeoutMs, totalTimeoutMs } = resolveStreamTimeoutBudgets(rawTimeoutMs);
+  const controller = new AbortController();
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let totalTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+  let abortError: Error | null = null;
+
+  const clearTimers = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    if (totalTimer !== null) {
+      clearTimeout(totalTimer);
+      totalTimer = null;
+    }
+  };
+
+  const triggerAbort = (err: Error) => {
+    if (abortError === null) abortError = err;
+    clearTimers();
+    if (!controller.signal.aborted) {
+      controller.abort(err);
+    }
+  };
+
+  if (parentSignal.aborted) {
+    triggerAbort(toAbortError(parentSignal.reason, `${errorPrefix} request aborted.`));
+    return {
+      signal: controller.signal,
+      resetIdle: () => {},
+      abortReasonError: () => abortError,
+      dispose: () => {
+        disposed = true;
+      },
+    };
+  }
+
+  const onParentAbort = () => {
+    triggerAbort(toAbortError(parentSignal.reason, `${errorPrefix} request aborted.`));
+  };
+
+  const armIdleTimer = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+    }
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      triggerAbort(
+        new Error(`${errorPrefix} stream stalled after ${idleTimeoutMs}ms without upstream data.`),
+      );
+    }, idleTimeoutMs);
+    idleTimer.unref?.();
+  };
+
+  parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  totalTimer = setTimeout(() => {
+    totalTimer = null;
+    triggerAbort(
+      new Error(`${errorPrefix} stream exceeded total timeout of ${totalTimeoutMs}ms.`),
+    );
+  }, totalTimeoutMs);
+  totalTimer.unref?.();
+  armIdleTimer();
+
+  return {
+    signal: controller.signal,
+    resetIdle() {
+      if (disposed || controller.signal.aborted) return;
+      armIdleTimer();
+    },
+    abortReasonError: () => abortError,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      clearTimers();
+      parentSignal.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+function awaitWithBudget<T>(
+  promise: Promise<T>,
+  budget: StreamBudgetController,
+  onAbort?: () => void,
+): Promise<T> {
+  if (budget.signal.aborted) {
+    onAbort?.();
+    void promise.catch(() => {});
+    return Promise.reject(budget.abortReasonError() ?? new Error("Request aborted."));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbortEvent = () => {
+      if (settled) return;
+      settled = true;
+      onAbort?.();
+      void promise.catch(() => {});
+      reject(budget.abortReasonError() ?? new Error("Request aborted."));
+    };
+    budget.signal.addEventListener("abort", onAbortEvent, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        budget.signal.removeEventListener("abort", onAbortEvent);
+        resolve(value);
+      },
+      (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        budget.signal.removeEventListener("abort", onAbortEvent);
+        reject(budget.abortReasonError() ?? err);
+      },
+    );
+  });
+}
+
+async function readBoundedTextWithBudget(
+  response: Response,
+  maxBytes: number,
+  budget: StreamBudgetController | null,
+): Promise<string> {
+  if (!budget) {
+    return readBoundedResponseText(response, maxBytes);
+  }
+  if (!response.body) {
+    const text = await awaitWithBudget(response.text(), budget);
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`Upstream response exceeded ${maxBytes} byte limit.`);
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let cancelRequested = false;
+  const cancelReader = () => {
+    if (!cancelRequested) {
+      cancelRequested = true;
+      void reader.cancel().catch(() => {});
+    }
+  };
+  try {
+    while (true) {
+      const { done, value } = await awaitWithBudget(reader.read(), budget, cancelReader);
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      budget.resetIdle();
+      total += value.byteLength;
+      if (total > maxBytes) {
+        cancelRequested = true;
+        await reader.cancel().catch(() => {});
+        throw new Error(`Upstream response exceeded ${maxBytes} byte limit.`);
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    if (!cancelRequested) {
+      cancelRequested = true;
+      await reader.cancel().catch(() => {});
+    }
+    throw err;
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
+}
+
+async function readBoundedSseLines(params: {
+  body: ReadableStream<Uint8Array>;
+  errorPrefix: string;
+  budget: StreamBudgetController | null;
+  onLine: (line: string) => void;
+}): Promise<void> {
+  const reader = params.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let totalBytes = 0;
+  let cancelRequested = false;
+  const cancelReader = () => {
+    if (!cancelRequested) {
+      cancelRequested = true;
+      void reader.cancel().catch(() => {});
+    }
+  };
+  try {
+    while (true) {
+      const { done, value } = params.budget
+        ? await awaitWithBudget(reader.read(), params.budget, cancelReader)
+        : await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      params.budget?.resetIdle();
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_UPSTREAM_SSE_BYTES) {
+        cancelRequested = true;
+        await reader.cancel().catch(() => {});
+        throw new Error(`${params.errorPrefix} response exceeded size limit.`);
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let nlIdx = buffer.indexOf("\n");
+      while (nlIdx >= 0) {
+        params.onLine(buffer.slice(0, nlIdx));
+        buffer = buffer.slice(nlIdx + 1);
+        nlIdx = buffer.indexOf("\n");
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const remLine of buffer.split("\n")) {
+        params.onLine(remLine);
+      }
+    }
+  } catch (err) {
+    if (!cancelRequested) {
+      cancelRequested = true;
+      await reader.cancel().catch(() => {});
+    }
+    throw err;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+interface TextSseAccum {
+  text: string;
+  textBytes: number;
+  emittedDelta: boolean;
+}
+
+function appendSseTextDelta(
+  state: TextSseAccum,
+  delta: string,
+  errorPrefix: string,
+  onDelta?: (delta: string) => void,
+): void {
+  if (!delta) return;
+  state.textBytes += Buffer.byteLength(delta, "utf8");
+  if (state.textBytes > MAX_UPSTREAM_RESPONSE_BYTES) {
+    throw new Error(`${errorPrefix} response exceeded size limit.`);
+  }
+  state.text += delta;
+  if (onDelta) {
+    state.emittedDelta = true;
+    onDelta(delta);
+  }
+}
+
+async function withProviderFetch<T>(params: {
+  fetchImpl: typeof fetch;
+  url: string;
+  headers?: Record<string, string>;
+  body: unknown;
+  signal: AbortSignal;
+  timeoutMs: number;
+  useStreamBudget: boolean;
+  errorPrefix: string;
+  secrets: readonly string[];
+  consume: (response: Response, budget: StreamBudgetController | null) => Promise<T>;
+}): Promise<T> {
+  const initHeaders = {
+    "content-type": "application/json",
+    ...params.headers,
+  };
+  const serializedBody = JSON.stringify(params.body);
+  if (!params.useStreamBudget) {
+    const response = await params.fetchImpl(params.url, {
+      method: "POST",
+      headers: initHeaders,
+      redirect: "error",
+      signal: combineSignal(params.signal, params.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
+      body: serializedBody,
+    });
+    if (!response.ok) {
+      const rawBody = await readBoundedResponseText(response, MAX_UPSTREAM_RESPONSE_BYTES);
+      const safeDetail = redactBridgeSecrets(rawBody.slice(0, 300), params.secrets);
+      throw new HttpApiError(response.status, params.errorPrefix, safeDetail);
+    }
+    return await params.consume(response, null);
+  }
+  const budget = createStreamBudgetController(params.signal, params.timeoutMs, params.errorPrefix);
+  try {
+    const response = await awaitWithBudget(
+      params.fetchImpl(params.url, {
+        method: "POST",
+        headers: initHeaders,
+        redirect: "error",
+        signal: budget.signal,
+        body: serializedBody,
+      }),
+      budget,
+    );
+    budget.resetIdle();
+    if (!response.ok) {
+      const rawBody = await readBoundedTextWithBudget(response, MAX_UPSTREAM_RESPONSE_BYTES, budget);
+      const safeDetail = redactBridgeSecrets(rawBody.slice(0, 300), params.secrets);
+      throw new HttpApiError(response.status, params.errorPrefix, safeDetail);
+    }
+    return await params.consume(response, budget);
+  } finally {
+    budget.dispose();
+  }
 }
 
 function normalizeUsage(raw: {
@@ -377,21 +727,14 @@ function applyOpenAiSseLine(
   }
   const delta = chunk.choices?.[0]?.delta?.content ?? chunk.choices?.[0]?.message?.content;
   if (typeof delta === "string" && delta.length > 0) {
-    state.textBytes += Buffer.byteLength(delta, "utf8");
-    if (state.textBytes > MAX_UPSTREAM_RESPONSE_BYTES) {
-      throw new Error(`${errorPrefix} response exceeded size limit.`);
-    }
-    state.text += delta;
-    if (onDelta) {
-      state.emittedDelta = true;
-      onDelta(delta);
-    }
+    appendSseTextDelta(state, delta, errorPrefix, onDelta);
   }
 }
 
 async function readOpenAiSseStream(
   body: ReadableStream<Uint8Array>,
   errorPrefix: string,
+  budget: StreamBudgetController | null,
   onDelta?: (delta: string) => void,
 ): Promise<{
   model?: string;
@@ -401,40 +744,13 @@ async function readOpenAiSseStream(
   incompleteStream: boolean;
   emittedDelta: boolean;
 }> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let totalBytes = 0;
   const state: OpenAiSseAccum = { text: "", textBytes: 0, sawDoneOrFinish: false, emittedDelta: false };
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      totalBytes += value.byteLength;
-      if (totalBytes > MAX_UPSTREAM_SSE_BYTES) {
-        throw new Error(`${errorPrefix} response exceeded size limit.`);
-      }
-      buffer += decoder.decode(value, { stream: true });
-      let nlIdx = buffer.indexOf("\n");
-      while (nlIdx >= 0) {
-        applyOpenAiSseLine(buffer.slice(0, nlIdx), state, errorPrefix, onDelta);
-        buffer = buffer.slice(nlIdx + 1);
-        nlIdx = buffer.indexOf("\n");
-      }
-    }
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const remLine of buffer.split("\n")) {
-        applyOpenAiSseLine(remLine, state, errorPrefix, onDelta);
-      }
-    }
-  } catch (err) {
-    await reader.cancel().catch(() => {});
-    throw err;
-  } finally {
-    reader.releaseLock();
-  }
+  await readBoundedSseLines({
+    body,
+    errorPrefix,
+    budget,
+    onLine: (line) => applyOpenAiSseLine(line, state, errorPrefix, onDelta),
+  });
   return {
     model: state.model,
     text: state.text,
@@ -448,7 +764,7 @@ async function readOpenAiSseStream(
 async function readOpenAiChatResponse(params: {
   response: Response;
   errorPrefix: string;
-  secrets: readonly string[];
+  budget: StreamBudgetController | null;
   onDelta?: (delta: string) => void;
 }): Promise<{
   model?: string;
@@ -458,16 +774,15 @@ async function readOpenAiChatResponse(params: {
   incompleteStream: boolean;
   emittedDelta: boolean;
 }> {
-  if (!params.response.ok) {
-    const rawBody = await readBoundedResponseText(params.response, MAX_UPSTREAM_RESPONSE_BYTES);
-    const safeDetail = redactBridgeSecrets(rawBody.slice(0, 300), params.secrets);
-    throw new HttpApiError(params.response.status, params.errorPrefix, safeDetail);
-  }
   const contentType = params.response.headers.get("content-type")?.toLowerCase() ?? "";
   if (contentType.includes("text/event-stream") && params.response.body) {
-    return readOpenAiSseStream(params.response.body, params.errorPrefix, params.onDelta);
+    return readOpenAiSseStream(params.response.body, params.errorPrefix, params.budget, params.onDelta);
   }
-  const rawBody = await readBoundedResponseText(params.response, MAX_UPSTREAM_RESPONSE_BYTES);
+  const rawBody = await readBoundedTextWithBudget(
+    params.response,
+    MAX_UPSTREAM_RESPONSE_BYTES,
+    params.budget,
+  );
   const data = JSON.parse(rawBody) as OpenAiChatPayload;
   const text = data.choices?.[0]?.message?.content ?? "";
   return {
@@ -569,34 +884,6 @@ async function runWithEffortFallback<T>(params: {
   }
 }
 
-async function postJsonApi<T>(params: {
-  fetchImpl: typeof fetch;
-  url: string;
-  headers?: Record<string, string>;
-  body: unknown;
-  signal: AbortSignal;
-  timeoutMs: number;
-  errorPrefix: string;
-  secrets: readonly string[];
-}): Promise<T> {
-  const response = await params.fetchImpl(params.url, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      ...params.headers,
-    },
-    redirect: "error",
-    signal: combineSignal(params.signal, params.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
-    body: JSON.stringify(params.body),
-  });
-  const rawBody = await readBoundedResponseText(response, MAX_UPSTREAM_RESPONSE_BYTES);
-  if (!response.ok) {
-    const safeDetail = redactBridgeSecrets(rawBody.slice(0, 300), params.secrets);
-    throw new HttpApiError(response.status, params.errorPrefix, safeDetail);
-  }
-  return JSON.parse(rawBody) as T;
-}
-
 interface OpenAiRequestContext {
   fetchImpl: typeof fetch;
   endpoint: string;
@@ -623,28 +910,30 @@ async function postOpenAiChat(
   useStream: boolean,
   includeStreamOptions: boolean,
 ) {
-  const response = await ctx.fetchImpl(ctx.endpoint, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      ...ctx.headers,
-    },
-    redirect: "error",
-    signal: combineSignal(ctx.signal, ctx.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
-    body: JSON.stringify({
+  return withProviderFetch({
+    fetchImpl: ctx.fetchImpl,
+    url: ctx.endpoint,
+    headers: ctx.headers,
+    body: {
       model: ctx.model,
       messages: ctx.messages,
       ...(useStream ? { stream: true } : {}),
       ...(useStream && includeStreamOptions ? { stream_options: { include_usage: true } } : {}),
       ...(ctx.maxTokens ? { [tokenLimitField]: ctx.maxTokens } : {}),
       ...(includeEffort && ctx.mappedEffort ? { reasoning_effort: ctx.mappedEffort } : {}),
-    }),
-  });
-  return readOpenAiChatResponse({
-    response,
+    },
+    signal: ctx.signal,
+    timeoutMs: ctx.timeoutMs,
+    useStreamBudget: useStream,
     errorPrefix: ctx.label,
     secrets: ctx.secrets,
-    onDelta: useStream ? ctx.onDelta : undefined,
+    consume: (response, budget) =>
+      readOpenAiChatResponse({
+        response,
+        errorPrefix: ctx.label,
+        budget,
+        onDelta: useStream ? ctx.onDelta : undefined,
+      }),
   });
 }
 
@@ -757,7 +1046,7 @@ function createOpenAiCompatibleAdapter(params: {
       const started = Date.now();
       const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
       const mappedEffort = mapThreeLevelEffort(input.effort);
-      const wantStream = Boolean(input.onDelta) && (input.timeoutMs ?? 0) > 90_000;
+      const wantStream = Boolean(input.onDelta);
       const headers: Record<string, string> = {};
       if (params.apiKey) {
         headers.authorization = `Bearer ${params.apiKey}`;
@@ -808,6 +1097,150 @@ function createOpenAiCompatibleAdapter(params: {
   };
 }
 
+interface AnthropicUsagePayload {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+}
+
+interface AnthropicResponsePayload {
+  model?: string;
+  content?: Array<{ type?: string; text?: string }>;
+  usage?: AnthropicUsagePayload;
+}
+
+interface AnthropicSseEvent {
+  type?: string;
+  message?: { model?: string; usage?: AnthropicUsagePayload };
+  content_block?: { type?: string; text?: string };
+  delta?: { type?: string; text?: string; stop_reason?: string | null };
+  usage?: AnthropicUsagePayload;
+  error?: { message?: string };
+}
+
+interface AnthropicSseAccum {
+  model?: string;
+  usage: AnthropicUsagePayload;
+  text: string;
+  textBytes: number;
+  sawStop: boolean;
+  emittedDelta: boolean;
+}
+
+function mergeAnthropicUsage(target: AnthropicUsagePayload, incoming: AnthropicUsagePayload | undefined): void {
+  if (!incoming) return;
+  if (typeof incoming.input_tokens === "number") target.input_tokens = incoming.input_tokens;
+  if (typeof incoming.output_tokens === "number") target.output_tokens = incoming.output_tokens;
+  if (typeof incoming.cache_read_input_tokens === "number") {
+    target.cache_read_input_tokens = incoming.cache_read_input_tokens;
+  }
+}
+
+function applyAnthropicSseLine(
+  rawLine: string,
+  state: AnthropicSseAccum,
+  secrets: readonly string[],
+  onDelta?: (delta: string) => void,
+): void {
+  const line = rawLine.trim();
+  if (!line.startsWith("data:")) return;
+  const dataStr = line.slice(5).trim();
+  if (!dataStr || dataStr === "[DONE]") return;
+  let chunk: AnthropicSseEvent;
+  try {
+    chunk = JSON.parse(dataStr) as AnthropicSseEvent;
+  } catch {
+    return;
+  }
+  if (chunk.type === "error") {
+    const detail = redactBridgeSecrets(
+      String(chunk.error?.message ?? "stream error").slice(0, 300),
+      secrets,
+    );
+    throw new Error(`Anthropic stream error: ${detail}`);
+  }
+  if (chunk.type === "message_start") {
+    if (typeof chunk.message?.model === "string" && chunk.message.model.trim()) {
+      state.model = chunk.message.model;
+    }
+    mergeAnthropicUsage(state.usage, chunk.message?.usage);
+    return;
+  }
+  if (chunk.type === "content_block_start") {
+    if (chunk.content_block?.type === "text" && typeof chunk.content_block.text === "string") {
+      appendSseTextDelta(state, chunk.content_block.text, "Anthropic", onDelta);
+    }
+    return;
+  }
+  if (chunk.type === "content_block_delta") {
+    if (chunk.delta?.type === "text_delta" && typeof chunk.delta.text === "string") {
+      appendSseTextDelta(state, chunk.delta.text, "Anthropic", onDelta);
+    }
+    return;
+  }
+  if (chunk.type === "message_delta") {
+    mergeAnthropicUsage(state.usage, chunk.usage);
+    if (typeof chunk.delta?.stop_reason === "string" && chunk.delta.stop_reason.length > 0) {
+      state.sawStop = true;
+    }
+    return;
+  }
+  if (chunk.type === "message_stop") {
+    state.sawStop = true;
+  }
+}
+
+async function readAnthropicResponse(params: {
+  response: Response;
+  budget: StreamBudgetController | null;
+  secrets: readonly string[];
+  onDelta?: (delta: string) => void;
+}): Promise<{
+  model?: string;
+  text: string;
+  usage?: AnthropicUsagePayload;
+  streamed: boolean;
+  incompleteStream: boolean;
+  emittedDelta: boolean;
+}> {
+  const contentType = params.response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (contentType.includes("text/event-stream") && params.response.body) {
+    const state: AnthropicSseAccum = { usage: {}, text: "", textBytes: 0, sawStop: false, emittedDelta: false };
+    await readBoundedSseLines({
+      body: params.response.body,
+      errorPrefix: "Anthropic",
+      budget: params.budget,
+      onLine: (line) => applyAnthropicSseLine(line, state, params.secrets, params.onDelta),
+    });
+    return {
+      model: state.model,
+      text: state.text,
+      usage: Object.keys(state.usage).length > 0 ? state.usage : undefined,
+      streamed: true,
+      incompleteStream: !state.text.trim() || !state.sawStop,
+      emittedDelta: state.emittedDelta,
+    };
+  }
+  const rawBody = await readBoundedTextWithBudget(
+    params.response,
+    MAX_UPSTREAM_RESPONSE_BYTES,
+    params.budget,
+  );
+  const data = JSON.parse(rawBody) as AnthropicResponsePayload;
+  const text = (data.content ?? [])
+    .filter((block) => block.type === "text" && typeof block.text === "string")
+    .map((block) => block.text ?? "")
+    .join("");
+  return {
+    model: data.model,
+    text,
+    usage: data.usage,
+    streamed: false,
+    incompleteStream: false,
+    emittedDelta: false,
+  };
+}
+
 function createAnthropicAdapter(params: {
   apiKey: string;
   defaultModel: string;
@@ -829,6 +1262,7 @@ function createAnthropicAdapter(params: {
       const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
       const mappedEffort = mapThreeLevelEffort(input.effort);
       const thinkingBudget = resolveAnthropicThinkingBudget(mappedEffort);
+      const wantStream = Boolean(input.onDelta);
       const { systemText, conversation } = splitSystemAndConversationMessages(
         input.messages,
         input.systemInstruction,
@@ -837,14 +1271,10 @@ function createAnthropicAdapter(params: {
         role: msg.role,
         content: msg.content,
       }));
-      const send = (includeThinking: boolean) => {
+      const postMessage = (includeThinking: boolean, useStream: boolean) => {
         const useThinking = includeThinking && thinkingBudget !== undefined;
         const maxTokens = resolveAnthropicMaxTokens(useThinking, thinkingBudget, input.maxTokens);
-        return postJsonApi<{
-          model?: string;
-          content?: Array<{ type?: string; text?: string }>;
-          usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number };
-        }>({
+        return withProviderFetch({
           fetchImpl: params.fetchImpl,
           url: "https://api.anthropic.com/v1/messages",
           headers: {
@@ -854,28 +1284,41 @@ function createAnthropicAdapter(params: {
           body: {
             model,
             max_tokens: maxTokens,
+            ...(useStream ? { stream: true } : {}),
             ...(useThinking ? { thinking: { type: "enabled", budget_tokens: thinkingBudget } } : {}),
             ...(systemText ? { system: systemText } : {}),
             messages: formattedMessages,
           },
           signal: input.signal,
           timeoutMs: input.timeoutMs,
+          useStreamBudget: useStream,
           errorPrefix: "Anthropic",
           secrets: params.secrets,
+          consume: (response, budget) =>
+            readAnthropicResponse({
+              response,
+              budget,
+              secrets: params.secrets,
+              onDelta: useStream ? input.onDelta : undefined,
+            }),
         });
+      };
+      const sendWithStreamFallback = async (includeThinking: boolean) => {
+        const res = await postMessage(includeThinking, wantStream);
+        if (wantStream && res.incompleteStream && !res.emittedDelta) {
+          return postMessage(includeThinking, false);
+        }
+        return res;
       };
       const { value: data, effortApplied } = await runWithEffortFallback({
         model,
         unsupportedModels: unsupportedEffortModels,
         hasEffort: thinkingBudget !== undefined,
-        runWithEffort: () => send(true),
-        runWithoutEffort: () => send(false),
+        runWithEffort: () => sendWithStreamFallback(true),
+        runWithoutEffort: () => sendWithStreamFallback(false),
       });
-      const text = (data.content ?? [])
-        .filter((block) => block.type === "text" && typeof block.text === "string")
-        .map((block) => block.text ?? "")
-        .join("");
-      if (text) input.onDelta?.(text);
+      const text = data.text;
+      if (!data.streamed && text) input.onDelta?.(text);
       const total =
         typeof data.usage?.input_tokens === "number" && typeof data.usage?.output_tokens === "number"
           ? data.usage.input_tokens + data.usage.output_tokens
@@ -895,6 +1338,121 @@ function createAnthropicAdapter(params: {
         }),
       };
     },
+  };
+}
+
+interface GeminiUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  totalTokenCount?: number;
+  cachedContentTokenCount?: number;
+}
+
+interface GeminiResponsePayload {
+  candidates?: Array<{
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+    finishReason?: string | null;
+  }>;
+  usageMetadata?: GeminiUsageMetadata;
+  error?: { message?: string };
+}
+
+interface GeminiSseAccum {
+  text: string;
+  textBytes: number;
+  usageMetadata?: GeminiUsageMetadata;
+  sawFinish: boolean;
+  emittedDelta: boolean;
+}
+
+function extractGeminiVisibleText(payload: GeminiResponsePayload): string {
+  return (payload.candidates?.[0]?.content?.parts ?? [])
+    .filter((p) => p.thought !== true && typeof p.text === "string")
+    .map((p) => p.text ?? "")
+    .join("");
+}
+
+function applyGeminiSseLine(
+  rawLine: string,
+  state: GeminiSseAccum,
+  secrets: readonly string[],
+  onDelta?: (delta: string) => void,
+): void {
+  const line = rawLine.trim();
+  if (!line.startsWith("data:")) return;
+  const dataStr = line.slice(5).trim();
+  if (!dataStr) return;
+  if (dataStr === "[DONE]") {
+    state.sawFinish = true;
+    return;
+  }
+  let chunk: GeminiResponsePayload;
+  try {
+    chunk = JSON.parse(dataStr) as GeminiResponsePayload;
+  } catch {
+    return;
+  }
+  if (chunk.error) {
+    const detail = redactBridgeSecrets(
+      String(chunk.error.message ?? "stream error").slice(0, 300),
+      secrets,
+    );
+    throw new Error(`Gemini stream error: ${detail}`);
+  }
+  if (chunk.usageMetadata) {
+    state.usageMetadata = chunk.usageMetadata;
+  }
+  const finishReason = chunk.candidates?.[0]?.finishReason;
+  if (typeof finishReason === "string" && finishReason.length > 0) {
+    state.sawFinish = true;
+  }
+  const visibleText = extractGeminiVisibleText(chunk);
+  if (visibleText) {
+    appendSseTextDelta(state, visibleText, "Gemini", onDelta);
+  }
+}
+
+async function readGeminiResponse(params: {
+  response: Response;
+  budget: StreamBudgetController | null;
+  secrets: readonly string[];
+  onDelta?: (delta: string) => void;
+}): Promise<{
+  text: string;
+  usageMetadata?: GeminiUsageMetadata;
+  streamed: boolean;
+  incompleteStream: boolean;
+  emittedDelta: boolean;
+}> {
+  const contentType = params.response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (contentType.includes("text/event-stream") && params.response.body) {
+    const state: GeminiSseAccum = { text: "", textBytes: 0, sawFinish: false, emittedDelta: false };
+    await readBoundedSseLines({
+      body: params.response.body,
+      errorPrefix: "Gemini",
+      budget: params.budget,
+      onLine: (line) => applyGeminiSseLine(line, state, params.secrets, params.onDelta),
+    });
+    return {
+      text: state.text,
+      usageMetadata: state.usageMetadata,
+      streamed: true,
+      incompleteStream: !state.text.trim() || !state.sawFinish,
+      emittedDelta: state.emittedDelta,
+    };
+  }
+  const rawBody = await readBoundedTextWithBudget(
+    params.response,
+    MAX_UPSTREAM_RESPONSE_BYTES,
+    params.budget,
+  );
+  const data = JSON.parse(rawBody) as GeminiResponsePayload;
+  return {
+    text: extractGeminiVisibleText(data),
+    usageMetadata: data.usageMetadata,
+    streamed: false,
+    incompleteStream: false,
+    emittedDelta: false,
   };
 }
 
@@ -919,6 +1477,7 @@ function createGeminiAdapter(params: {
       const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
       const mappedEffort = mapThreeLevelEffort(input.effort);
       const thinkingBudget = resolveGeminiThinkingBudget(mappedEffort);
+      const wantStream = Boolean(input.onDelta);
       const requestedMaxTokens =
         typeof input.maxTokens === "number" && input.maxTokens > 0 ? input.maxTokens : undefined;
       const effectiveThinkingBudget =
@@ -930,7 +1489,9 @@ function createGeminiAdapter(params: {
         )
           ? thinkingBudget
           : undefined;
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+      const encodedModel = encodeURIComponent(model);
+      const nonStreamEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodedModel}:generateContent`;
+      const streamEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodedModel}:streamGenerateContent?alt=sse`;
       const { systemText, conversation } = splitSystemAndConversationMessages(
         input.messages,
         input.systemInstruction,
@@ -939,7 +1500,7 @@ function createGeminiAdapter(params: {
         role: msg.role === "assistant" ? "model" : "user",
         parts: [{ text: msg.content }],
       }));
-      const send = (includeThinking: boolean) => {
+      const postContent = (includeThinking: boolean, useStream: boolean) => {
         const useThinking = includeThinking && effectiveThinkingBudget !== undefined;
         const generationConfig: Record<string, unknown> = {};
         if (requestedMaxTokens !== undefined) {
@@ -951,17 +1512,9 @@ function createGeminiAdapter(params: {
         if (useThinking) {
           generationConfig.thinkingConfig = { thinkingBudget: effectiveThinkingBudget };
         }
-        return postJsonApi<{
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
-          usageMetadata?: {
-            promptTokenCount?: number;
-            candidatesTokenCount?: number;
-            totalTokenCount?: number;
-            cachedContentTokenCount?: number;
-          };
-        }>({
+        return withProviderFetch({
           fetchImpl: params.fetchImpl,
-          url: endpoint,
+          url: useStream ? streamEndpoint : nonStreamEndpoint,
           headers: {
             // Pass API key via header instead of query string to prevent URL/log exposure.
             "x-goog-api-key": params.apiKey,
@@ -973,22 +1526,34 @@ function createGeminiAdapter(params: {
           },
           signal: input.signal,
           timeoutMs: input.timeoutMs,
+          useStreamBudget: useStream,
           errorPrefix: "Gemini",
           secrets: params.secrets,
+          consume: (response, budget) =>
+            readGeminiResponse({
+              response,
+              budget,
+              secrets: params.secrets,
+              onDelta: useStream ? input.onDelta : undefined,
+            }),
         });
+      };
+      const sendWithStreamFallback = async (includeThinking: boolean) => {
+        const res = await postContent(includeThinking, wantStream);
+        if (wantStream && res.incompleteStream && !res.emittedDelta) {
+          return postContent(includeThinking, false);
+        }
+        return res;
       };
       const { value: data, effortApplied } = await runWithEffortFallback({
         model,
         unsupportedModels: unsupportedEffortModels,
         hasEffort: effectiveThinkingBudget !== undefined,
-        runWithEffort: () => send(true),
-        runWithoutEffort: () => send(false),
+        runWithEffort: () => sendWithStreamFallback(true),
+        runWithoutEffort: () => sendWithStreamFallback(false),
       });
-      const text = (data.candidates?.[0]?.content?.parts ?? [])
-        .filter((p) => p.thought !== true)
-        .map((p) => p.text ?? "")
-        .join("");
-      if (text) input.onDelta?.(text);
+      const text = data.text;
+      if (!data.streamed && text) input.onDelta?.(text);
       return {
         text,
         modelLabel: model,
@@ -1050,36 +1615,57 @@ async function consumeAgUiSseStream(
   onDelta: ProviderTurnInput["onDelta"],
   secrets: readonly string[],
   defaultModel: string,
+  budget: StreamBudgetController,
 ): Promise<UpstreamStreamState> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let totalBytes = 0;
+  let cancelRequested = false;
+  const cancelReader = () => {
+    if (!cancelRequested) {
+      cancelRequested = true;
+      void reader.cancel().catch(() => {});
+    }
+  };
   const state: UpstreamStreamState = {
     text: "",
     providerUsage: null,
     modelLabel: defaultModel,
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    totalBytes += value.byteLength;
-    if (totalBytes > MAX_UPSTREAM_RESPONSE_BYTES) {
-      await reader.cancel().catch(() => {});
-      throw new Error(`AG-UI upstream exceeded ${MAX_UPSTREAM_RESPONSE_BYTES} byte limit.`);
+  try {
+    while (true) {
+      const { done, value } = await awaitWithBudget(reader.read(), budget, cancelReader);
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      budget.resetIdle();
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_UPSTREAM_RESPONSE_BYTES) {
+        cancelRequested = true;
+        await reader.cancel().catch(() => {});
+        throw new Error(`AG-UI upstream exceeded ${MAX_UPSTREAM_RESPONSE_BYTES} byte limit.`);
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const parsed = parseAgUiSseChunk(buffer);
+      buffer = parsed.rest;
+      applyUpstreamAgUiEvents(parsed.events, state, onDelta, secrets);
     }
-    buffer += decoder.decode(value, { stream: true });
-    const parsed = parseAgUiSseChunk(buffer);
-    buffer = parsed.rest;
-    applyUpstreamAgUiEvents(parsed.events, state, onDelta, secrets);
-  }
 
-  const tail = decoder.decode();
-  if (tail) buffer += tail;
-  if (buffer.trim().length > 0) {
-    const finalParsed = parseAgUiSseChunk(`${buffer}\n\n`);
-    applyUpstreamAgUiEvents(finalParsed.events, state, onDelta, secrets);
+    const tail = decoder.decode();
+    if (tail) buffer += tail;
+    if (buffer.trim().length > 0) {
+      const finalParsed = parseAgUiSseChunk(`${buffer}\n\n`);
+      applyUpstreamAgUiEvents(finalParsed.events, state, onDelta, secrets);
+    }
+  } catch (err) {
+    if (!cancelRequested) {
+      cancelRequested = true;
+      await reader.cancel().catch(() => {});
+    }
+    throw err;
+  } finally {
+    reader.releaseLock();
   }
   return state;
 }
@@ -1110,31 +1696,46 @@ function createAgUiUpstreamAdapter(params: {
         runId: input.runId,
         messages: extractChatMessages(input.messages, input.systemInstruction),
       };
-      const response = await params.fetchImpl(validated.toString(), {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "text/event-stream",
-        },
-        redirect: "error",
-        signal: combineSignal(input.signal, input.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
-        body: JSON.stringify(payload),
-      });
-      if (!response.ok) {
-        const errBody = await readBoundedResponseText(response, MAX_UPSTREAM_RESPONSE_BYTES);
-        throw new Error(
-          redactBridgeSecrets(`AG-UI upstream HTTP ${response.status}: ${errBody.slice(0, 300)}`, params.secrets),
+      const budget = createStreamBudgetController(input.signal, input.timeoutMs, "AG-UI upstream");
+      let state: UpstreamStreamState;
+      try {
+        const response = await awaitWithBudget(
+          params.fetchImpl(validated.toString(), {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "text/event-stream",
+            },
+            redirect: "error",
+            signal: budget.signal,
+            body: JSON.stringify(payload),
+          }),
+          budget,
         );
+        budget.resetIdle();
+        if (!response.ok) {
+          const errBody = await readBoundedTextWithBudget(
+            response,
+            MAX_UPSTREAM_RESPONSE_BYTES,
+            budget,
+          );
+          throw new Error(
+            redactBridgeSecrets(`AG-UI upstream HTTP ${response.status}: ${errBody.slice(0, 300)}`, params.secrets),
+          );
+        }
+        if (!response.body) {
+          throw new Error("AG-UI upstream returned an empty response body.");
+        }
+        state = await consumeAgUiSseStream(
+          response.body,
+          input.onDelta,
+          params.secrets,
+          validated.host,
+          budget,
+        );
+      } finally {
+        budget.dispose();
       }
-      if (!response.body) {
-        throw new Error("AG-UI upstream returned an empty response body.");
-      }
-      const state = await consumeAgUiSseStream(
-        response.body,
-        input.onDelta,
-        params.secrets,
-        validated.host,
-      );
       return {
         text: state.text,
         modelLabel: state.modelLabel,
