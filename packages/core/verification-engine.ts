@@ -1707,8 +1707,12 @@ function resolveNearestWorkspacePackageType(cwd: string, relPath: string): "modu
     const fileRes = readBoundedRegularWorkspaceFile(cwd, pkgRel, MAX_PACKAGE_JSON_BYTES);
     if (fileRes.ok && fileRes.bytes) {
       try {
-        const parsed = JSON.parse(fileRes.bytes.toString("utf8")) as { type?: unknown };
-        if (parsed.type === "module" || parsed.type === "commonjs") return parsed.type;
+        const parsed = JSON.parse(fileRes.bytes.toString("utf8")) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const pkgType = (parsed as { type?: unknown }).type;
+          if (pkgType === "module" || pkgType === "commonjs") return pkgType;
+          return undefined;
+        }
       } catch {
         // Ignore malformed package.json while walking up.
       }
@@ -2063,6 +2067,7 @@ function buildArtifactCheck(params: {
   missingClaimed: readonly string[];
   diff: WorkspaceDiffDetails;
   evidenceUnavailableReason?: string;
+  hopDiffTruncateReason?: string;
   requireIncrementalMutation?: boolean;
   incrementalMutationCount?: number;
 }): { check: VerificationCheckItem; failed: boolean } {
@@ -2125,6 +2130,18 @@ function buildArtifactCheck(params: {
         category: "artifact",
         status: "fail",
         detail: `${params.diff.truncateReason ?? "Workspace scan exceeded file/time budget"}; diff evidence incomplete`,
+      },
+    };
+  }
+  if (params.requireDiff && params.hopDiffTruncateReason) {
+    return {
+      failed: true,
+      check: {
+        id: "artifact",
+        label: "Workspace artifacts",
+        category: "artifact",
+        status: "fail",
+        detail: `${params.hopDiffTruncateReason}; cascade hop diff evidence incomplete`,
       },
     };
   }
@@ -2466,11 +2483,19 @@ export async function runL1DeterministicChecks(input: {
   });
 
   let incrementalMutationCount: number | undefined;
+  let hopDiffTruncateReason: string | undefined;
   const requireIncrementalMutation = Boolean(
     requireDiff && (hopStartBaseline || hopBaselineStatus === "unavailable"),
   );
   if (requireDiff && hopStartBaseline) {
     const hopDiff = await diffWorkspaceBaselineDetailed(hopStartBaseline, cwd, { ...scanOptions, gitTrustMode });
+    if (hopDiff.truncated && !hopDiff.hasRootGit) {
+      hopDiffTruncateReason = hopDiff.truncateReason ?? "Cascade hop workspace scan exceeded file/time budget";
+      if (evidenceState === "complete") evidenceState = "incomplete";
+      if (!unverifiedScope.includes(hopDiffTruncateReason)) {
+        unverifiedScope.push(hopDiffTruncateReason);
+      }
+    }
     const hopExternalModified = evaluateExternalModifiedFiles(externalPaths, {
       priorFingerprints: hopStartExternalFingerprints,
     });
@@ -2508,6 +2533,7 @@ export async function runL1DeterministicChecks(input: {
     missingClaimed,
     diff,
     evidenceUnavailableReason,
+    hopDiffTruncateReason,
     requireIncrementalMutation,
     incrementalMutationCount,
   });
@@ -2613,10 +2639,10 @@ export function parseIndependentAuditResponse(raw: string): {
   for (let i = 0; i < (Array.isArray(parsed.checks) ? parsed.checks.length : 0); i += 1) {
     const parsedCheck = parseAuditCheckItem((parsed.checks as unknown[])[i], i);
     if (!parsedCheck) return null;
+    if (verdict === "pass" && parsedCheck.status === "fail") return null;
     if (checks.length < 10) checks.push(parsedCheck);
   }
 
-  if (verdict === "pass" && checks.some((c) => c.status === "fail")) return null;
   const gaps = parseAuditGaps(parsed.gaps, verdict, summary, checks);
   return gaps ? { verdict, summary, checks, gaps } : null;
 }

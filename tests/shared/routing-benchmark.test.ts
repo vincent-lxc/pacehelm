@@ -390,6 +390,7 @@ it("computes unbiased pass@k, Student-t CI95, and deterministic bootstrap CI95 h
 
   expect(computeCi95HalfWidth([1])).toBeNull();
   expect(computeCi95HalfWidth([0.5, 0.5, 0.5])).toBe(0);
+  expect(computeCi95HalfWidth([0.1, 0.1, 0.1])).toBe(0);
   expect(computeCi95HalfWidth([0, 1])).toBeCloseTo(12.706204736432095 * 0.5, 8);
   expect(computeCi95HalfWidth([0, 1], { df: 40 })).toBeCloseTo(1.959963984540054 * 0.5, 8);
   expect(() => computeCi95HalfWidth([NaN, 1])).toThrow(RangeError);
@@ -438,6 +439,20 @@ it("aligns taskWeightedAvgAcc with Welch-Satterthwaite stratified CI and guards 
   expect(benchmarkRouting([a, b]).passAtK).toBeNull();
   expect(benchmarkRouting([a, b]).accuracyCi95HalfWidth).toBeNull();
   expect(benchmarkRouting([a, a, b, b]).accuracyCi95HalfWidth).toBe(0);
+
+  const eqPointOneTrials = ["t1", "t2", "t3", "t4"].flatMap((taskId) =>
+    Array.from({ length: 10 }, (_, idx) => ({
+      dataset: taskId === "t1" || taskId === "t2" ? "d1" : "d2",
+      taskId,
+      correct: [idx === 0, false] as [boolean, boolean],
+      selected: 0,
+    })),
+  );
+  const eqPointOne = benchmarkRouting(eqPointOneTrials);
+  expect(eqPointOne.taskWeightedAvgAcc).toBeCloseTo(0.1, 12);
+  expect(eqPointOne.accuracyCi95HalfWidth).toBe(0);
+  expect(eqPointOne.byDataset.d1?.accuracyCi95HalfWidth).toBe(0);
+  expect(eqPointOne.byDataset.d2?.accuracyCi95HalfWidth).toBe(0);
 });
 
 it("aggregates token cache hit rate by ratio of sums, preserves missing cache as null, and defends dynamic keys", () => {
@@ -496,5 +511,18 @@ it("aggregates token cache hit rate by ratio of sums, preserves missing cache as
   sparse.length = 2;
   expect(() =>
     benchmarkRouting([{ dataset: "d1", correct: [true, false], selected: 0, inputTokens: sparse }]),
+  ).toThrow(RangeError);
+
+  expect(() =>
+    benchmarkRouting([
+      { dataset: "d1", correct: [true, false], selected: 0, inputTokens: [Number.MAX_SAFE_INTEGER, 0] },
+      { dataset: "d1", correct: [true, false], selected: 0, inputTokens: [1, 0] },
+    ]),
+  ).toThrow(RangeError);
+  expect(() =>
+    benchmarkRouting([
+      { dataset: "d1", correct: [true, false], selected: 0, inputTokens: [0, Number.MAX_SAFE_INTEGER] },
+      { dataset: "d1", correct: [true, false], selected: 0, inputTokens: [0, 1] },
+    ]),
   ).toThrow(RangeError);
 });

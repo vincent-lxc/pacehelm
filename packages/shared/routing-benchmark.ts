@@ -115,6 +115,7 @@ function resolveT95Critical(df: number): number {
 }
 
 function sampleVariance(values: readonly number[]): number {
+  if (values.length < 2 || values.every((v) => v === values[0])) return 0;
   const avg = mean(values);
   let sumSq = 0;
   for (const v of values) {
@@ -320,7 +321,15 @@ function computeCacheMetrics(
       singleCacheHitRate: null,
     };
   }
-  const avgInputTokens = mean(rows.map((row) => row.inputTokens![row.selected]!));
+  let sumInput = 0;
+  const singleSumInput = Array.from({ length: size }, () => 0);
+  for (const row of rows) {
+    sumInput = addSafeInt(sumInput, row.inputTokens![row.selected]!, "selected inputTokens sum");
+    for (let i = 0; i < size; i += 1) {
+      singleSumInput[i] = addSafeInt(singleSumInput[i]!, row.inputTokens![i]!, "single inputTokens sum");
+    }
+  }
+  const avgInputTokens = sumInput / rows.length;
   if (!flags.hasCachedTokens) {
     return {
       avgInputTokens,
@@ -330,15 +339,11 @@ function computeCacheMetrics(
       singleCacheHitRate: null,
     };
   }
-  let sumInput = 0;
   let sumCached = 0;
-  const singleSumInput = Array<number>(size).fill(0);
-  const singleSumCached = Array<number>(size).fill(0);
+  const singleSumCached = Array.from({ length: size }, () => 0);
   for (const row of rows) {
-    sumInput = addSafeInt(sumInput, row.inputTokens![row.selected]!, "selected inputTokens sum");
     sumCached = addSafeInt(sumCached, row.cachedInputTokens![row.selected]!, "selected cachedInputTokens sum");
     for (let i = 0; i < size; i += 1) {
-      singleSumInput[i] = addSafeInt(singleSumInput[i]!, row.inputTokens![i]!, "single inputTokens sum");
       singleSumCached[i] = addSafeInt(singleSumCached[i]!, row.cachedInputTokens![i]!, "single cachedInputTokens sum");
     }
   }

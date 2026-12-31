@@ -739,3 +739,58 @@ describe("verification-engine adversarial & contract suite (ADV-01..ADV-40)", ()
   });
   it.each(WIRING_CASES)("$id covers prompt hardening and lifecycle-engine wiring", ({ run }) => run());
 });
+
+describe("PR-W1A R2 regression suite (P1-1, P1-2, P2-1)", () => {
+  it("rejects verdict=pass when a fail check appears after index 9", () => {
+    const checks = [
+      ...Array.from({ length: 10 }, (_, i) => ({ label: `ok-${i + 1}`, status: "pass" })),
+      { label: "c11", status: "fail", detail: "critical" },
+    ];
+    const raw = JSON.stringify({ verdict: "pass", summary: "ok", checks, gaps: [] });
+    expect(parseIndependentAuditResponse(raw)).toBeNull();
+  });
+
+  it("fails closed when non-git hopStartBaseline is truncated and hop 1 makes zero edits", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "qa-hop-trunc-"));
+    try {
+      const beforeBaseline = await captureWorkspaceBaselineAsync(ws);
+      for (let i = 0; i < 6; i += 1) writeFileSync(join(ws, `f${i}.txt`), `hop0-${i}\n`);
+      const hopStartBaseline = await captureWorkspaceBaselineAsync(ws, { maxFiles: 3 });
+      expect(hopStartBaseline.truncated).toBe(true);
+
+      const r = await runL1DeterministicChecks({
+        cwd: ws,
+        beforeBaseline,
+        hopStartBaseline,
+        replyText: "Reused hop 0 files.",
+        tier: "checkpoint",
+        acceptanceCriteria: [],
+        userRequirements: [],
+        requireDiff: true,
+      });
+      expect(r.passed).toBe(false);
+      expect(r.evidenceState).toBe("incomplete");
+      expect(r.checks.find((c) => c.id === "artifact")?.status).toBe("fail");
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it("stops walking package.json hierarchy at nearest valid package.json without type", async () => {
+    const ws = makeDir("pacehelm-pkg-shadow-");
+    writeFileSync(join(ws, "package.json"), JSON.stringify({ type: "module" }));
+    mkdirSync(join(ws, "sub"), { recursive: true });
+    writeFileSync(join(ws, "sub", "package.json"), "{}");
+    const beforeBaseline = captureWorkspaceBaseline(ws);
+    writeFileSync(join(ws, "sub", "cjs.js"), "const await = 1;\n");
+
+    const r = await runL1({
+      cwd: ws,
+      beforeBaseline,
+      replyText: "Added `sub/cjs.js`.",
+      requireDiff: true,
+    });
+    expect(r.passed).toBe(true);
+    expect(r.checks.find((c) => c.id === "syntax")?.status).toBe("pass");
+  });
+});
