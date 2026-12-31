@@ -20,10 +20,13 @@ import {
 import type { TurnExecutionPolicy } from "../shared/policy-schema.ts";
 import {
   buildCompareCatalogModels,
-  classifyCompareTurnDeterministically,
+  classifyCompareTurnWithCertainty,
   extractValidJudgeJsonText,
+  fuseCompareJudgeDecisions,
   parseJudgeStateFromPrompt,
   pickFastJudgeModel,
+  type CompareDeterministicJudgeInput,
+  type CompareJudgeCertainty,
 } from "./local-judge.ts";
 import type { CompareProviderAdapter } from "./providers.ts";
 import {
@@ -32,8 +35,10 @@ import {
 } from "./security.ts";
 
 const COMPARE_BOT_ID = "compare-bot";
-const DEFAULT_HTTP_JUDGE_TIMEOUT_MS = 2_200;
-const HTTP_JUDGE_COOLDOWN_MS = 120_000;
+const DEFAULT_HTTP_JUDGE_TIMEOUT_MS = 5_000;
+const HTTP_JUDGE_COOLDOWN_MS = 60_000;
+const HTTP_JUDGE_FAILURE_THRESHOLD = 3;
+const COMPARE_TELEMETRY_EVENT_NAME = "pacehelm.compare.telemetry";
 
 interface ThreadDualState {
   rawHistory: AgUiMessage[];
@@ -46,12 +51,20 @@ interface ThreadDualState {
   activePacehelmRequestedModel: string | null;
 }
 
+interface JudgeTelemetryMeta {
+  judgeSkipReason: string | null;
+  judgeLatencyMs: number | null;
+  llmUsed: boolean;
+  certainty: CompareJudgeCertainty | null;
+}
+
 interface ActivePacehelmRunContext {
   provider: CompareProviderAdapter;
   requestedModel?: string;
   userPrompt: string;
   signal: AbortSignal;
   secrets: readonly string[];
+  telemetry: JudgeTelemetryMeta;
 }
 
 export interface DualCompareRunnerOptions {
@@ -163,6 +176,81 @@ function extractEffortFromPolicy(policy: TurnExecutionPolicy | undefined): strin
   );
 }
 
+function buildCompactJudgePrompt(
+  detInput: CompareDeterministicJudgeInput,
+  secrets: readonly string[],
+): string {
+  const recentUsers = detInput.recentExchanges
+    .filter((m) => m.role === "user")
+    .slice(-2)
+    .map((m) => m.text.slice(0, 60));
+  const lastAssistant = detInput.recentExchanges
+    .findLast((m) => m.role === "assistant")
+    ?.text.slice(0, 50);
+  const clarifyHint =
+    detInput.phase === "clarifying"
+      ? ' Include clarifyAction ("exit_to_direct"|"confirm_and_execute"|"continue_clarifying").'
+      : "";
+  const payload: Record<string, unknown> = {
+    phase: detInput.phase,
+    ...(recentUsers.length > 0 || lastAssistant
+      ? { ctx: { u: recentUsers, ...(lastAssistant ? { a: lastAssistant } : {}) } }
+      : {}),
+    msg: detInput.message.slice(0, 260),
+  };
+  return redactBridgeSecrets(
+    [
+      'Classify turn. Raw JSON only (no markdown): {"intentClarity":"clear_small"|"clear_actionable"|"ambiguous_needs_plan","confidence":0.5-1,"topicShiftP":0-1,"taskDifficulty":"trivial"|"standard"|"complex"|"deep_reasoning","taskDifficultyP":0-1}',
+      `- ambiguous_needs_plan: vague bug lacking repro/trace, OR underspecified build/automate/integrate/package/expand-prior-snippet lacking I/O contract/scope.${clarifyHint}`,
+      "- clear_small: brief lookup, command, formula, regex, or short Q&A.",
+      "- clear_actionable: concrete code/error fix, explicit spec/format, analytical Q&A, pasted code/data, interactive setup, or numbered reply.",
+      "- topicShiftP>=0.85 unrelated new task vs ctx, <=0.15 follow-up. deep_reasoning: concurrency/distributed failure schedules or proofs.",
+      JSON.stringify(payload),
+    ].join("\n"),
+    secrets,
+  );
+}
+
+function resolvePaceHelmEffectiveModel(params: {
+  st: ThreadDualState;
+  planReadOnly: boolean;
+  contextBoundary: CompareContextBoundary;
+  freshStarted: boolean;
+  isCleanBoundary: boolean;
+  hasExplicitModelOverride: boolean;
+  boundaryModel: string | undefined;
+  requestedModel: string | undefined;
+  defaultModel: string;
+  effectiveRequest: string;
+}): string | undefined {
+  const { st, boundaryModel, requestedModel, defaultModel, effectiveRequest } = params;
+  if (params.planReadOnly) {
+    return boundaryModel ?? requestedModel ?? defaultModel;
+  }
+  if (params.contextBoundary === "isolated_workspace") {
+    if (params.freshStarted && boundaryModel) {
+      st.activePacehelmModel = boundaryModel;
+      st.activePacehelmRequestedModel = effectiveRequest;
+    }
+    return boundaryModel ?? requestedModel ?? defaultModel;
+  }
+  if ((params.isCleanBoundary && boundaryModel) || params.hasExplicitModelOverride) {
+    if (boundaryModel) {
+      st.activePacehelmModel = boundaryModel;
+      st.activePacehelmRequestedModel = effectiveRequest;
+    }
+  } else if (st.activePacehelmRequestedModel !== effectiveRequest) {
+    st.activePacehelmModel = requestedModel ?? defaultModel;
+    st.activePacehelmRequestedModel = effectiveRequest;
+  }
+  return st.activePacehelmModel ?? requestedModel;
+}
+
+function resolvePaceHelmJudgeSkipReason(telemetry: JudgeTelemetryMeta): string | null {
+  if (telemetry.judgeSkipReason !== null) return telemetry.judgeSkipReason;
+  return !telemetry.llmUsed && telemetry.certainty === null ? "layer0_skipped" : null;
+}
+
 function buildInitialLaneState(params: {
   lane: CompareLane;
   turnCount: number;
@@ -208,6 +296,7 @@ export class DualCompareRunner {
   private readonly threads = new Map<string, ThreadDualState>();
   private readonly activeRunContexts = new Map<string, ActivePacehelmRunContext>();
   private readonly httpJudgeCooldownUntil = new Map<string, number>();
+  private readonly httpJudgeConsecutiveFailures = new Map<string, number>();
   private readonly providerTimeoutMs: number;
   private readonly enableHttpModelJudge: boolean;
   private readonly httpJudgeTimeoutMs: number;
@@ -230,71 +319,11 @@ export class DualCompareRunner {
     this.judge = new SessionLifecycleJudgeClient({
       gatewayBaseUrl: () => null,
       gatewayToken: () => null,
+      ownEngineJudgeTimeoutMs: this.httpJudgeTimeoutMs,
       ...(options.localDecide ? { localDecide: options.localDecide } : {}),
       ownEngineJudge: (_botId, threadId) => ({
         lightweight: true,
-        generateText: async (prompt, opts) => {
-          if (!prompt.includes("intentClarity")) {
-            return '{"phaseCompletedP":0}';
-          }
-          const ctx = this.activeRunContexts.get(threadId);
-          const st = this.getOrCreateThread(threadId);
-          const parsedInput = parseJudgeStateFromPrompt(prompt) ?? {
-            message: ctx?.userPrompt ?? "",
-            phase: this.store.getThread(threadId).phase,
-            recentExchanges: toBriefExchanges(st.pacehelmHistory),
-          };
-          const deterministicJson = JSON.stringify(
-            classifyCompareTurnDeterministically(parsedInput),
-          );
-          if (
-            !ctx ||
-            !this.enableHttpModelJudge ||
-            ctx.provider.descriptor.transport !== "http" ||
-            ctx.signal.aborted
-          ) {
-            return deterministicJson;
-          }
-          const providerId = ctx.provider.descriptor.id;
-          const cooldownUntil = this.httpJudgeCooldownUntil.get(providerId) ?? 0;
-          if (Date.now() < cooldownUntil) {
-            return deterministicJson;
-          }
-          const judgeTimeoutMs = Math.max(
-            50,
-            Math.min(opts?.timeoutMs ?? this.httpJudgeTimeoutMs, this.httpJudgeTimeoutMs),
-          );
-          const signals: AbortSignal[] = [ctx.signal, AbortSignal.timeout(judgeTimeoutMs)];
-          if (opts?.signal) signals.push(opts.signal);
-          const judgeSignal = AbortSignal.any(signals);
-          const judgeModel = pickFastJudgeModel(ctx.provider.descriptor, ctx.requestedModel);
-          const safePrompt = redactBridgeSecrets(prompt, ctx.secrets);
-          try {
-            const res = await ctx.provider.runTurn({
-              threadId: `${threadId}-judge`,
-              runId: `judge-${randomUUID().slice(0, 8)}`,
-              messages: [{ role: "user", content: safePrompt }],
-              model: judgeModel,
-              effort: "low",
-              maxTokens: opts?.maxOutputTokens ?? 180,
-              signal: judgeSignal,
-              timeoutMs: judgeTimeoutMs,
-            });
-            const validJson = extractValidJudgeJsonText(res.text);
-            if (validJson) {
-              this.httpJudgeCooldownUntil.delete(providerId);
-              return validJson;
-            }
-          } catch {
-            if (ctx.signal.aborted) {
-              return deterministicJson;
-            }
-          }
-          if (!ctx.signal.aborted) {
-            this.httpJudgeCooldownUntil.set(providerId, Date.now() + HTTP_JUDGE_COOLDOWN_MS);
-          }
-          return deterministicJson;
-        },
+        generateText: (prompt, opts) => this.handleOwnEngineJudge(threadId, prompt, opts),
       }),
     });
 
@@ -339,6 +368,7 @@ export class DualCompareRunner {
         };
       },
       getWorkspaceDir: () => this.emptyWorkspaceDir,
+      workspaceMode: "none",
       hasWorkspaceDiff: () => false,
       startFresh: (_botId, threadId) => {
         const st = this.getOrCreateThread(threadId);
@@ -369,6 +399,139 @@ export class DualCompareRunner {
       },
       broadcastState: () => {},
     });
+  }
+
+  private buildDeterministicJudgeInput(
+    threadId: string,
+    prompt: string,
+    ctx: ActivePacehelmRunContext | undefined,
+  ): CompareDeterministicJudgeInput {
+    const st = this.getOrCreateThread(threadId);
+    const parsedState = parseJudgeStateFromPrompt(prompt);
+    const rawExchanges = ctx ? toBriefExchanges(st.pacehelmHistory) : [];
+    if (!ctx) {
+      return (
+        parsedState ?? {
+          message: "",
+          phase: this.store.getThread(threadId).phase,
+          recentExchanges: rawExchanges,
+        }
+      );
+    }
+    let recentExchanges: BriefExchange[] = rawExchanges;
+    if (parsedState) {
+      recentExchanges =
+        parsedState.recentExchanges.length === 0
+          ? []
+          : rawExchanges.slice(-parsedState.recentExchanges.length);
+    }
+    return {
+      message: ctx.userPrompt,
+      phase: parsedState?.phase ?? this.store.getThread(threadId).phase,
+      recentExchanges,
+      ...(parsedState?.clarifyingRounds !== undefined
+        ? { clarifyingRounds: parsedState.clarifyingRounds }
+        : {}),
+      ...(parsedState?.turnsSinceFreshOrCompact !== undefined
+        ? { turnsSinceFreshOrCompact: parsedState.turnsSinceFreshOrCompact }
+        : {}),
+    };
+  }
+
+  private getHttpJudgeSkipReason(ctx: ActivePacehelmRunContext): string | null {
+    if (!this.enableHttpModelJudge) return "disabled";
+    if (ctx.provider.descriptor.transport !== "http") return "non_http_transport";
+    if (ctx.signal.aborted) return "aborted";
+    return null;
+  }
+
+  private recordHttpJudgeFailure(breakerKey: string, ctx: ActivePacehelmRunContext): void {
+    if (ctx.signal.aborted) return;
+    const fails = (this.httpJudgeConsecutiveFailures.get(breakerKey) ?? 0) + 1;
+    this.httpJudgeConsecutiveFailures.set(breakerKey, fails);
+    const hitCooldown = fails >= HTTP_JUDGE_FAILURE_THRESHOLD;
+    ctx.telemetry.judgeSkipReason = hitCooldown ? "judge_failed_cooldown" : "judge_failed";
+    if (hitCooldown) {
+      this.httpJudgeCooldownUntil.set(breakerKey, Date.now() + HTTP_JUDGE_COOLDOWN_MS);
+    }
+  }
+
+  private async runHttpModelJudge(
+    threadId: string,
+    ctx: ActivePacehelmRunContext,
+    detInput: CompareDeterministicJudgeInput,
+    det: ReturnType<typeof classifyCompareTurnWithCertainty>,
+    deterministicJson: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<string> {
+    const judgeModel = pickFastJudgeModel(ctx.provider.descriptor, ctx.requestedModel);
+    const breakerKey = `${ctx.provider.descriptor.id}::${judgeModel}`;
+    const cooldownUntil = this.httpJudgeCooldownUntil.get(breakerKey) ?? 0;
+    if (Date.now() < cooldownUntil) {
+      ctx.telemetry.judgeSkipReason = "cooldown";
+      return deterministicJson;
+    }
+    const judgeTimeoutMs = Math.max(50, this.httpJudgeTimeoutMs);
+    const signals: AbortSignal[] = [ctx.signal, AbortSignal.timeout(judgeTimeoutMs)];
+    if (opts?.signal) signals.push(opts.signal);
+    const compactJudgePrompt = buildCompactJudgePrompt(detInput, ctx.secrets);
+    const judgeStart = Date.now();
+    try {
+      const res = await ctx.provider.runTurn({
+        threadId: `${threadId}-judge`,
+        runId: `judge-${randomUUID().slice(0, 8)}`,
+        messages: [{ role: "user", content: compactJudgePrompt }],
+        model: judgeModel,
+        effort: "low",
+        maxTokens: 1024,
+        signal: AbortSignal.any(signals),
+        timeoutMs: judgeTimeoutMs,
+      });
+      ctx.telemetry.judgeLatencyMs = Date.now() - judgeStart;
+      const validJson = extractValidJudgeJsonText(res.text);
+      if (validJson) {
+        this.httpJudgeConsecutiveFailures.delete(breakerKey);
+        this.httpJudgeCooldownUntil.delete(breakerKey);
+        const fused = fuseCompareJudgeDecisions(det, validJson);
+        ctx.telemetry.llmUsed = fused.llmUsed;
+        ctx.telemetry.judgeSkipReason = null;
+        return JSON.stringify(fused.verdict);
+      }
+    } catch {
+      ctx.telemetry.judgeLatencyMs = Date.now() - judgeStart;
+      if (ctx.signal.aborted) {
+        ctx.telemetry.judgeSkipReason = "aborted";
+        return deterministicJson;
+      }
+    }
+    this.recordHttpJudgeFailure(breakerKey, ctx);
+    return deterministicJson;
+  }
+
+  private async handleOwnEngineJudge(
+    threadId: string,
+    prompt: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<string> {
+    if (!prompt.includes("intentClarity")) {
+      return '{"phaseCompletedP":0}';
+    }
+    const ctx = this.activeRunContexts.get(threadId);
+    const detInput = this.buildDeterministicJudgeInput(threadId, prompt, ctx);
+    const det = classifyCompareTurnWithCertainty(detInput);
+    const deterministicJson = JSON.stringify(det.verdict);
+    if (!ctx) return deterministicJson;
+    ctx.telemetry.certainty = det.certainty;
+    const skipReason = this.getHttpJudgeSkipReason(ctx);
+    if (skipReason) {
+      ctx.telemetry.judgeSkipReason = skipReason;
+      return deterministicJson;
+    }
+    if (det.certainty === "high") {
+      ctx.telemetry.judgeSkipReason = "high_certainty";
+      return deterministicJson;
+    }
+    return this.runHttpModelJudge(threadId, ctx, detInput, det, deterministicJson, opts);
   }
 
   private getOrCreateThread(threadId: string): ThreadDualState {
@@ -443,21 +606,31 @@ export class DualCompareRunner {
       onEvent({ type: "TEXT_MESSAGE_CONTENT", messageId, delta });
     });
 
-    const result = await provider.runTurn({
-      threadId: input.threadId,
-      runId: input.runId,
-      messages: promptMessages,
-      model: input.forwardedProps?.model,
-      signal,
-      timeoutMs: this.providerTimeoutMs,
-      onDelta: (delta) => {
-        redactor.push(delta);
-      },
-    });
+    const safeUserPrompt = redactBridgeSecrets(userPrompt, secrets);
+    let result;
+    try {
+      result = await provider.runTurn({
+        threadId: input.threadId,
+        runId: input.runId,
+        messages: promptMessages,
+        model: input.forwardedProps?.model,
+        signal,
+        timeoutMs: this.providerTimeoutMs,
+        onDelta: (delta) => {
+          redactor.push(delta);
+        },
+      });
+    } catch (err) {
+      redactor.flush();
+      st.rawHistory.push(
+        { role: "user", content: safeUserPrompt },
+        { role: "assistant", content: signal.aborted ? "[no response: timeout]" : "[no response: error]" },
+      );
+      throw err;
+    }
     redactor.flush();
 
     onEvent({ type: "TEXT_MESSAGE_END", messageId });
-    const safeUserPrompt = redactBridgeSecrets(userPrompt, secrets);
     const safeText = redactBridgeSecrets(result.text, secrets);
     st.rawHistory.push(
       { role: "user", content: safeUserPrompt },
@@ -472,6 +645,22 @@ export class DualCompareRunner {
         { op: "replace", path: "/durationMs", value: result.durationMs },
         { op: "replace", path: "/providerUsage", value: result.providerUsage },
       ],
+    });
+    onEvent({
+      type: "CUSTOM",
+      name: COMPARE_TELEMETRY_EVENT_NAME,
+      value: {
+        lane: "raw",
+        requestedModel: input.forwardedProps?.model ?? provider.descriptor.defaultModel,
+        effectiveModel: input.forwardedProps?.model ?? provider.descriptor.defaultModel,
+        responseModel: result.responseModel ?? result.modelLabel,
+        effortRequested: result.effortRequested ?? null,
+        effortApplied: result.effortApplied ?? false,
+        judgeSkipReason: "raw_lane",
+        judgeLatencyMs: null,
+        llmUsed: false,
+        certainty: null,
+      },
     });
   }
 
@@ -491,13 +680,20 @@ export class DualCompareRunner {
 
     const requestedModel = input.forwardedProps?.model;
     const effectiveRequest = requestedModel ?? provider.descriptor.defaultModel;
-    const isCleanTurnBeforeJudge = st.pacehelmHistory.length === 0;
+    const isCleanTurnBeforeJudge = st.pacehelmTurnCount === 1;
+    const telemetry: JudgeTelemetryMeta = {
+      judgeSkipReason: null,
+      judgeLatencyMs: null,
+      llmUsed: false,
+      certainty: null,
+    };
     this.activeRunContexts.set(input.threadId, {
       provider,
       requestedModel,
       userPrompt,
       signal,
       secrets,
+      telemetry,
     });
     let outcome;
     try {
@@ -522,23 +718,18 @@ export class DualCompareRunner {
       outcome.policy?.modelOverride?.model ?? outcome.policy?.autoRoute?.targetModel;
     const boundaryModel =
       rawBoundaryModel && rawBoundaryModel.trim().length > 0 ? rawBoundaryModel : undefined;
-    let effectiveModel: string | undefined;
-    if (contextBoundary === "isolated_workspace") {
-      effectiveModel = boundaryModel ?? requestedModel ?? provider.descriptor.defaultModel;
-      if (freshStarted && boundaryModel) {
-        st.activePacehelmModel = boundaryModel;
-        st.activePacehelmRequestedModel = effectiveRequest;
-      }
-    } else {
-      if (isCleanBoundary && boundaryModel) {
-        st.activePacehelmModel = boundaryModel;
-        st.activePacehelmRequestedModel = effectiveRequest;
-      } else if (st.activePacehelmRequestedModel !== effectiveRequest) {
-        st.activePacehelmModel = requestedModel ?? provider.descriptor.defaultModel;
-        st.activePacehelmRequestedModel = effectiveRequest;
-      }
-      effectiveModel = st.activePacehelmModel ?? requestedModel;
-    }
+    const effectiveModel = resolvePaceHelmEffectiveModel({
+      st,
+      planReadOnly: outcome.planReadOnly,
+      contextBoundary,
+      freshStarted,
+      isCleanBoundary,
+      hasExplicitModelOverride: Boolean(outcome.policy?.modelOverride?.model?.trim()),
+      boundaryModel,
+      requestedModel,
+      defaultModel: provider.descriptor.defaultModel,
+      effectiveRequest,
+    });
 
     const initialState = buildInitialLaneState({
       lane: "pacehelm",
@@ -581,6 +772,11 @@ export class DualCompareRunner {
       onEvent({ type: "TEXT_MESSAGE_CONTENT", messageId, delta });
     });
 
+    const safeUserPrompt = redactBridgeSecrets(userPrompt, secrets);
+    const effectiveTimeoutMs =
+      outcome.decision?.taskDifficulty === "deep_reasoning" && this.providerTimeoutMs >= 10_000
+        ? Math.max(this.providerTimeoutMs, 150_000)
+        : this.providerTimeoutMs;
     let result;
     try {
       result = await provider.runTurn({
@@ -591,13 +787,17 @@ export class DualCompareRunner {
         model: effectiveModel,
         effort,
         signal,
-        timeoutMs: this.providerTimeoutMs,
+        timeoutMs: effectiveTimeoutMs,
         onDelta: (delta) => {
           redactor.push(delta);
         },
       });
     } catch (err) {
       redactor.flush();
+      st.pacehelmHistory.push(
+        { role: "user", content: safeUserPrompt },
+        { role: "assistant", content: signal.aborted ? "[no response: timeout]" : "[no response: error]" },
+      );
       await this.engine
         .afterTurn({
           botId: COMPARE_BOT_ID,
@@ -612,7 +812,6 @@ export class DualCompareRunner {
     redactor.flush();
 
     onEvent({ type: "TEXT_MESSAGE_END", messageId });
-    const safeUserPrompt = redactBridgeSecrets(userPrompt, secrets);
     const safeText = redactBridgeSecrets(result.text, secrets);
     st.pacehelmHistory.push(
       { role: "user", content: safeUserPrompt },
@@ -637,6 +836,22 @@ export class DualCompareRunner {
         { op: "replace", path: "/durationMs", value: result.durationMs },
         { op: "replace", path: "/providerUsage", value: result.providerUsage },
       ],
+    });
+    onEvent({
+      type: "CUSTOM",
+      name: COMPARE_TELEMETRY_EVENT_NAME,
+      value: {
+        lane: "pacehelm",
+        requestedModel: effectiveRequest,
+        effectiveModel: effectiveModel ?? effectiveRequest,
+        responseModel: result.responseModel ?? result.modelLabel,
+        effortRequested: result.effortRequested ?? effort ?? null,
+        effortApplied: result.effortApplied ?? false,
+        judgeSkipReason: resolvePaceHelmJudgeSkipReason(telemetry),
+        judgeLatencyMs: telemetry.judgeLatencyMs,
+        llmUsed: telemetry.llmUsed,
+        certainty: telemetry.certainty,
+      },
     });
   }
 

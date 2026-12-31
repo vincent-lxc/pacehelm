@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). His
 
 ## [Unreleased]
 
+## [0.5.3] — 2026-12-31
+
+### Added
+- **Certainty-gated judge fusion & compare telemetry (`packages/compare/local-judge.ts`, `packages/compare/dual-runner.ts`)**: Upgraded `DualCompareRunner` to fuse a bilingual deterministic pre-turn classifier with a compact, bounded fast-model HTTP judge (gated by classifier certainty, safety-asymmetric fusion that protects continuation vetoes and never lets a weak judge downgrade `deep_reasoning`, and a 3-strike per-`(provider, model)` 60s cooldown), emit a `pacehelm.compare.telemetry` `CUSTOM` event (`requestedModel`, `effectiveModel`, `responseModel`, `effortRequested`, `effortApplied`, `judgeSkipReason`, `judgeLatencyMs`, `llmUsed`, `certainty`), apply relative in-pool tier promotion, and add a 200-case bilingual offline routing benchmark test suite (`tests/compare/r2-routing-and-offline-gate.test.ts`).
+- **Conditional OpenAI-compatible SSE streaming (`packages/compare/providers.ts`)**: Enabled SSE streaming on OpenAI-compatible requests when `onDelta` is set and timeout exceeds 90s, with `stream_options.include_usage` negative caching on `400`/`422`, automatic non-streaming fallback for incomplete streams, and `responseModel` / `effortRequested` / `effortApplied` reporting across OpenAI-compatible, Anthropic, and Gemini adapters.
+
+### Improved
+- **Layer 0 routing signals & policy guards (`#49`, `packages/core/`, `packages/shared/`)**: Refined bilingual continuation, anaphora, elliptical follow-up, and interactive-setup cues in `packages/core/layer0-signals.ts` with linear-time ReDoS-hardened matching; tightened workspace-mode clarifying and deliverable-shape guards (`packages/core/readonly-policy.ts`, `packages/core/lifecycle-engine.ts`); validated positive finite `ownEngineJudgeTimeoutMs` (`packages/core/judge-client.ts`); fixed colon-tagged vendor resolution (`packages/shared/policy-eval.ts`); and expanded quoted secret redaction while preserving SQL/template placeholders (`packages/shared/contracts.ts`).
+- **Failed-turn history & timeout floor (`packages/compare/dual-runner.ts`)**: Retained redacted placeholder history entries on failed/timed-out turns in both lanes and enforced a 150s timeout floor for `deep_reasoning` turns when `providerTimeoutMs >= 10_000`.
+- **Linear-time test assertion stability (`tests/core/r2-core-signals-and-policy.test.ts`)**: Measured each long-input pathological pattern case individually (`< 100ms` per case, `< 400ms` total) to eliminate parallel test runner jitter while keeping linear-time regression protection.
+
+### Changed
+- **`0.5.3` release alignment**: Bumped `@pacehelm/core` and `@pacehelm/cloud` from `0.5.2` to `0.5.3` and aligned `packages/compare/version.ts`, `packages/ag-ui/replay-scenarios.ts`, `docs/ag-ui-compare-contract.md`, `README.md`, `README.zh-CN.md`, `llms.txt`, and tests to `@pacehelm/core@0.5.3` (`v0.5.3`).
+
 ## [0.5.2] — 2026-12-29
 
 ### Fixed
