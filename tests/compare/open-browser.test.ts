@@ -188,58 +188,21 @@ describe("packages/compare resolveBrowserOpenCommand and findLinuxXdgOpen", () =
       command: "/usr/bin/open",
       args: [pairUrl],
     });
-    expect(resolveBrowserOpenCommand(pairUrl, { platform: "win32", env: {} })).toEqual({
-      command: "C:\\Windows\\System32\\rundll32.exe",
-      args: ["url.dll,FileProtocolHandler", pairUrl],
-    });
-    expect(
-      resolveBrowserOpenCommand(pairUrl, { platform: "win32", env: { SystemRoot: "D:\\WinOS" } }),
-    ).toEqual({
-      command: "D:\\WinOS\\System32\\rundll32.exe",
-      args: ["url.dll,FileProtocolHandler", pairUrl],
-    });
-    expect(
-      resolveBrowserOpenCommand(pairUrl, { platform: "win32", env: { SYSTEMROOT: "E:\\Windows" } }),
-    ).toEqual({
-      command: "E:\\Windows\\System32\\rundll32.exe",
-      args: ["url.dll,FileProtocolHandler", pairUrl],
-    });
-    expect(
-      resolveBrowserOpenCommand(pairUrl, {
-        platform: "win32",
-        env: { SystemRoot: "   ", SYSTEMROOT: "E:\\Windows" },
-      }),
-    ).toEqual({
-      command: "E:\\Windows\\System32\\rundll32.exe",
-      args: ["url.dll,FileProtocolHandler", pairUrl],
-    });
-    expect(
-      resolveBrowserOpenCommand(pairUrl, {
-        platform: "win32",
-        env: { SystemRoot: "", SYSTEMROOT: "F:\\WinNT" },
-      }),
-    ).toEqual({
-      command: "F:\\WinNT\\System32\\rundll32.exe",
-      args: ["url.dll,FileProtocolHandler", pairUrl],
-    });
-    expect(
-      resolveBrowserOpenCommand(pairUrl, {
-        platform: "win32",
-        env: { SystemRoot: "   ", SYSTEMROOT: "   " },
-      }),
-    ).toEqual({
-      command: "C:\\Windows\\System32\\rundll32.exe",
-      args: ["url.dll,FileProtocolHandler", pairUrl],
-    });
-    expect(
-      resolveBrowserOpenCommand(pairUrl, {
-        platform: "win32",
-        env: { SystemRoot: "C:\\Windows\\..\\evil" },
-      }),
-    ).toEqual({
-      command: "C:\\Windows\\System32\\rundll32.exe",
-      args: ["url.dll,FileProtocolHandler", pairUrl],
-    });
+    const win32Cases: ReadonlyArray<readonly [NodeJS.ProcessEnv, string]> = [
+      [{}, "C:\\Windows\\System32\\rundll32.exe"],
+      [{ SystemRoot: "D:\\WinOS" }, "D:\\WinOS\\System32\\rundll32.exe"],
+      [{ SYSTEMROOT: "E:\\Windows" }, "E:\\Windows\\System32\\rundll32.exe"],
+      [{ SystemRoot: "   ", SYSTEMROOT: "E:\\Windows" }, "E:\\Windows\\System32\\rundll32.exe"],
+      [{ SystemRoot: "", SYSTEMROOT: "F:\\WinNT" }, "F:\\WinNT\\System32\\rundll32.exe"],
+      [{ SystemRoot: "   ", SYSTEMROOT: "   " }, "C:\\Windows\\System32\\rundll32.exe"],
+      [{ SystemRoot: "C:\\Windows\\..\\evil" }, "C:\\Windows\\System32\\rundll32.exe"],
+    ];
+    for (const [env, expectedCommand] of win32Cases) {
+      expect(resolveBrowserOpenCommand(pairUrl, { platform: "win32", env })).toEqual({
+        command: expectedCommand,
+        args: ["url.dll,FileProtocolHandler", pairUrl],
+      });
+    }
     expect(
       resolveBrowserOpenCommand(pairUrl, {
         platform: "linux",
@@ -281,7 +244,7 @@ describe("packages/compare resolveBrowserOpenCommand and findLinuxXdgOpen", () =
 
       expect(findLinuxXdgOpen({ PATH: "." }, [])).toBeNull();
       if (process.platform !== "win32") {
-        expect((fs.statSync(stickyDir).mode & 0o1002) === 0o1002).toBe(true);
+        expect(fs.statSync(stickyDir).mode & 0o1002).toBe(0o1002);
         expect(findLinuxXdgOpen({ PATH: unsafeDir }, [])).toBeNull();
         expect(findLinuxXdgOpen({ PATH: stickyDir }, [])).toBeNull();
         expect(findLinuxXdgOpen({ PATH: `.:${unsafeDir}:${stickyDir}:${safeDir}` }, [])).toBe(
