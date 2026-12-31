@@ -45,6 +45,8 @@ const REQUIRED_TAR_ENTRIES = [
   "package/dist/compare/discovery.d.ts",
   "package/dist/compare/local-judge.js",
   "package/dist/compare/local-judge.d.ts",
+  "package/dist/compare/open-browser.js",
+  "package/dist/compare/open-browser.d.ts",
   "package/dist/compare/version.js",
   "package/dist/compare/version.d.ts",
   "package/dist/compare/cli.js",
@@ -401,8 +403,10 @@ import {
 } from ${JSON.stringify(`${pkgName}/ag-ui`)};
 import {
   detectLocalProvidersAsync,
+  openPairInBrowser,
   parseCompareCliArgs,
   runAcpPrompt,
+  shouldAutoOpenBrowser,
   startCompareBridgeServer,
 } from ${JSON.stringify(`${pkgName}/compare`)};
 
@@ -423,6 +427,8 @@ assert.equal(COMPARE_REPLAY_SCENARIOS.length, 3);
 assert.equal(typeof encodeAgUiSseEvent, "function");
 assert.equal(typeof parseAgUiSseChunk, "function");
 assert.equal(typeof parseCompareCliArgs, "function");
+assert.equal(typeof openPairInBrowser, "function");
+assert.equal(typeof shouldAutoOpenBrowser, "function");
 assert.equal(typeof startCompareBridgeServer, "function");
 assert.equal(typeof detectLocalProvidersAsync, "function");
 assert.equal(typeof runAcpPrompt, "function");

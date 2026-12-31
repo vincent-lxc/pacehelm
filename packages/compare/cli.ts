@@ -3,6 +3,11 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { AcpCliSpec } from "./providers.ts";
 import {
+  openPairInBrowser,
+  type OpenPairInBrowserOptions,
+  type OpenPairInBrowserResult,
+} from "./open-browser.ts";
+import {
   buildAllowedOrigins,
   DEFAULT_COMPARE_PORT,
   validateUpstreamAgUiUrl,
@@ -20,12 +25,17 @@ export interface CompareCliArgs {
   acpSpecs: AcpCliSpec[];
   allowNonReadOnlyCli: boolean;
   autoProbeLocal: boolean;
+  openBrowser: boolean;
 }
 
 export interface CompareCliIo {
   stdout: (line: string) => void;
   stderr: (line: string) => void;
   waitForShutdown?: boolean;
+  isTTY?: boolean;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  openBrowser?: (pairUrl: string, options: OpenPairInBrowserOptions) => OpenPairInBrowserResult;
 }
 
 const ACP_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
@@ -43,6 +53,7 @@ Options:
   --acp <id>=<binary>        Register an ACP-compatible local CLI (repeatable)
   --allow-non-readonly-cli   Unlock discovered CLIs lacking native read-only flags
   --no-auto-probe-local      Skip probing local Ollama / LM Studio runtimes
+  --no-open                  Do not automatically open /pair in your default browser
   --allow-origin <origin>    Extra allowed browser origin (loopback or https://pacehelm.org only)
   -h, --help                 Show this help message
   -v, --version              Show package version
@@ -120,6 +131,10 @@ function applyCompareFlag(
     state.autoProbeLocal = false;
     return index;
   }
+  if (flag === "--no-open") {
+    state.openBrowser = false;
+    return index;
+  }
   if (flag === "--allow-origin") {
     const val = requireFlagValue(args, index + 1, "--allow-origin");
     buildAllowedOrigins(DEFAULT_COMPARE_PORT, [val]);
@@ -140,6 +155,7 @@ export function parseCompareCliArgs(argv: readonly string[]): CompareCliArgs {
       acpSpecs: [],
       allowNonReadOnlyCli: false,
       autoProbeLocal: true,
+      openBrowser: true,
     };
   }
   if (args.includes("-v") || args.includes("--version")) {
@@ -150,6 +166,7 @@ export function parseCompareCliArgs(argv: readonly string[]): CompareCliArgs {
       acpSpecs: [],
       allowNonReadOnlyCli: false,
       autoProbeLocal: true,
+      openBrowser: true,
     };
   }
   const first = args[0];
@@ -164,6 +181,7 @@ export function parseCompareCliArgs(argv: readonly string[]): CompareCliArgs {
     acpSpecs: [],
     allowNonReadOnlyCli: false,
     autoProbeLocal: true,
+    openBrowser: true,
   };
   let idx = 1;
   while (idx < args.length) {
@@ -222,6 +240,20 @@ export async function runCompareCli(
   io.stdout(`Pair in browser: ${handle.url}/pair`);
   io.stdout(`Local fallback UI: ${handle.url}/ui`);
   io.stdout("Opening /pair redirects to pacehelm.org/compare via URL #hash (never printed here); use /pair?manual=1 to stay on the interstitial.");
+
+  const pairUrl = `${handle.url}/pair`;
+  const openFn = io.openBrowser ?? openPairInBrowser;
+  const openResult = openFn(pairUrl, {
+    noOpen: !parsed.openBrowser,
+    waitForShutdown: io.waitForShutdown,
+    isTTY: io.isTTY,
+    platform: io.platform,
+    env: io.env,
+    onFallback: (message) => io.stderr(message),
+  });
+  if (openResult.opened) {
+    io.stdout(`Opening ${pairUrl} in your default browser (pass --no-open to disable)...`);
+  }
 
   if (io.waitForShutdown !== false) {
     const shutdown = () => {

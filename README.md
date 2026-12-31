@@ -94,11 +94,11 @@ Run `pnpm replay` after installation. The [synthetic example](examples/minimal-a
 Start the local loopback bridge CLI to compare Raw AI against unmodified `SessionLifecycleEngine` (`+PaceHelm`) side by side over the frozen `ag-ui-compare-v1` SSE contract:
 
 ```bash
-npx @pacehelm/core compare [--port 4789] [--ollama-url <url>] [--ag-ui-url <url>] [--config <path>] [--acp <id>=<binary>] [--allow-non-readonly-cli] [--no-auto-probe-local] [--allow-origin <origin>]
+npx @pacehelm/core compare [--port 4789] [--ollama-url <url>] [--ag-ui-url <url>] [--config <path>] [--acp <id>=<binary>] [--allow-non-readonly-cli] [--no-auto-probe-local] [--no-open] [--allow-origin <origin>]
 ```
 
 - Binds strictly to `127.0.0.1` with zero backend proxy and zero server-side key custody, enforcing DNS-rebinding `Host` checks, strict CORS with conditional Private Network Access, read-only CLI subprocess sandboxing, bounded payloads, and split-chunk secret redaction.
-- Pairs strictly via a 256-bit one-time token delivered in the URL `#hash` fragment from `/pair` to `https://pacehelm.org/compare` (or the Safari-safe local fallback UI at `/ui`), cleared from the address bar on load.
+- Pairs strictly via a 256-bit one-time token delivered in the URL `#hash` fragment from `/pair` to `https://pacehelm.org/compare` (or the Safari-safe local fallback UI at `/ui`), cleared from the address bar on load. In interactive desktop terminals, `http://127.0.0.1:<port>/pair` opens automatically in your default browser (pass `--no-open` to disable; auto-skipped in CI, SSH, and headless environments).
 - See [`docs/ag-ui-compare-contract.md`](docs/ag-ui-compare-contract.md) for the full wire contract. Preset scenarios are tagged `provenance: "synthetic"` / `modelCalled: false`, and live runs report provider token counts only (never fabricated savings percentages or multipliers).
 
 ### Empirical evaluation (`v0.5.3` R10)

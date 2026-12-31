@@ -94,11 +94,11 @@ pnpm example
 运行本地回环桥接 CLI，基于冻结的 `ag-ui-compare-v1` SSE 契约并排对比 Raw AI 与未修改的 `SessionLifecycleEngine`（`+PaceHelm`）：
 
 ```bash
-npx @pacehelm/core compare [--port 4789] [--ollama-url <url>] [--ag-ui-url <url>] [--config <path>] [--acp <id>=<binary>] [--allow-non-readonly-cli] [--no-auto-probe-local] [--allow-origin <origin>]
+npx @pacehelm/core compare [--port 4789] [--ollama-url <url>] [--ag-ui-url <url>] [--config <path>] [--acp <id>=<binary>] [--allow-non-readonly-cli] [--no-auto-probe-local] [--no-open] [--allow-origin <origin>]
 ```
 
 - 严格绑定 `127.0.0.1`，零后端代理与零服务端密钥托管；内置 4 道安全护栏：DNS-rebinding `Host` 校验、严格 CORS 白名单与条件式 Private Network Access、只读 CLI 子进程沙箱、有界请求/响应体与流式分片凭据脱敏。
-- 通过 `/pair` 生成 256 位一次性令牌并经 URL `#hash` 片段配对至 `https://pacehelm.org/compare`（或兼容 Safari 的本地 `/ui` 回退页），页面加载后立即清除地址栏片段。
+- 通过 `/pair` 生成 256 位一次性令牌并经 URL `#hash` 片段配对至 `https://pacehelm.org/compare`（或兼容 Safari 的本地 `/ui` 回退页），页面加载后立即清除地址栏片段。在交互式桌面终端中会自动使用默认浏览器打开 `http://127.0.0.1:<port>/pair`（传 `--no-open` 可关闭；CI、SSH 与无头环境自动跳过）。
 - 完整协议与安全边界见 [`docs/ag-ui-compare-contract.md`](docs/ag-ui-compare-contract.md)。预置回放标注 `provenance: "synthetic"` / `modelCalled: false`，实时运行仅展示供应商返回用量，不含任何虚构节省百分比或倍数。
 
 ### 实测基准（`v0.5.3` R10）
