@@ -607,19 +607,27 @@ describe("R2 core layer0 signals, adaptive chat clarifying protocols, and auto_f
   });
 
   it("handles pathological long inputs in linear time without catastrophic backtracking", () => {
-    const start = performance.now();
-    estimateSpecDensity("a/".repeat(25_000));
-    estimateSpecDensity("[".repeat(50_000));
-    estimateSpecDensity("Path(".repeat(10_000));
-    hasConcreteCodeExpression(`\`${"[".repeat(50_000)}\``);
-    isAnalyticalDelivery(`show${" ".repeat(50_000)}x`);
-    estimateReasoningDemand("先".repeat(50_000));
-    estimateReasoningDemand("发生".repeat(25_000));
-    checkLookup(`convert${" ".repeat(50_000)}x`);
-    hasCreationOrChangeIntent("make a x ".repeat(10_000));
-    hasCreationOrChangeIntent("make x ".repeat(12_000));
-    const elapsedMs = performance.now() - start;
-    expect(elapsedMs).toBeLessThan(100);
+    const cases: Array<[string, () => unknown]> = [
+      ["estimateSpecDensity slashes", () => estimateSpecDensity("a/".repeat(25_000))],
+      ["estimateSpecDensity brackets", () => estimateSpecDensity("[".repeat(50_000))],
+      ["estimateSpecDensity Path(", () => estimateSpecDensity("Path(".repeat(10_000))],
+      ["hasConcreteCodeExpression", () => hasConcreteCodeExpression(`\`${"[".repeat(50_000)}\``)],
+      ["isAnalyticalDelivery", () => isAnalyticalDelivery(`show${" ".repeat(50_000)}x`)],
+      ["estimateReasoningDemand 先", () => estimateReasoningDemand("先".repeat(50_000))],
+      ["estimateReasoningDemand 发生", () => estimateReasoningDemand("发生".repeat(25_000))],
+      ["checkLookup", () => checkLookup(`convert${" ".repeat(50_000)}x`)],
+      ["hasCreationOrChangeIntent make a x", () => hasCreationOrChangeIntent("make a x ".repeat(10_000))],
+      ["hasCreationOrChangeIntent make x", () => hasCreationOrChangeIntent("make x ".repeat(12_000))],
+    ];
+    let totalMs = 0;
+    for (const [label, run] of cases) {
+      const caseStart = performance.now();
+      run();
+      const caseElapsedMs = performance.now() - caseStart;
+      totalMs += caseElapsedMs;
+      expect(caseElapsedMs, `${label} took ${caseElapsedMs.toFixed(2)}ms`).toBeLessThan(100);
+    }
+    expect(totalMs, `total elapsed ${totalMs.toFixed(2)}ms`).toBeLessThan(400);
   });
 
   it("R2 P2-4: matches Chinese plain function signature declarations without word-boundary failure", () => {

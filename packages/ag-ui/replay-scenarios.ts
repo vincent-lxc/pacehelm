@@ -12,7 +12,7 @@ export interface CompareReplayTurn {
 export interface CompareReplayScenario {
   id: string;
   fixtureId: string;
-  packageVersion: "0.5.2";
+  packageVersion: "0.5.3";
   provenance: "synthetic";
   modelCalled: false;
   badge: { en: "Example replay · no model was called"; zhHans: "预置回放 · 未调用模型" };
@@ -125,7 +125,7 @@ function makeScenario(
   return {
     id,
     fixtureId,
-    packageVersion: "0.5.2",
+    packageVersion: "0.5.3",
     provenance: "synthetic",
     modelCalled: false,
     badge: REPLAY_BADGE,

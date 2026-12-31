@@ -102,6 +102,9 @@ export interface ProviderTurnResult {
   modelLabel: string;
   durationMs: number;
   providerUsage: CompareProviderUsage | null;
+  effortRequested?: string | null;
+  effortApplied?: boolean;
+  responseModel?: string | null;
 }
 
 export interface CompareProviderAdapter {
@@ -307,7 +310,175 @@ const PREFER_MAX_COMPLETION_TOKENS_RE =
   /(?:^|\/)(?:o[134](?:[-._]|$)|gpt-5(?:[-._]|$))/i;
 
 const TOKEN_LIMIT_PARAM_ERROR_RE =
-  /\b(?:max_tokens|max_completion_tokens|maxoutputtokens|max_output_tokens)\b/i;
+  /\b(?:max_tokens|max_completion_tokens|maxoutputtokens|max_output_tokens|stream_options|include_usage)\b/i;
+
+function isUnsupportedStreamOptionsError(status: number, safeDetail: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  return /\b(?:stream_options|include_usage)\b/i.test(safeDetail);
+}
+
+interface OpenAiChatUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  prompt_tokens_details?: { cached_tokens?: number };
+}
+
+interface OpenAiChatPayload {
+  model?: string;
+  choices?: Array<{
+    message?: { content?: string };
+    delta?: { content?: string };
+    finish_reason?: string | null;
+  }>;
+  usage?: OpenAiChatUsage;
+}
+
+const MAX_UPSTREAM_SSE_BYTES = MAX_UPSTREAM_RESPONSE_BYTES * 8;
+
+interface OpenAiSseAccum {
+  model?: string;
+  usage?: OpenAiChatUsage;
+  text: string;
+  textBytes: number;
+  sawDoneOrFinish: boolean;
+  emittedDelta: boolean;
+}
+
+function applyOpenAiSseLine(
+  rawLine: string,
+  state: OpenAiSseAccum,
+  errorPrefix: string,
+  onDelta?: (delta: string) => void,
+): void {
+  const line = rawLine.trim();
+  if (!line.startsWith("data:")) return;
+  const dataStr = line.slice(5).trim();
+  if (!dataStr) return;
+  if (dataStr === "[DONE]") {
+    state.sawDoneOrFinish = true;
+    return;
+  }
+  let chunk: OpenAiChatPayload;
+  try {
+    chunk = JSON.parse(dataStr) as OpenAiChatPayload;
+  } catch {
+    return;
+  }
+  if (typeof chunk.model === "string" && chunk.model.trim()) {
+    state.model = chunk.model;
+  }
+  if (chunk.usage) {
+    state.usage = chunk.usage;
+  }
+  const finishReason = chunk.choices?.[0]?.finish_reason;
+  if (typeof finishReason === "string" && finishReason.length > 0) {
+    state.sawDoneOrFinish = true;
+  }
+  const delta = chunk.choices?.[0]?.delta?.content ?? chunk.choices?.[0]?.message?.content;
+  if (typeof delta === "string" && delta.length > 0) {
+    state.textBytes += Buffer.byteLength(delta, "utf8");
+    if (state.textBytes > MAX_UPSTREAM_RESPONSE_BYTES) {
+      throw new Error(`${errorPrefix} response exceeded size limit.`);
+    }
+    state.text += delta;
+    if (onDelta) {
+      state.emittedDelta = true;
+      onDelta(delta);
+    }
+  }
+}
+
+async function readOpenAiSseStream(
+  body: ReadableStream<Uint8Array>,
+  errorPrefix: string,
+  onDelta?: (delta: string) => void,
+): Promise<{
+  model?: string;
+  text: string;
+  usage?: OpenAiChatUsage;
+  streamed: boolean;
+  incompleteStream: boolean;
+  emittedDelta: boolean;
+}> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let totalBytes = 0;
+  const state: OpenAiSseAccum = { text: "", textBytes: 0, sawDoneOrFinish: false, emittedDelta: false };
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_UPSTREAM_SSE_BYTES) {
+        throw new Error(`${errorPrefix} response exceeded size limit.`);
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let nlIdx = buffer.indexOf("\n");
+      while (nlIdx >= 0) {
+        applyOpenAiSseLine(buffer.slice(0, nlIdx), state, errorPrefix, onDelta);
+        buffer = buffer.slice(nlIdx + 1);
+        nlIdx = buffer.indexOf("\n");
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const remLine of buffer.split("\n")) {
+        applyOpenAiSseLine(remLine, state, errorPrefix, onDelta);
+      }
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
+  }
+  return {
+    model: state.model,
+    text: state.text,
+    usage: state.usage,
+    streamed: true,
+    incompleteStream: !state.text.trim() || !state.sawDoneOrFinish,
+    emittedDelta: state.emittedDelta,
+  };
+}
+
+async function readOpenAiChatResponse(params: {
+  response: Response;
+  errorPrefix: string;
+  secrets: readonly string[];
+  onDelta?: (delta: string) => void;
+}): Promise<{
+  model?: string;
+  text: string;
+  usage?: OpenAiChatUsage;
+  streamed: boolean;
+  incompleteStream: boolean;
+  emittedDelta: boolean;
+}> {
+  if (!params.response.ok) {
+    const rawBody = await readBoundedResponseText(params.response, MAX_UPSTREAM_RESPONSE_BYTES);
+    const safeDetail = redactBridgeSecrets(rawBody.slice(0, 300), params.secrets);
+    throw new HttpApiError(params.response.status, params.errorPrefix, safeDetail);
+  }
+  const contentType = params.response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (contentType.includes("text/event-stream") && params.response.body) {
+    return readOpenAiSseStream(params.response.body, params.errorPrefix, params.onDelta);
+  }
+  const rawBody = await readBoundedResponseText(params.response, MAX_UPSTREAM_RESPONSE_BYTES);
+  const data = JSON.parse(rawBody) as OpenAiChatPayload;
+  const text = data.choices?.[0]?.message?.content ?? "";
+  return {
+    model: data.model,
+    text,
+    usage: data.usage,
+    streamed: false,
+    incompleteStream: false,
+    emittedDelta: false,
+  };
+}
 
 const UNSUPPORTED_EFFORT_PARAM_RE =
   /reasoning_effort|thinkingconfig|thinkingbudget|budget_tokens|thinking|effort|unsupported parameter|unrecognized request argument|unknown field|unknown name|additional properties|extra inputs|extra_forbidden|not supported/i;
@@ -382,17 +553,17 @@ async function runWithEffortFallback<T>(params: {
   hasEffort: boolean;
   runWithEffort: () => Promise<T>;
   runWithoutEffort: () => Promise<T>;
-}): Promise<T> {
+}): Promise<{ value: T; effortApplied: boolean }> {
   if (!params.hasEffort || params.unsupportedModels.has(params.model)) {
-    return params.runWithoutEffort();
+    return { value: await params.runWithoutEffort(), effortApplied: false };
   }
   try {
-    return await params.runWithEffort();
+    return { value: await params.runWithEffort(), effortApplied: true };
   } catch (err) {
     if (err instanceof HttpApiError && isUnsupportedEffortParamError(err.status, err.safeDetail)) {
-      const result = await params.runWithoutEffort();
+      const value = await params.runWithoutEffort();
       params.unsupportedModels.add(params.model);
-      return result;
+      return { value, effortApplied: false };
     }
     throw err;
   }
@@ -426,6 +597,134 @@ async function postJsonApi<T>(params: {
   return JSON.parse(rawBody) as T;
 }
 
+interface OpenAiRequestContext {
+  fetchImpl: typeof fetch;
+  endpoint: string;
+  headers: Record<string, string>;
+  label: string;
+  secrets: readonly string[];
+  model: string;
+  messages: Array<{ role: string; content: string }>;
+  mappedEffort?: ThreeLevelEffort;
+  maxTokens?: number;
+  signal: AbortSignal;
+  timeoutMs: number;
+  onDelta?: (delta: string) => void;
+  wantStream: boolean;
+  unsupportedStreamOptionsModels: Set<string>;
+  maxCompletionTokensModels: Set<string>;
+  legacyMaxTokensModels: Set<string>;
+}
+
+async function postOpenAiChat(
+  ctx: OpenAiRequestContext,
+  includeEffort: boolean,
+  tokenLimitField: OpenAiTokenLimitField,
+  useStream: boolean,
+  includeStreamOptions: boolean,
+) {
+  const response = await ctx.fetchImpl(ctx.endpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...ctx.headers,
+    },
+    redirect: "error",
+    signal: combineSignal(ctx.signal, ctx.timeoutMs || DEFAULT_HTTP_TIMEOUT_MS),
+    body: JSON.stringify({
+      model: ctx.model,
+      messages: ctx.messages,
+      ...(useStream ? { stream: true } : {}),
+      ...(useStream && includeStreamOptions ? { stream_options: { include_usage: true } } : {}),
+      ...(ctx.maxTokens ? { [tokenLimitField]: ctx.maxTokens } : {}),
+      ...(includeEffort && ctx.mappedEffort ? { reasoning_effort: ctx.mappedEffort } : {}),
+    }),
+  });
+  return readOpenAiChatResponse({
+    response,
+    errorPrefix: ctx.label,
+    secrets: ctx.secrets,
+    onDelta: useStream ? ctx.onDelta : undefined,
+  });
+}
+
+async function sendOpenAiWithStreamFallback(
+  ctx: OpenAiRequestContext,
+  includeEffort: boolean,
+  tokenLimitField: OpenAiTokenLimitField,
+) {
+  const includeStreamOptions = ctx.wantStream && !ctx.unsupportedStreamOptionsModels.has(ctx.model);
+  let res;
+  try {
+    res = await postOpenAiChat(ctx, includeEffort, tokenLimitField, ctx.wantStream, includeStreamOptions);
+  } catch (err) {
+    if (
+      includeStreamOptions &&
+      err instanceof HttpApiError &&
+      isUnsupportedStreamOptionsError(err.status, err.safeDetail)
+    ) {
+      res = await postOpenAiChat(ctx, includeEffort, tokenLimitField, ctx.wantStream, false);
+      ctx.unsupportedStreamOptionsModels.add(ctx.model);
+    } else {
+      throw err;
+    }
+  }
+  if (ctx.wantStream && res.incompleteStream && !res.emittedDelta) {
+    return postOpenAiChat(ctx, includeEffort, tokenLimitField, false, false);
+  }
+  return res;
+}
+
+async function sendOpenAiWithTokenLimitFallback(
+  ctx: OpenAiRequestContext,
+  includeEffort: boolean,
+) {
+  const field = resolveOpenAiTokenLimitField(
+    ctx.model,
+    ctx.maxCompletionTokensModels,
+    ctx.legacyMaxTokensModels,
+  );
+  try {
+    return await sendOpenAiWithStreamFallback(ctx, includeEffort, field);
+  } catch (err) {
+    if (!ctx.maxTokens || !(err instanceof HttpApiError)) throw err;
+    const altField = getAlternateOpenAiTokenLimitField(field, err.status, err.safeDetail);
+    if (!altField) throw err;
+    const res = await sendOpenAiWithStreamFallback(ctx, includeEffort, altField);
+    if (altField === "max_completion_tokens") {
+      ctx.maxCompletionTokensModels.add(ctx.model);
+      ctx.legacyMaxTokensModels.delete(ctx.model);
+    } else {
+      ctx.legacyMaxTokensModels.add(ctx.model);
+      ctx.maxCompletionTokensModels.delete(ctx.model);
+    }
+    return res;
+  }
+}
+
+function resolveAnthropicThinkingBudget(effort: ThreeLevelEffort | undefined): number | undefined {
+  if (effort === "high") return 4096;
+  if (effort === "medium") return 1024;
+  return undefined;
+}
+
+function resolveAnthropicMaxTokens(
+  useThinking: boolean,
+  thinkingBudget: number | undefined,
+  requestedMaxTokens: number | undefined,
+): number {
+  if (!useThinking) return requestedMaxTokens ?? 1024;
+  const minBudgetFloor = thinkingBudget === 4096 ? 6144 : 2048;
+  return Math.max(requestedMaxTokens ?? minBudgetFloor, minBudgetFloor);
+}
+
+function resolveGeminiThinkingBudget(effort: ThreeLevelEffort | undefined): number | undefined {
+  if (effort === "high") return 4096;
+  if (effort === "medium") return 1024;
+  if (effort === "low") return 256;
+  return undefined;
+}
+
 function createOpenAiCompatibleAdapter(params: {
   id: string;
   label: string;
@@ -441,6 +740,7 @@ function createOpenAiCompatibleAdapter(params: {
 }): CompareProviderAdapter {
   const endpoint = `${trimTrailingSlashes(params.baseUrl)}/chat/completions`;
   const unsupportedEffortModels = new Set<string>();
+  const unsupportedStreamOptionsModels = new Set<string>();
   const maxCompletionTokensModels = new Set<string>();
   const legacyMaxTokensModels = new Set<string>();
   return {
@@ -457,78 +757,45 @@ function createOpenAiCompatibleAdapter(params: {
       const started = Date.now();
       const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
       const mappedEffort = mapThreeLevelEffort(input.effort);
+      const wantStream = Boolean(input.onDelta) && (input.timeoutMs ?? 0) > 90_000;
       const headers: Record<string, string> = {};
       if (params.apiKey) {
         headers.authorization = `Bearer ${params.apiKey}`;
       }
       const messages = extractChatMessages(input.messages, input.systemInstruction);
-      const postChat = (includeEffort: boolean, tokenLimitField: OpenAiTokenLimitField) =>
-        postJsonApi<{
-          model?: string;
-          choices?: Array<{ message?: { content?: string } }>;
-          usage?: {
-            prompt_tokens?: number;
-            completion_tokens?: number;
-            total_tokens?: number;
-            prompt_tokens_details?: { cached_tokens?: number };
-          };
-        }>({
-          fetchImpl: params.fetchImpl,
-          url: endpoint,
-          headers,
-          body: {
-            model,
-            messages,
-            ...(input.maxTokens ? { [tokenLimitField]: input.maxTokens } : {}),
-            ...(includeEffort && mappedEffort ? { reasoning_effort: mappedEffort } : {}),
-          },
-          signal: input.signal,
-          timeoutMs: input.timeoutMs,
-          errorPrefix: params.label,
-          secrets: params.secrets,
-        });
-      const send = async (includeEffort: boolean) => {
-        const field = resolveOpenAiTokenLimitField(
-          model,
-          maxCompletionTokensModels,
-          legacyMaxTokensModels,
-        );
-        try {
-          return await postChat(includeEffort, field);
-        } catch (err) {
-          if (input.maxTokens && err instanceof HttpApiError) {
-            const altField = getAlternateOpenAiTokenLimitField(
-              field,
-              err.status,
-              err.safeDetail,
-            );
-            if (altField) {
-              const res = await postChat(includeEffort, altField);
-              if (altField === "max_completion_tokens") {
-                maxCompletionTokensModels.add(model);
-                legacyMaxTokensModels.delete(model);
-              } else {
-                legacyMaxTokensModels.add(model);
-                maxCompletionTokensModels.delete(model);
-              }
-              return res;
-            }
-          }
-          throw err;
-        }
+      const reqCtx: OpenAiRequestContext = {
+        fetchImpl: params.fetchImpl,
+        endpoint,
+        headers,
+        label: params.label,
+        secrets: params.secrets,
+        model,
+        messages,
+        mappedEffort,
+        maxTokens: input.maxTokens,
+        signal: input.signal,
+        timeoutMs: input.timeoutMs,
+        onDelta: input.onDelta,
+        wantStream,
+        unsupportedStreamOptionsModels,
+        maxCompletionTokensModels,
+        legacyMaxTokensModels,
       };
-      const data = await runWithEffortFallback({
+      const { value: data, effortApplied } = await runWithEffortFallback({
         model,
         unsupportedModels: unsupportedEffortModels,
         hasEffort: mappedEffort !== undefined,
-        runWithEffort: () => send(true),
-        runWithoutEffort: () => send(false),
+        runWithEffort: () => sendOpenAiWithTokenLimitFallback(reqCtx, true),
+        runWithoutEffort: () => sendOpenAiWithTokenLimitFallback(reqCtx, false),
       });
-      const text = data.choices?.[0]?.message?.content ?? "";
-      if (text) input.onDelta?.(text);
+      const text = data.text;
+      if (!data.streamed && text) input.onDelta?.(text);
       return {
         text,
         modelLabel: data.model ?? model,
+        responseModel: data.model ?? null,
+        effortRequested: input.effort ?? null,
+        effortApplied,
         durationMs: Date.now() - started,
         providerUsage: normalizeUsage({
           inputTokens: data.usage?.prompt_tokens,
@@ -561,8 +828,7 @@ function createAnthropicAdapter(params: {
       const started = Date.now();
       const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
       const mappedEffort = mapThreeLevelEffort(input.effort);
-      const thinkingBudget =
-        mappedEffort === "high" ? 4096 : mappedEffort === "medium" ? 1024 : undefined;
+      const thinkingBudget = resolveAnthropicThinkingBudget(mappedEffort);
       const { systemText, conversation } = splitSystemAndConversationMessages(
         input.messages,
         input.systemInstruction,
@@ -573,9 +839,7 @@ function createAnthropicAdapter(params: {
       }));
       const send = (includeThinking: boolean) => {
         const useThinking = includeThinking && thinkingBudget !== undefined;
-        const maxTokens = useThinking
-          ? Math.max(input.maxTokens ?? (thinkingBudget === 4096 ? 6144 : 2048), thinkingBudget === 4096 ? 6144 : 2048)
-          : (input.maxTokens ?? 1024);
+        const maxTokens = resolveAnthropicMaxTokens(useThinking, thinkingBudget, input.maxTokens);
         return postJsonApi<{
           model?: string;
           content?: Array<{ type?: string; text?: string }>;
@@ -600,7 +864,7 @@ function createAnthropicAdapter(params: {
           secrets: params.secrets,
         });
       };
-      const data = await runWithEffortFallback({
+      const { value: data, effortApplied } = await runWithEffortFallback({
         model,
         unsupportedModels: unsupportedEffortModels,
         hasEffort: thinkingBudget !== undefined,
@@ -619,6 +883,9 @@ function createAnthropicAdapter(params: {
       return {
         text,
         modelLabel: data.model ?? model,
+        responseModel: data.model ?? null,
+        effortRequested: input.effort ?? null,
+        effortApplied,
         durationMs: Date.now() - started,
         providerUsage: normalizeUsage({
           inputTokens: data.usage?.input_tokens,
@@ -651,14 +918,7 @@ function createGeminiAdapter(params: {
       const started = Date.now();
       const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
       const mappedEffort = mapThreeLevelEffort(input.effort);
-      const thinkingBudget =
-        mappedEffort === "high"
-          ? 4096
-          : mappedEffort === "medium"
-            ? 1024
-            : mappedEffort === "low"
-              ? 256
-              : undefined;
+      const thinkingBudget = resolveGeminiThinkingBudget(mappedEffort);
       const requestedMaxTokens =
         typeof input.maxTokens === "number" && input.maxTokens > 0 ? input.maxTokens : undefined;
       const effectiveThinkingBudget =
@@ -717,7 +977,7 @@ function createGeminiAdapter(params: {
           secrets: params.secrets,
         });
       };
-      const data = await runWithEffortFallback({
+      const { value: data, effortApplied } = await runWithEffortFallback({
         model,
         unsupportedModels: unsupportedEffortModels,
         hasEffort: effectiveThinkingBudget !== undefined,
@@ -732,6 +992,9 @@ function createGeminiAdapter(params: {
       return {
         text,
         modelLabel: model,
+        responseModel: model,
+        effortRequested: input.effort ?? null,
+        effortApplied,
         durationMs: Date.now() - started,
         providerUsage: normalizeUsage({
           inputTokens: data.usageMetadata?.promptTokenCount,

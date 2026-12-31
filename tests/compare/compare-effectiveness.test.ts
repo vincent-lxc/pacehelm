@@ -201,7 +201,7 @@ describe("DualCompareRunner zero-config effectiveness & dual-axis routing", () =
       expect(a1Snap.readOnly).toBe(true);
       expect(a1Snap.effort).not.toBeNull();
       expect(calls).toHaveLength(1);
-      expect(calls[0].systemInstruction).toContain("no existing project files");
+      expect(calls[0].systemInstruction).toContain("no workspace, files, or tools are attached");
       expect(calls[0].systemInstruction).not.toContain(os.tmpdir());
       expect(a1Snap.summaryNote).not.toContain(os.tmpdir());
 
@@ -320,9 +320,10 @@ describe("DualCompareRunner zero-config effectiveness & dual-axis routing", () =
     }
   });
 
-  it("uses HTTP fast judge without leaking deltas/secrets, cools down after failure, and applies KV-cache-safe dual-axis routing", async () => {
+  it("gates HTTP fast judge by certainty, avoids leaking deltas/secrets, cools down after 3 failures, and applies KV-cache-safe dual-axis routing", async () => {
     const secret = "sk-judge-secret-1234567890";
     const calls: CapturedTurnCall[] = [];
+    const seenJudgePrompts: string[] = [];
     let judgeMode: "valid" | "fail" = "valid";
 
     const httpPoolProvider: CompareProviderAdapter = {
@@ -346,26 +347,21 @@ describe("DualCompareRunner zero-config effectiveness & dual-axis routing", () =
           hasOnDelta: Boolean(input.onDelta),
         });
         if (input.threadId.endsWith("-judge")) {
-          if (judgeMode === "fail") {
-            throw new Error(`judge boom ${secret}`);
-          }
           const promptText = input.messages[0]?.content ?? "";
+          seenJudgePrompts.push(promptText);
           if (promptText.includes("secret-check")) {
             expect(promptText).not.toContain(secret);
           }
+          if (judgeMode === "fail") {
+            throw new Error(`judge boom ${secret}`);
+          }
           return {
             text: JSON.stringify({
-              intentClarity: "clear_small",
-              clarityP: 0.92,
-              topicShiftP: promptText.includes("PostgreSQL") ? 0.9 : 0.05,
-              planConfirmedP: 0,
-              needsIsolatedExecP: 0.02,
+              intentClarity: "clear_actionable",
+              clarityP: 0.9,
+              topicShiftP: promptText.includes("PostgreSQL") ? 0.9 : 0.1,
               taskDifficulty: promptText.includes("PostgreSQL") ? "standard" : "trivial",
               taskDifficultyP: 0.9,
-              executionKind: "interactive_or_coordination",
-              executionKindP: 0.85,
-              verificationTier: "none",
-              verificationTierP: 0.95,
             }),
             modelLabel: input.model ?? "gpt-5-mini",
             durationMs: 3,
@@ -377,6 +373,9 @@ describe("DualCompareRunner zero-config effectiveness & dual-axis routing", () =
         return {
           text: reply,
           modelLabel: input.model ?? "gpt-5",
+          responseModel: input.model ?? "gpt-5",
+          effortRequested: input.effort ?? null,
+          effortApplied: Boolean(input.effort),
           durationMs: 10,
           providerUsage: {
             inputTokens: 12,
@@ -388,16 +387,26 @@ describe("DualCompareRunner zero-config effectiveness & dual-axis routing", () =
       },
     };
 
+    const findTelemetry = (events: readonly AgUiEvent[]) => {
+      const ev = events.find(
+        (e) => e.type === "CUSTOM" && e.name === "pacehelm.compare.telemetry",
+      );
+      if (!ev || ev.type !== "CUSTOM") {
+        throw new Error("Missing pacehelm.compare.telemetry event");
+      }
+      return ev.value as Record<string, unknown>;
+    };
+
     const runner = new DualCompareRunner({ httpJudgeTimeoutMs: 500 });
     try {
-      // Turn 0 (trivial): fast judge uses gpt-5-mini without onDelta; main turn routes cleanly to gpt-5-mini + low effort.
+      // Turn 0 (high-certainty trivial greeting): skips HTTP judge completely (0 extra calls) and routes cleanly to gpt-5-mini + low.
       const t1: AgUiEvent[] = [];
       await runner.runLane({
         lane: "pacehelm",
         input: {
           threadId: "http-t1",
           runId: "r1",
-          messages: [{ role: "user", content: `hi secret-check ${secret}` }],
+          messages: [{ role: "user", content: "What is the capital of France?" }],
           forwardedProps: { model: "gpt-5" },
         },
         provider: httpPoolProvider,
@@ -405,34 +414,42 @@ describe("DualCompareRunner zero-config effectiveness & dual-axis routing", () =
         onEvent: (ev) => t1.push(ev),
         secrets: [secret],
       });
-      expect(calls[0].threadId).toBe("http-t1-judge");
+      expect(calls).toHaveLength(1);
+      expect(calls[0].threadId).toBe("http-t1");
       expect(calls[0].model).toBe("gpt-5-mini");
       expect(calls[0].effort).toBe("low");
-      expect(calls[0].hasOnDelta).toBe(false);
-      expect(calls[1].model).toBe("gpt-5-mini");
-      expect(calls[1].effort).toBe("low");
       expect(findSnapshot(t1).tier).toBe("fast");
       expect(findSnapshot(t1).effort).toBe("low");
+      expect(findTelemetry(t1)).toMatchObject({
+        judgeSkipReason: "high_certainty",
+        llmUsed: false,
+        certainty: "high",
+        effortRequested: "low",
+        effortApplied: true,
+        responseModel: "gpt-5-mini",
+      });
 
-      // Turn 1 (follow-up intra-thread): preserves activePacehelmModel (gpt-5-mini) for KV-cache.
+      // Turn 1 (high-certainty follow-up): skips HTTP judge and preserves activePacehelmModel (gpt-5-mini) for KV-cache.
       const beforeT2 = calls.length;
+      const t2: AgUiEvent[] = [];
       await runner.runLane({
         lane: "pacehelm",
         input: {
           threadId: "http-t1",
           runId: "r2",
-          messages: [{ role: "user", content: "thanks, tell me one more tiny fact" }],
+          messages: [{ role: "user", content: "Why is it famous for art?" }],
           forwardedProps: { model: "gpt-5" },
         },
         provider: httpPoolProvider,
         signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
+        onEvent: (ev) => t2.push(ev),
         secrets: [secret],
       });
-      expect(calls[beforeT2 + 1].model).toBe("gpt-5-mini");
+      expect(calls.length - beforeT2).toBe(1);
+      expect(calls[beforeT2].model).toBe("gpt-5-mini");
+      expect(findTelemetry(t2).judgeSkipReason).toBe("high_certainty");
 
-      // Turn 2 (topic shift -> auto_fresh): judge failure triggers deterministic fallback + cooldown.
-      judgeMode = "fail";
+      // Turn 2 (medium-certainty analytical topic shift -> auto_fresh): invokes compact HTTP judge without onDelta/secrets.
       const beforeT3 = calls.length;
       const t3: AgUiEvent[] = [];
       await runner.runLane({
@@ -443,7 +460,7 @@ describe("DualCompareRunner zero-config effectiveness & dual-axis routing", () =
           messages: [
             {
               role: "user",
-              content: "Explain how PostgreSQL MVCC vacuum prevents transaction ID wraparound.",
+              content: `Clean up a PostgreSQL MVCC vacuum maintenance checklist. secret-check ${secret}`,
             },
           ],
           forwardedProps: { model: "gpt-5" },
@@ -453,28 +470,72 @@ describe("DualCompareRunner zero-config effectiveness & dual-axis routing", () =
         onEvent: (ev) => t3.push(ev),
         secrets: [secret],
       });
+      expect(calls.length - beforeT3).toBe(2);
+      expect(calls[beforeT3].threadId).toBe("http-t1-judge");
+      expect(calls[beforeT3].model).toBe("gpt-5-mini");
+      expect(calls[beforeT3].effort).toBe("low");
+      expect(calls[beforeT3].maxTokens).toBeLessThanOrEqual(1024);
+      expect(calls[beforeT3].hasOnDelta).toBe(false);
+      expect(seenJudgePrompts.at(-1)).not.toContain(secret);
       expect(findSnapshot(t3).action).toBe("auto_fresh");
       expect(findSnapshot(t3).freshStarted).toBe(true);
-      expect(calls[beforeT3].threadId).toBe("http-t1-judge");
       expect(calls[beforeT3 + 1].model).toBe("gpt-4.1");
+      expect(findTelemetry(t3)).toMatchObject({
+        llmUsed: true,
+        judgeSkipReason: null,
+        certainty: "medium",
+        responseModel: "gpt-4.1",
+      });
 
-      // Turn 3: cooldown skips HTTP judge completely (only 1 runTurn call).
-      const beforeT4 = calls.length;
+      // Turns 3-5: 3 consecutive judge failures trigger cooldown while falling back deterministically.
+      judgeMode = "fail";
+      const failPrompts = [
+        "Clean up a SQLite WAL checkpointing maintenance checklist.",
+        "Organize a Raft log compaction snapshot maintenance checklist.",
+        "Streamline a Kafka consumer group rebalance maintenance checklist.",
+      ];
+      let lastFailTelemetry: Record<string, unknown> = {};
+      for (let i = 0; i < failPrompts.length; i += 1) {
+        const before = calls.length;
+        const evs: AgUiEvent[] = [];
+        await runner.runLane({
+          lane: "pacehelm",
+          input: {
+            threadId: "http-t1",
+            runId: `fail-${i}`,
+            messages: [{ role: "user", content: failPrompts[i] }],
+            forwardedProps: { model: "gpt-5" },
+          },
+          provider: httpPoolProvider,
+          signal: AbortSignal.timeout(5_000),
+          onEvent: (ev) => evs.push(ev),
+          secrets: [secret],
+        });
+        expect(calls.length - before).toBe(2);
+        expect(calls[before].threadId).toBe("http-t1-judge");
+        lastFailTelemetry = findTelemetry(evs);
+      }
+      expect(lastFailTelemetry.judgeSkipReason).toBe("judge_failed_cooldown");
+
+      // Turn 6: 3-strike cooldown skips HTTP judge completely (only 1 runTurn call).
+      const beforeCooldown = calls.length;
+      const tCooldown: AgUiEvent[] = [];
       await runner.runLane({
         lane: "pacehelm",
         input: {
           threadId: "http-t1",
-          runId: "r4",
+          runId: "r-cooldown",
           messages: [{ role: "user", content: "Please elaborate on autovacuum freeze limits." }],
           forwardedProps: { model: "gpt-5" },
         },
         provider: httpPoolProvider,
         signal: AbortSignal.timeout(5_000),
-        onEvent: () => {},
+        onEvent: (ev) => tCooldown.push(ev),
         secrets: [secret],
       });
-      expect(calls.length - beforeT4).toBe(1);
-      expect(calls[beforeT4].threadId).toBe("http-t1");
+      expect(calls.length - beforeCooldown).toBe(1);
+      expect(calls[beforeCooldown].threadId).toBe("http-t1");
+      expect(findTelemetry(tCooldown).judgeSkipReason).toBe("cooldown");
     } finally {
       runner.dispose();
     }
