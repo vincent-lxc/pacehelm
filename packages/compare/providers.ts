@@ -687,8 +687,58 @@ function normalizeOpenAiLikeUsage(raw: Record<string, unknown>, isDeepSeek: bool
   if (invalid) return buildAnomalyUsage(invalid, legacy);
 
   return isDeepSeek
-    ? finalizeDeepSeekUsage(promptP, compP, totalP, detailsCachedP, reasoningP, hitP, missP, legacy)
-    : finalizeOpenAiUsage(promptP, compP, totalP, detailsCachedP, reasoningP, writeInfo.parsed, legacy);
+    ? finalizeDeepSeekUsage({
+        promptP,
+        compP,
+        totalP,
+        detailsCachedP,
+        reasoningP,
+        hitP,
+        missP,
+        legacy,
+      })
+    : finalizeOpenAiUsage({
+        promptP,
+        compP,
+        totalP,
+        cachedP: detailsCachedP,
+        reasoningP,
+        writeP: writeInfo.parsed,
+        legacy,
+      });
+}
+
+function buildCanonicalUsage(params: {
+  legacy: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+  usageSemantics: "inclusive_prompt_tokens" | "exclusive_input_tokens";
+  totalInput?: number;
+  uncached?: number;
+  cached?: number;
+  cacheWrite?: number;
+  cacheWriteBreakdown?: CacheWriteBreakdown;
+  toolUse?: number;
+  reasoning?: number;
+  canonicalOutput?: number;
+  canonicalTotal?: number;
+}): CompareProviderUsage {
+  const { totalInput, cached } = params;
+  const cacheHitRate =
+    totalInput !== undefined && cached !== undefined && totalInput > 0 ? cached / totalInput : undefined;
+  return {
+    ...params.legacy,
+    ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
+    ...(totalInput !== undefined ? { totalInputTokens: totalInput } : {}),
+    ...(params.uncached !== undefined ? { uncachedInputTokens: params.uncached } : {}),
+    ...(params.cacheWrite !== undefined ? { cacheWriteInputTokens: params.cacheWrite } : {}),
+    ...(params.cacheWriteBreakdown ? { cacheWriteBreakdown: params.cacheWriteBreakdown } : {}),
+    ...(params.toolUse !== undefined ? { toolUsePromptTokens: params.toolUse } : {}),
+    ...(params.reasoning !== undefined ? { reasoningOutputTokens: params.reasoning } : {}),
+    ...(params.canonicalOutput !== undefined ? { canonicalOutputTokens: params.canonicalOutput } : {}),
+    ...(params.canonicalTotal !== undefined ? { canonicalTotalTokens: params.canonicalTotal } : {}),
+    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+    usageSemantics: params.usageSemantics,
+    sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
+  };
 }
 
 function resolveReasoningAndTotal(params: {
@@ -714,114 +764,134 @@ function resolveReasoningAndTotal(params: {
   return { canonicalTotal };
 }
 
-function finalizeOpenAiUsage(
-  promptP: ParsedSafeInt,
-  compP: ParsedSafeInt,
-  totalP: ParsedSafeInt,
-  cachedP: ParsedSafeInt,
-  reasoningP: ParsedSafeInt,
-  writeP: ParsedSafeInt,
+function resolveOpenAiUncached(
+  iVal: number | undefined,
+  rVal: number | undefined,
+  wVal: number | undefined,
   legacy: { inputTokens?: number; outputTokens?: number; totalTokens?: number },
-): CompareProviderUsage {
-  const iVal = extractValidLegacyValue(promptP);
-  const rVal = extractValidLegacyValue(cachedP);
-  const wVal = extractValidLegacyValue(writeP);
-  const oVal = extractValidLegacyValue(compP);
-  const totalVal = extractValidLegacyValue(totalP);
-  const reasonVal = extractValidLegacyValue(reasoningP);
-
-  let uncached: number | undefined;
-  if (iVal !== undefined && (rVal !== undefined || wVal !== undefined)) {
-    const cacheSum = safeAddInts([rVal ?? 0, wVal ?? 0]);
-    if (cacheSum === null || cacheSum > iVal) {
-      return buildAnomalyUsage("cached_exceeds_prompt_tokens", legacy);
-    }
-    if (rVal !== undefined) {
-      uncached = iVal - cacheSum;
-      if (safeAddInts([uncached, rVal, wVal ?? 0]) !== iVal) {
-        return buildAnomalyUsage("prompt_split_mismatch", legacy);
-      }
-    }
+): { uncached?: number; anomaly?: CompareProviderUsage } {
+  if (iVal === undefined || (rVal === undefined && wVal === undefined)) {
+    return {};
   }
-  const check = resolveReasoningAndTotal({
-    totalInput: iVal,
-    comp: oVal,
-    total: totalVal,
-    reasoning: reasonVal,
-    legacy,
-  });
-  if (check.anomaly) return check.anomaly;
-  const cacheHitRate = iVal !== undefined && rVal !== undefined && iVal > 0 ? rVal / iVal : undefined;
-  return {
-    ...legacy,
-    ...(rVal !== undefined ? { cachedInputTokens: rVal } : {}),
-    ...(iVal !== undefined ? { totalInputTokens: iVal } : {}),
-    ...(uncached !== undefined ? { uncachedInputTokens: uncached } : {}),
-    ...(wVal !== undefined ? { cacheWriteInputTokens: wVal } : {}),
-    ...(reasonVal !== undefined ? { reasoningOutputTokens: reasonVal } : {}),
-    ...(oVal !== undefined ? { canonicalOutputTokens: oVal } : {}),
-    ...(check.canonicalTotal !== undefined ? { canonicalTotalTokens: check.canonicalTotal } : {}),
-    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
-    usageSemantics: "inclusive_prompt_tokens",
-    sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
-  };
+  const cacheSum = safeAddInts([rVal ?? 0, wVal ?? 0]);
+  if (cacheSum === null || cacheSum > iVal) {
+    return { anomaly: buildAnomalyUsage("cached_exceeds_prompt_tokens", legacy) };
+  }
+  if (rVal === undefined) return {};
+  const uncached = iVal - cacheSum;
+  if (safeAddInts([uncached, rVal, wVal ?? 0]) !== iVal) {
+    return { anomaly: buildAnomalyUsage("prompt_split_mismatch", legacy) };
+  }
+  return { uncached };
 }
 
-function finalizeDeepSeekUsage(
-  promptP: ParsedSafeInt,
-  compP: ParsedSafeInt,
-  totalP: ParsedSafeInt,
-  detailsCachedP: ParsedSafeInt,
-  reasoningP: ParsedSafeInt,
-  hitP: ParsedSafeInt,
-  missP: ParsedSafeInt,
-  legacy: { inputTokens?: number; outputTokens?: number; totalTokens?: number },
-): CompareProviderUsage {
-  const promptVal = extractValidLegacyValue(promptP);
-  const oVal = extractValidLegacyValue(compP);
-  const totalVal = extractValidLegacyValue(totalP);
-  const detailCached = extractValidLegacyValue(detailsCachedP);
-  const reasonVal = extractValidLegacyValue(reasoningP);
-  const hitVal = extractValidLegacyValue(hitP);
-  const missVal = extractValidLegacyValue(missP);
+function finalizeOpenAiUsage(params: {
+  promptP: ParsedSafeInt;
+  compP: ParsedSafeInt;
+  totalP: ParsedSafeInt;
+  cachedP: ParsedSafeInt;
+  reasoningP: ParsedSafeInt;
+  writeP: ParsedSafeInt;
+  legacy: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+}): CompareProviderUsage {
+  const iVal = extractValidLegacyValue(params.promptP);
+  const rVal = extractValidLegacyValue(params.cachedP);
+  const wVal = extractValidLegacyValue(params.writeP);
+  const oVal = extractValidLegacyValue(params.compP);
+  const totalVal = extractValidLegacyValue(params.totalP);
+  const reasonVal = extractValidLegacyValue(params.reasoningP);
 
-  if (hitVal !== undefined && detailCached !== undefined && hitVal !== detailCached) {
-    return buildAnomalyUsage("conflicting_cached_tokens", legacy);
-  }
-  const rVal = hitVal ?? detailCached;
-  let iVal = promptVal;
-  if (hitVal !== undefined && missVal !== undefined) {
-    const sum = safeAddInts([hitVal, missVal]);
-    if (sum === null) return buildAnomalyUsage("deepseek_prompt_overflow", legacy);
-    if (promptVal !== undefined && sum !== promptVal) {
-      return buildAnomalyUsage("deepseek_prompt_sum_mismatch", legacy);
-    }
-    iVal = promptVal ?? sum;
-  } else if (iVal !== undefined && rVal !== undefined && rVal > iVal) {
-    return buildAnomalyUsage("cached_exceeds_prompt_tokens", legacy);
-  }
-  const uncached = missVal ?? (iVal !== undefined && rVal !== undefined ? iVal - rVal : undefined);
+  const split = resolveOpenAiUncached(iVal, rVal, wVal, params.legacy);
+  if (split.anomaly) return split.anomaly;
   const check = resolveReasoningAndTotal({
     totalInput: iVal,
     comp: oVal,
     total: totalVal,
     reasoning: reasonVal,
-    legacy,
+    legacy: params.legacy,
   });
   if (check.anomaly) return check.anomaly;
-  const cacheHitRate = iVal !== undefined && rVal !== undefined && iVal > 0 ? rVal / iVal : undefined;
-  return {
-    ...legacy,
-    ...(rVal !== undefined ? { cachedInputTokens: rVal } : {}),
-    ...(iVal !== undefined ? { totalInputTokens: iVal } : {}),
-    ...(uncached !== undefined ? { uncachedInputTokens: uncached } : {}),
-    ...(reasonVal !== undefined ? { reasoningOutputTokens: reasonVal } : {}),
-    ...(oVal !== undefined ? { canonicalOutputTokens: oVal } : {}),
-    ...(check.canonicalTotal !== undefined ? { canonicalTotalTokens: check.canonicalTotal } : {}),
-    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+  return buildCanonicalUsage({
+    legacy: params.legacy,
     usageSemantics: "inclusive_prompt_tokens",
-    sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
-  };
+    totalInput: iVal,
+    uncached: split.uncached,
+    cached: rVal,
+    cacheWrite: wVal,
+    reasoning: reasonVal,
+    canonicalOutput: oVal,
+    canonicalTotal: check.canonicalTotal,
+  });
+}
+
+function resolveDeepSeekInputTotals(params: {
+  promptVal: number | undefined;
+  hitVal: number | undefined;
+  missVal: number | undefined;
+  rVal: number | undefined;
+  legacy: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+}): { totalInput?: number; uncached?: number; anomaly?: CompareProviderUsage } {
+  const { promptVal, hitVal, missVal, rVal, legacy } = params;
+  let totalInput = promptVal;
+  if (hitVal !== undefined && missVal !== undefined) {
+    const sum = safeAddInts([hitVal, missVal]);
+    if (sum === null) return { anomaly: buildAnomalyUsage("deepseek_prompt_overflow", legacy) };
+    if (promptVal !== undefined && sum !== promptVal) {
+      return { anomaly: buildAnomalyUsage("deepseek_prompt_sum_mismatch", legacy) };
+    }
+    totalInput = promptVal ?? sum;
+  } else if (totalInput !== undefined && rVal !== undefined && rVal > totalInput) {
+    return { anomaly: buildAnomalyUsage("cached_exceeds_prompt_tokens", legacy) };
+  }
+  const uncached =
+    missVal ?? (totalInput !== undefined && rVal !== undefined ? totalInput - rVal : undefined);
+  return { totalInput, uncached };
+}
+
+function finalizeDeepSeekUsage(params: {
+  promptP: ParsedSafeInt;
+  compP: ParsedSafeInt;
+  totalP: ParsedSafeInt;
+  detailsCachedP: ParsedSafeInt;
+  reasoningP: ParsedSafeInt;
+  hitP: ParsedSafeInt;
+  missP: ParsedSafeInt;
+  legacy: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+}): CompareProviderUsage {
+  const detailCached = extractValidLegacyValue(params.detailsCachedP);
+  const hitVal = extractValidLegacyValue(params.hitP);
+  if (hitVal !== undefined && detailCached !== undefined && hitVal !== detailCached) {
+    return buildAnomalyUsage("conflicting_cached_tokens", params.legacy);
+  }
+  const rVal = hitVal ?? detailCached;
+  const inputTotals = resolveDeepSeekInputTotals({
+    promptVal: extractValidLegacyValue(params.promptP),
+    hitVal,
+    missVal: extractValidLegacyValue(params.missP),
+    rVal,
+    legacy: params.legacy,
+  });
+  if (inputTotals.anomaly) return inputTotals.anomaly;
+  const oVal = extractValidLegacyValue(params.compP);
+  const reasonVal = extractValidLegacyValue(params.reasoningP);
+  const check = resolveReasoningAndTotal({
+    totalInput: inputTotals.totalInput,
+    comp: oVal,
+    total: extractValidLegacyValue(params.totalP),
+    reasoning: reasonVal,
+    legacy: params.legacy,
+  });
+  if (check.anomaly) return check.anomaly;
+  return buildCanonicalUsage({
+    legacy: params.legacy,
+    usageSemantics: "inclusive_prompt_tokens",
+    totalInput: inputTotals.totalInput,
+    uncached: inputTotals.uncached,
+    cached: rVal,
+    reasoning: reasonVal,
+    canonicalOutput: oVal,
+    canonicalTotal: check.canonicalTotal,
+  });
 }
 
 function parseAnthropicCacheBreakdown(
@@ -848,6 +918,24 @@ function parseAnthropicCacheBreakdown(
   };
 }
 
+function resolveAnthropicTotals(
+  uVal: number | undefined,
+  rVal: number | undefined,
+  wVal: number | undefined,
+  oVal: number | undefined,
+  legacy: { inputTokens?: number; outputTokens?: number; totalTokens?: number },
+): { totalInput?: number; canonicalTotal?: number; anomaly?: CompareProviderUsage } {
+  if (uVal === undefined || rVal === undefined || wVal === undefined) return {};
+  const totalInput = safeAddInts([uVal, rVal, wVal]);
+  if (totalInput === null) return { anomaly: buildAnomalyUsage("anthropic_input_overflow", legacy) };
+  if (oVal === undefined) return { totalInput };
+  const canonicalTotal = safeAddInts([totalInput, oVal]);
+  if (canonicalTotal === null) {
+    return { anomaly: buildAnomalyUsage("anthropic_canonical_total_overflow", legacy) };
+  }
+  return { totalInput, canonicalTotal };
+}
+
 function normalizeAnthropicUsage(raw: Record<string, unknown>): CompareProviderUsage | null {
   const inputP = parseNonNegativeSafeInt(raw.input_tokens, "input_tokens");
   const outputP = parseNonNegativeSafeInt(raw.output_tokens, "output_tokens");
@@ -862,7 +950,7 @@ function normalizeAnthropicUsage(raw: Record<string, unknown>): CompareProviderU
   const legacy = {
     inputTokens: uVal,
     outputTokens: oVal,
-    totalTokens: legacyTotal !== null ? legacyTotal : undefined,
+    totalTokens: legacyTotal === null ? undefined : legacyTotal,
   };
   const invalid = collectInvalidReason(allFields);
   if (invalid) return buildAnomalyUsage(invalid, legacy);
@@ -872,28 +960,47 @@ function normalizeAnthropicUsage(raw: Record<string, unknown>): CompareProviderU
   const wVal = extractValidLegacyValue(writeP);
   const ttl = parseAnthropicCacheBreakdown(raw.cache_creation, wVal);
   if (ttl.anomaly) return buildAnomalyUsage(ttl.anomaly, legacy);
+  const totals = resolveAnthropicTotals(uVal, rVal, wVal, oVal, legacy);
+  if (totals.anomaly) return totals.anomaly;
 
-  const hasAllInputParts = uVal !== undefined && rVal !== undefined && wVal !== undefined;
-  const totalInput = hasAllInputParts ? safeAddInts([uVal, rVal, wVal]) : undefined;
-  if (totalInput === null) return buildAnomalyUsage("anthropic_input_overflow", legacy);
-  const canonicalTotal =
-    totalInput !== undefined && oVal !== undefined ? safeAddInts([totalInput, oVal]) : undefined;
-  if (canonicalTotal === null) return buildAnomalyUsage("anthropic_canonical_total_overflow", legacy);
-  const cacheHitRate = totalInput !== undefined && rVal !== undefined && totalInput > 0 ? rVal / totalInput : undefined;
-
-  return {
-    ...legacy,
-    ...(rVal !== undefined ? { cachedInputTokens: rVal } : {}),
-    ...(totalInput !== undefined ? { totalInputTokens: totalInput } : {}),
-    ...(uVal !== undefined ? { uncachedInputTokens: uVal } : {}),
-    ...(wVal !== undefined ? { cacheWriteInputTokens: wVal } : {}),
-    ...(ttl.breakdown ? { cacheWriteBreakdown: ttl.breakdown } : {}),
-    ...(oVal !== undefined ? { canonicalOutputTokens: oVal } : {}),
-    ...(canonicalTotal !== undefined ? { canonicalTotalTokens: canonicalTotal } : {}),
-    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+  return buildCanonicalUsage({
+    legacy,
     usageSemantics: "exclusive_input_tokens",
-    sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
-  };
+    totalInput: totals.totalInput,
+    uncached: uVal,
+    cached: rVal,
+    cacheWrite: wVal,
+    cacheWriteBreakdown: ttl.breakdown,
+    canonicalOutput: oVal,
+    canonicalTotal: totals.canonicalTotal,
+  });
+}
+
+function resolveGeminiTotals(params: {
+  iVal: number | undefined;
+  cVal: number | undefined;
+  rVal: number | undefined;
+  tVal: number | undefined;
+  toolVal: number | undefined;
+  totalVal: number | undefined;
+  legacy: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+}): { uncached?: number; canonicalOutput?: number; canonicalTotal?: number; anomaly?: CompareProviderUsage } {
+  const { iVal, cVal, rVal, tVal, toolVal, totalVal, legacy } = params;
+  if (iVal !== undefined && rVal !== undefined && rVal > iVal) {
+    return { anomaly: buildAnomalyUsage("cached_exceeds_prompt_tokens", legacy) };
+  }
+  const uncached = iVal !== undefined && rVal !== undefined ? iVal - rVal : undefined;
+  const canonicalOutput = cVal !== undefined ? safeAddInts([cVal, tVal ?? 0]) : undefined;
+  if (canonicalOutput === null) return { anomaly: buildAnomalyUsage("gemini_output_overflow", legacy) };
+  const canonicalTotal =
+    iVal !== undefined && canonicalOutput !== undefined
+      ? safeAddInts([iVal, toolVal ?? 0, canonicalOutput])
+      : undefined;
+  if (canonicalTotal === null) return { anomaly: buildAnomalyUsage("gemini_total_overflow", legacy) };
+  if (totalVal !== undefined && canonicalTotal !== undefined && totalVal !== canonicalTotal) {
+    return { anomaly: buildAnomalyUsage("total_tokens_mismatch", legacy) };
+  }
+  return { uncached, canonicalOutput, canonicalTotal };
 }
 
 function normalizeGeminiUsage(raw: Record<string, unknown>): CompareProviderUsage | null {
@@ -914,39 +1021,31 @@ function normalizeGeminiUsage(raw: Record<string, unknown>): CompareProviderUsag
   const invalid = collectInvalidReason(allFields);
   if (invalid) return buildAnomalyUsage(invalid, legacy);
 
-  const iVal = legacy.inputTokens;
-  const cVal = legacy.outputTokens;
-  const totalVal = legacy.totalTokens;
   const rVal = extractValidLegacyValue(cachedP);
   const tVal = extractValidLegacyValue(thoughtsP);
   const toolVal = extractValidLegacyValue(toolUseP);
+  const totals = resolveGeminiTotals({
+    iVal: legacy.inputTokens,
+    cVal: legacy.outputTokens,
+    rVal,
+    tVal,
+    toolVal,
+    totalVal: legacy.totalTokens,
+    legacy,
+  });
+  if (totals.anomaly) return totals.anomaly;
 
-  if (iVal !== undefined && rVal !== undefined && rVal > iVal) {
-    return buildAnomalyUsage("cached_exceeds_prompt_tokens", legacy);
-  }
-  const uncached = iVal !== undefined && rVal !== undefined ? iVal - rVal : undefined;
-  const canonicalOutput = cVal !== undefined ? safeAddInts([cVal, tVal ?? 0]) : undefined;
-  if (canonicalOutput === null) return buildAnomalyUsage("gemini_output_overflow", legacy);
-  const canonicalTotal =
-    iVal !== undefined && canonicalOutput !== undefined ? safeAddInts([iVal, toolVal ?? 0, canonicalOutput]) : undefined;
-  if (canonicalTotal === null) return buildAnomalyUsage("gemini_total_overflow", legacy);
-  if (totalVal !== undefined && canonicalTotal !== undefined && totalVal !== canonicalTotal) {
-    return buildAnomalyUsage("total_tokens_mismatch", legacy);
-  }
-  const cacheHitRate = iVal !== undefined && rVal !== undefined && iVal > 0 ? rVal / iVal : undefined;
-  return {
-    ...legacy,
-    ...(rVal !== undefined ? { cachedInputTokens: rVal } : {}),
-    ...(iVal !== undefined ? { totalInputTokens: iVal } : {}),
-    ...(uncached !== undefined ? { uncachedInputTokens: uncached } : {}),
-    ...(toolVal !== undefined ? { toolUsePromptTokens: toolVal } : {}),
-    ...(tVal !== undefined ? { reasoningOutputTokens: tVal } : {}),
-    ...(canonicalOutput !== undefined ? { canonicalOutputTokens: canonicalOutput } : {}),
-    ...(canonicalTotal !== undefined ? { canonicalTotalTokens: canonicalTotal } : {}),
-    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+  return buildCanonicalUsage({
+    legacy,
     usageSemantics: "inclusive_prompt_tokens",
-    sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
-  };
+    totalInput: legacy.inputTokens,
+    uncached: totals.uncached,
+    cached: rVal,
+    toolUse: toolVal,
+    reasoning: tVal,
+    canonicalOutput: totals.canonicalOutput,
+    canonicalTotal: totals.canonicalTotal,
+  });
 }
 
 /** Normalizes raw provider usage payloads into canonical B+ token semantics without rounding or clamping. */
@@ -1900,6 +1999,37 @@ async function readAnthropicResponse(params: {
   };
 }
 
+function prepareThinkingTurn(
+  input: ProviderTurnInput,
+  defaultModel: string,
+  resolveBudget: (effort: ThreeLevelEffort | undefined) => number | undefined,
+) {
+  const started = Date.now();
+  const model = assertValidRequestedModel(input.model) ?? defaultModel;
+  const mappedEffort = mapThreeLevelEffort(input.effort);
+  const thinkingBudget = resolveBudget(mappedEffort);
+  const wantStream = Boolean(input.onDelta);
+  const { systemText, conversation } = splitSystemAndConversationMessages(
+    input.messages,
+    input.systemInstruction,
+  );
+  const tracker = createAttemptTracker(input.onCallAttempt);
+  return { started, model, mappedEffort, thinkingBudget, wantStream, systemText, conversation, tracker };
+}
+
+async function runStreamWithFallback<T extends { incompleteStream: boolean; emittedDelta: boolean }>(
+  send: (includeThinking: boolean, useStream: boolean, role: ProviderCallRole) => Promise<T>,
+  wantStream: boolean,
+  includeThinking: boolean,
+  baseRole: ProviderCallRole,
+): Promise<T> {
+  const res = await send(includeThinking, wantStream, baseRole);
+  if (wantStream && res.incompleteStream && !res.emittedDelta) {
+    return send(includeThinking, false, "primary_fallback");
+  }
+  return res;
+}
+
 function createAnthropicAdapter(params: {
   apiKey: string;
   defaultModel: string;
@@ -1917,20 +2047,12 @@ function createAnthropicAdapter(params: {
       supportsModelSelect: false,
     }),
     async runTurn(input) {
-      const started = Date.now();
-      const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
-      const mappedEffort = mapThreeLevelEffort(input.effort);
-      const thinkingBudget = resolveAnthropicThinkingBudget(mappedEffort);
-      const wantStream = Boolean(input.onDelta);
-      const { systemText, conversation } = splitSystemAndConversationMessages(
-        input.messages,
-        input.systemInstruction,
-      );
+      const turn = prepareThinkingTurn(input, params.defaultModel, resolveAnthropicThinkingBudget);
+      const { started, model, thinkingBudget, wantStream, systemText, conversation, tracker } = turn;
       const formattedMessages = conversation.map((msg) => ({
         role: msg.role,
         content: msg.content,
       }));
-      const tracker = createAttemptTracker(input.onCallAttempt);
       const postMessage = async (
         includeThinking: boolean,
         useStream: boolean,
@@ -1988,19 +2110,12 @@ function createAnthropicAdapter(params: {
           throw err;
         }
       };
-      const sendWithStreamFallback = async (includeThinking: boolean, baseRole: ProviderCallRole) => {
-        const res = await postMessage(includeThinking, wantStream, baseRole);
-        if (wantStream && res.incompleteStream && !res.emittedDelta) {
-          return postMessage(includeThinking, false, "primary_fallback");
-        }
-        return res;
-      };
       const { value: data, effortApplied } = await runWithEffortFallback({
         model,
         unsupportedModels: unsupportedEffortModels,
         hasEffort: thinkingBudget !== undefined,
-        runWithEffort: () => sendWithStreamFallback(true, "primary"),
-        runWithoutEffort: (role) => sendWithStreamFallback(false, role),
+        runWithEffort: () => runStreamWithFallback(postMessage, wantStream, true, "primary"),
+        runWithoutEffort: (role) => runStreamWithFallback(postMessage, wantStream, false, role),
       });
       const text = data.text;
       if (!data.streamed && text) input.onDelta?.(text);
@@ -2171,11 +2286,8 @@ function createGeminiAdapter(params: {
       supportsModelSelect: false,
     }),
     async runTurn(input) {
-      const started = Date.now();
-      const model = assertValidRequestedModel(input.model) ?? params.defaultModel;
-      const mappedEffort = mapThreeLevelEffort(input.effort);
-      const thinkingBudget = resolveGeminiThinkingBudget(mappedEffort);
-      const wantStream = Boolean(input.onDelta);
+      const turn = prepareThinkingTurn(input, params.defaultModel, resolveGeminiThinkingBudget);
+      const { started, model, mappedEffort, thinkingBudget, wantStream, systemText, conversation, tracker } = turn;
       const requestedMaxTokens =
         typeof input.maxTokens === "number" && input.maxTokens > 0 ? input.maxTokens : undefined;
       const effectiveThinkingBudget =
@@ -2190,15 +2302,10 @@ function createGeminiAdapter(params: {
       const encodedModel = encodeURIComponent(model);
       const nonStreamEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodedModel}:generateContent`;
       const streamEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodedModel}:streamGenerateContent?alt=sse`;
-      const { systemText, conversation } = splitSystemAndConversationMessages(
-        input.messages,
-        input.systemInstruction,
-      );
       const contents = conversation.map((msg) => ({
         role: msg.role === "assistant" ? "model" : "user",
         parts: [{ text: msg.content }],
       }));
-      const tracker = createAttemptTracker(input.onCallAttempt);
       const postContent = async (
         includeThinking: boolean,
         useStream: boolean,
@@ -2262,19 +2369,12 @@ function createGeminiAdapter(params: {
           throw err;
         }
       };
-      const sendWithStreamFallback = async (includeThinking: boolean, baseRole: ProviderCallRole) => {
-        const res = await postContent(includeThinking, wantStream, baseRole);
-        if (wantStream && res.incompleteStream && !res.emittedDelta) {
-          return postContent(includeThinking, false, "primary_fallback");
-        }
-        return res;
-      };
       const { value: data, effortApplied } = await runWithEffortFallback({
         model,
         unsupportedModels: unsupportedEffortModels,
         hasEffort: effectiveThinkingBudget !== undefined,
-        runWithEffort: () => sendWithStreamFallback(true, "primary"),
-        runWithoutEffort: (role) => sendWithStreamFallback(false, role),
+        runWithEffort: () => runStreamWithFallback(postContent, wantStream, true, "primary"),
+        runWithoutEffort: (role) => runStreamWithFallback(postContent, wantStream, false, role),
       });
       const text = data.text;
       if (!data.streamed && text) input.onDelta?.(text);

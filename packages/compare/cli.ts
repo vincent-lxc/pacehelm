@@ -210,6 +210,65 @@ export function parseCompareCliArgs(argv: readonly string[]): CompareCliArgs {
   return state;
 }
 
+function buildBridgeServerOptions(parsed: CompareCliArgs) {
+  return {
+    bindHost: "127.0.0.1",
+    port: parsed.port,
+    extraOrigins: parsed.extraOrigins,
+    ...(parsed.saveBundleDir
+      ? {
+          saveBundleDir: parsed.saveBundleDir,
+          bundleIncludeText: parsed.bundleIncludeText,
+        }
+      : {}),
+    detectOptions: {
+      ...(parsed.agUiUrl ? { agUiUrl: parsed.agUiUrl } : {}),
+      ...(parsed.ollamaUrl ? { ollamaUrl: parsed.ollamaUrl } : {}),
+      ...(parsed.configPath ? { configPath: parsed.configPath } : {}),
+      ...(parsed.acpSpecs.length > 0 ? { acpSpecs: parsed.acpSpecs } : {}),
+      allowNonReadOnlyCli: parsed.allowNonReadOnlyCli,
+      autoProbeLocal: parsed.autoProbeLocal,
+    },
+  };
+}
+
+function logBridgeStartupInfo(
+  handle: { url: string; providers: ReadonlyArray<{ available: boolean; label: string; defaultModel: string }> },
+  io: CompareCliIo,
+): void {
+  io.stdout(`PaceHelm local compare bridge listening on ${handle.url} (loopback only)`);
+  if (handle.providers.length === 0) {
+    io.stdout(
+      "Detected providers: none (set an API key env var, start Ollama/LM Studio, pass --ag-ui-url/--acp, or install a supported CLI).",
+    );
+  } else {
+    const providerSummary = handle.providers
+      .map((p) => (p.available ? `${p.label} [${p.defaultModel}]` : `${p.label} [unavailable]`))
+      .join(", ");
+    io.stdout(`Detected providers: ${providerSummary}`);
+  }
+  io.stdout(`Pair in browser: ${handle.url}/pair`);
+  io.stdout(`Local fallback UI: ${handle.url}/ui`);
+  io.stdout("Opening /pair redirects to pacehelm.org/compare via URL #hash (never printed here); use /pair?manual=1 to stay on the interstitial.");
+}
+
+function registerShutdownHandlers(
+  handle: { close: () => Promise<void> },
+  io: CompareCliIo,
+): void {
+  const shutdown = () => {
+    void handle
+      .close()
+      .then(() => process.exit(0))
+      .catch((err: unknown) => {
+        io.stderr(err instanceof Error ? err.message : "Failed to finalize compare bundle.");
+        process.exit(1);
+      });
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+}
+
 /** Executes compare or offline regrade CLI commands without printing tokens, keys, or local paths. */
 export async function runCompareCli(
   argv: readonly string[],
@@ -217,8 +276,7 @@ export async function runCompareCli(
 ): Promise<{ exitCode: number; close?: () => Promise<void>; url?: string }> {
   // Dispatch offline regrade strictly before touching bridge, network, browser, or credentials.
   if (argv[0] === "regrade") {
-    const res = await runRegradeCli(argv.slice(1), io);
-    return { exitCode: res.exitCode };
+    return { exitCode: runRegradeCli(argv.slice(1), io).exitCode };
   }
 
   let parsed: CompareCliArgs;
@@ -240,44 +298,13 @@ export async function runCompareCli(
 
   let handle;
   try {
-    handle = await startCompareBridgeServer({
-      bindHost: "127.0.0.1",
-      port: parsed.port,
-      extraOrigins: parsed.extraOrigins,
-      ...(parsed.saveBundleDir
-        ? {
-            saveBundleDir: parsed.saveBundleDir,
-            bundleIncludeText: parsed.bundleIncludeText,
-          }
-        : {}),
-      detectOptions: {
-        ...(parsed.agUiUrl ? { agUiUrl: parsed.agUiUrl } : {}),
-        ...(parsed.ollamaUrl ? { ollamaUrl: parsed.ollamaUrl } : {}),
-        ...(parsed.configPath ? { configPath: parsed.configPath } : {}),
-        ...(parsed.acpSpecs.length > 0 ? { acpSpecs: parsed.acpSpecs } : {}),
-        allowNonReadOnlyCli: parsed.allowNonReadOnlyCli,
-        autoProbeLocal: parsed.autoProbeLocal,
-      },
-    });
+    handle = await startCompareBridgeServer(buildBridgeServerOptions(parsed));
   } catch (err) {
     io.stderr(err instanceof Error ? err.message : "Failed to start compare bridge.");
     return { exitCode: 1 };
   }
 
-  io.stdout(`PaceHelm local compare bridge listening on ${handle.url} (loopback only)`);
-  if (handle.providers.length === 0) {
-    io.stdout(
-      "Detected providers: none (set an API key env var, start Ollama/LM Studio, pass --ag-ui-url/--acp, or install a supported CLI).",
-    );
-  } else {
-    const providerSummary = handle.providers
-      .map((p) => (p.available ? `${p.label} [${p.defaultModel}]` : `${p.label} [unavailable]`))
-      .join(", ");
-    io.stdout(`Detected providers: ${providerSummary}`);
-  }
-  io.stdout(`Pair in browser: ${handle.url}/pair`);
-  io.stdout(`Local fallback UI: ${handle.url}/ui`);
-  io.stdout("Opening /pair redirects to pacehelm.org/compare via URL #hash (never printed here); use /pair?manual=1 to stay on the interstitial.");
+  logBridgeStartupInfo(handle, io);
 
   const pairUrl = `${handle.url}/pair`;
   const openFn = io.openBrowser ?? openPairInBrowser;
@@ -292,19 +319,8 @@ export async function runCompareCli(
   if (openResult.opened) {
     io.stdout(`Opening ${pairUrl} in your default browser (pass --no-open to disable)...`);
   }
-
   if (io.waitForShutdown !== false) {
-    const shutdown = () => {
-      void handle
-        .close()
-        .then(() => process.exit(0))
-        .catch((err: unknown) => {
-          io.stderr(err instanceof Error ? err.message : "Failed to finalize compare bundle.");
-          process.exit(1);
-        });
-    };
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
+    registerShutdownHandlers(handle, io);
   }
 
   return { exitCode: 0, close: handle.close, url: handle.url };

@@ -580,7 +580,7 @@ export class DualCompareRunner {
         );
       } else if (!validJson) {
         const last = capturedAttempts.at(-1);
-        if (last && last.status === "ok") {
+        if (last?.status === "ok") {
           last.status = "invalid_output";
         }
       }
@@ -960,10 +960,7 @@ export class DualCompareRunner {
     });
 
     const safeUserPrompt = redactBridgeSecrets(userPrompt, secrets);
-    const effectiveTimeoutMs =
-      outcome.decision?.taskDifficulty === "deep_reasoning" && this.providerTimeoutMs >= 10_000
-        ? Math.max(this.providerTimeoutMs, 150_000)
-        : this.providerTimeoutMs;
+    const effectiveTimeoutMs = this.resolvePaceHelmTimeoutMs(outcome.decision?.taskDifficulty);
     const primaryCalls: BundleCallRecord[] = [];
     const callStarted = Date.now();
     let result;
@@ -986,52 +983,24 @@ export class DualCompareRunner {
       });
     } catch (err) {
       redactor.flush();
-      if (primaryCalls.length === 0) {
-        const errCode = classifyBundleErrorCode(err, signal);
-        primaryCalls.push(
-          buildFallbackCallRecord({
-            role: "primary",
-            model: effectiveModel ?? effectiveRequest,
-            status: errorCodeToCallStatus(errCode),
-            latencyMs: Date.now() - callStarted,
-            usage: null,
-          }),
-        );
-      }
-      st.pacehelmHistory.push(
-        { role: "user", content: safeUserPrompt },
-        { role: "assistant", content: signal.aborted ? "[no response: timeout]" : "[no response: error]" },
-      );
-      await this.engine
-        .afterTurn({
-          botId: COMPARE_BOT_ID,
-          threadId: completionThreadId,
-          ok: false,
-          stopped: signal.aborted,
-          replyText: "",
-        })
-        .catch(() => {});
-      await this.recordBundleTurn({
+      await this.handlePaceHelmTurnFailure({
+        err,
+        st,
         input,
-        lane: "pacehelm",
-        turnIndex: st.pacehelmTurnCount - 1,
         provider,
-        requestedModel: effectiveRequest,
-        effectiveModel: effectiveModel ?? effectiveRequest,
-        responseModel: null,
-        effortRequested: effort ?? null,
-        effortApplied: false,
+        completionThreadId,
+        effectiveRequest,
+        resolvedModel: effectiveModel ?? effectiveRequest,
+        effort: effort ?? null,
         action,
         phase: snap.phase,
         contextBoundary,
-        judgeSkipReason: resolvePaceHelmJudgeSkipReason(telemetry),
-        judgeLatencyMs: telemetry.judgeLatencyMs,
-        llmUsed: telemetry.llmUsed,
-        certainty: telemetry.certainty,
-        durationMs: Date.now() - callStarted,
-        errorCode: classifyBundleErrorCode(err, signal),
-        calls: [...judgeCalls, ...primaryCalls],
+        telemetry,
+        judgeCalls,
+        primaryCalls,
         safeUserPrompt,
+        callStarted,
+        signal,
       });
       throw err;
     }
@@ -1064,32 +1033,14 @@ export class DualCompareRunner {
       replyText: safeText,
     });
     const postSnap = this.store.getThread(input.threadId);
-    onEvent({
-      type: "STATE_DELTA",
-      delta: [
-        { op: "replace", path: "/modelCalled", value: true },
-        { op: "replace", path: "/phase", value: postSnap.phase },
-        { op: "replace", path: "/canUndoFresh", value: Boolean(postSnap.autoFresh && !postSnap.autoFresh.undone) },
-        { op: "replace", path: "/modelLabel", value: result.modelLabel },
-        { op: "replace", path: "/durationMs", value: result.durationMs },
-        { op: "replace", path: "/providerUsage", value: result.providerUsage },
-      ],
-    });
-    onEvent({
-      type: "CUSTOM",
-      name: COMPARE_TELEMETRY_EVENT_NAME,
-      value: {
-        lane: "pacehelm",
-        requestedModel: effectiveRequest,
-        effectiveModel: effectiveModel ?? effectiveRequest,
-        responseModel: result.responseModel ?? result.modelLabel,
-        effortRequested: result.effortRequested ?? effort ?? null,
-        effortApplied: result.effortApplied ?? false,
-        judgeSkipReason: resolvePaceHelmJudgeSkipReason(telemetry),
-        judgeLatencyMs: telemetry.judgeLatencyMs,
-        llmUsed: telemetry.llmUsed,
-        certainty: telemetry.certainty,
-      },
+    this.emitPaceHelmPostTurnEvents({
+      onEvent,
+      postSnap,
+      result,
+      effectiveRequest,
+      resolvedModel: effectiveModel ?? effectiveRequest,
+      effort: effort ?? null,
+      telemetry,
     });
     await this.recordBundleTurn({
       input,
@@ -1113,6 +1064,120 @@ export class DualCompareRunner {
       calls: [...judgeCalls, ...primaryCalls],
       safeUserPrompt,
       safeReplyText: safeText,
+    });
+  }
+
+  private resolvePaceHelmTimeoutMs(taskDifficulty: string | undefined): number {
+    if (taskDifficulty === "deep_reasoning" && this.providerTimeoutMs >= 10_000) {
+      return Math.max(this.providerTimeoutMs, 150_000);
+    }
+    return this.providerTimeoutMs;
+  }
+
+  private emitPaceHelmPostTurnEvents(params: {
+    onEvent: (event: AgUiEvent) => void;
+    postSnap: ReturnType<SessionLifecycleStore["getThread"]>;
+    result: Awaited<ReturnType<CompareProviderAdapter["runTurn"]>>;
+    effectiveRequest: string;
+    resolvedModel: string;
+    effort: string | null;
+    telemetry: JudgeTelemetryMeta;
+  }): void {
+    const { onEvent, postSnap, result, effectiveRequest, resolvedModel, effort, telemetry } = params;
+    onEvent({
+      type: "STATE_DELTA",
+      delta: [
+        { op: "replace", path: "/modelCalled", value: true },
+        { op: "replace", path: "/phase", value: postSnap.phase },
+        { op: "replace", path: "/canUndoFresh", value: Boolean(postSnap.autoFresh && !postSnap.autoFresh.undone) },
+        { op: "replace", path: "/modelLabel", value: result.modelLabel },
+        { op: "replace", path: "/durationMs", value: result.durationMs },
+        { op: "replace", path: "/providerUsage", value: result.providerUsage },
+      ],
+    });
+    onEvent({
+      type: "CUSTOM",
+      name: COMPARE_TELEMETRY_EVENT_NAME,
+      value: {
+        lane: "pacehelm",
+        requestedModel: effectiveRequest,
+        effectiveModel: resolvedModel,
+        responseModel: result.responseModel ?? result.modelLabel,
+        effortRequested: result.effortRequested ?? effort,
+        effortApplied: result.effortApplied ?? false,
+        judgeSkipReason: resolvePaceHelmJudgeSkipReason(telemetry),
+        judgeLatencyMs: telemetry.judgeLatencyMs,
+        llmUsed: telemetry.llmUsed,
+        certainty: telemetry.certainty,
+      },
+    });
+  }
+
+  private async handlePaceHelmTurnFailure(params: {
+    err: unknown;
+    st: ThreadDualState;
+    input: AgUiRunInput;
+    provider: CompareProviderAdapter;
+    completionThreadId: string;
+    effectiveRequest: string;
+    resolvedModel: string;
+    effort: string | null;
+    action: string;
+    phase: string;
+    contextBoundary: CompareContextBoundary;
+    telemetry: JudgeTelemetryMeta;
+    judgeCalls: BundleCallRecord[];
+    primaryCalls: BundleCallRecord[];
+    safeUserPrompt: string;
+    callStarted: number;
+    signal: AbortSignal;
+  }): Promise<void> {
+    const errCode = classifyBundleErrorCode(params.err, params.signal);
+    if (params.primaryCalls.length === 0) {
+      params.primaryCalls.push(
+        buildFallbackCallRecord({
+          role: "primary",
+          model: params.resolvedModel,
+          status: errorCodeToCallStatus(errCode),
+          latencyMs: Date.now() - params.callStarted,
+          usage: null,
+        }),
+      );
+    }
+    params.st.pacehelmHistory.push(
+      { role: "user", content: params.safeUserPrompt },
+      { role: "assistant", content: params.signal.aborted ? "[no response: timeout]" : "[no response: error]" },
+    );
+    await this.engine
+      .afterTurn({
+        botId: COMPARE_BOT_ID,
+        threadId: params.completionThreadId,
+        ok: false,
+        stopped: params.signal.aborted,
+        replyText: "",
+      })
+      .catch(() => {});
+    await this.recordBundleTurn({
+      input: params.input,
+      lane: "pacehelm",
+      turnIndex: params.st.pacehelmTurnCount - 1,
+      provider: params.provider,
+      requestedModel: params.effectiveRequest,
+      effectiveModel: params.resolvedModel,
+      responseModel: null,
+      effortRequested: params.effort,
+      effortApplied: false,
+      action: params.action,
+      phase: params.phase,
+      contextBoundary: params.contextBoundary,
+      judgeSkipReason: resolvePaceHelmJudgeSkipReason(params.telemetry),
+      judgeLatencyMs: params.telemetry.judgeLatencyMs,
+      llmUsed: params.telemetry.llmUsed,
+      certainty: params.telemetry.certainty,
+      durationMs: Date.now() - params.callStarted,
+      errorCode: errCode,
+      calls: [...params.judgeCalls, ...params.primaryCalls],
+      safeUserPrompt: params.safeUserPrompt,
     });
   }
 

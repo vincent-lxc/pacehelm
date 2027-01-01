@@ -69,13 +69,15 @@ export interface RegradeLaneCostSummary {
   cache: CacheUsageAggregate;
 }
 
+export type PairOutcomeKind = "win" | "tie" | "loss";
+
 export interface RegradePairOutcome {
   pairId: string;
   turns: number;
   rawMean: number;
   pacehelmMean: number;
   delta: number;
-  outcome: "win" | "tie" | "loss";
+  outcome: PairOutcomeKind;
   pass3TriggeredTurns: number;
 }
 
@@ -157,7 +159,7 @@ function parseWeights(raw: string): RubricWeights {
   if (parts.length !== 3) {
     throw new Error('Invalid --weights value. Expected "<correctness>,<safety>,<conciseness>".');
   }
-  const nums = parts.map((part) => Number(part));
+  const nums = parts.map(Number);
   return RubricWeightsSchema.parse({
     correctness: nums[0],
     safety: nums[1],
@@ -398,33 +400,39 @@ export function attachScoresToBundle(options: AttachScoresOptions): {
   };
 }
 
+function addComponentCost(
+  tokens: number,
+  rate: number | undefined,
+  label: string,
+  missingRates: string[],
+): number {
+  if (tokens <= 0) return 0;
+  if (rate === undefined) {
+    missingRates.push(label);
+    return 0;
+  }
+  return (tokens / 1_000_000) * rate;
+}
+
 function priceCacheWriteComponent(
   usage: NonNullable<BundleCallRecord["usage"]>,
   rates: PricingRateEntry,
   missingRates: string[],
 ): number {
   const breakdown = usage.cacheWriteBreakdown;
-  if (breakdown) {
-    let cost = 0;
-    const w5 = breakdown.ephemeral5mTokens ?? 0;
-    const w1h = breakdown.ephemeral1hTokens ?? 0;
-    if (w5 > 0) {
-      const rate5m = rates.cacheWrite5mPerMillionUsd ?? rates.cacheWriteInputPerMillionUsd;
-      if (rate5m === undefined) missingRates.push("cacheWrite5mPerMillionUsd");
-      else cost += (w5 / 1_000_000) * rate5m;
-    }
-    if (w1h > 0) {
-      if (rates.cacheWrite1hPerMillionUsd === undefined) missingRates.push("cacheWrite1hPerMillionUsd");
-      else cost += (w1h / 1_000_000) * rates.cacheWrite1hPerMillionUsd;
-    }
-    return cost;
+  if (!breakdown) {
+    return addComponentCost(
+      usage.cacheWriteInputTokens ?? 0,
+      rates.cacheWriteInputPerMillionUsd,
+      "cacheWriteInputPerMillionUsd",
+      missingRates,
+    );
   }
-  const writeTokens = usage.cacheWriteInputTokens ?? 0;
-  if (writeTokens > 0) {
-    if (rates.cacheWriteInputPerMillionUsd === undefined) missingRates.push("cacheWriteInputPerMillionUsd");
-    else return (writeTokens / 1_000_000) * rates.cacheWriteInputPerMillionUsd;
-  }
-  return 0;
+  const rate5m = rates.cacheWrite5mPerMillionUsd ?? rates.cacheWriteInputPerMillionUsd;
+  return (
+    addComponentCost(breakdown.ephemeral5mTokens ?? 0, rate5m, "cacheWrite5mPerMillionUsd", missingRates) +
+    addComponentCost(breakdown.ephemeral1hTokens ?? 0, rates.cacheWrite1hPerMillionUsd, "cacheWrite1hPerMillionUsd", missingRates)
+  );
 }
 
 function computeCompleteCallCost(
@@ -432,23 +440,12 @@ function computeCompleteCallCost(
   rates: PricingRateEntry,
 ): { cost: number; missingRates: string[] } {
   const missingRates: string[] = [];
-  let cost = 0;
-  const uncached = usage.uncachedInputTokens ?? 0;
-  const cached = usage.cachedInputTokens ?? 0;
-  const toolUse = usage.toolUsePromptTokens ?? 0;
-  const output = usage.canonicalOutputTokens ?? 0;
-  const components: Array<[number, number | undefined, string]> = [
-    [uncached, rates.uncachedInputPerMillionUsd, "uncachedInputPerMillionUsd"],
-    [cached, rates.cachedInputPerMillionUsd, "cachedInputPerMillionUsd"],
-    [toolUse, rates.toolUseInputPerMillionUsd, "toolUseInputPerMillionUsd"],
-    [output, rates.outputPerMillionUsd, "outputPerMillionUsd"],
-  ];
-  for (const [tokens, rate, label] of components) {
-    if (tokens <= 0) continue;
-    if (rate === undefined) missingRates.push(label);
-    else cost += (tokens / 1_000_000) * rate;
-  }
-  cost += priceCacheWriteComponent(usage, rates, missingRates);
+  const cost =
+    addComponentCost(usage.uncachedInputTokens ?? 0, rates.uncachedInputPerMillionUsd, "uncachedInputPerMillionUsd", missingRates) +
+    addComponentCost(usage.cachedInputTokens ?? 0, rates.cachedInputPerMillionUsd, "cachedInputPerMillionUsd", missingRates) +
+    addComponentCost(usage.toolUsePromptTokens ?? 0, rates.toolUseInputPerMillionUsd, "toolUseInputPerMillionUsd", missingRates) +
+    addComponentCost(usage.canonicalOutputTokens ?? 0, rates.outputPerMillionUsd, "outputPerMillionUsd", missingRates) +
+    priceCacheWriteComponent(usage, rates, missingRates);
   return { cost, missingRates };
 }
 
@@ -506,47 +503,68 @@ function resolveAuxJudgeCost(auxJudgeCalls: number, auxJudgePriced: number, auxJ
   return auxJudgePriced === auxJudgeCalls ? auxJudgeCost : null;
 }
 
+interface LaneCostAccumulator {
+  unpricedItems: UnpricedCallItem[];
+  callsCount: number;
+  pricedCallsCount: number;
+  totalCost: number;
+  auxJudgeCalls: number;
+  auxJudgePriced: number;
+  auxJudgeCost: number;
+}
+
+function accumulateLaneCallCost(
+  call: BundleCallRecord,
+  lane: "raw" | "pacehelm",
+  pricingTable: PricingTable | null,
+  acc: LaneCostAccumulator,
+): void {
+  acc.callsCount += 1;
+  const priced = priceSingleCall(call, lane, pricingTable);
+  const isJudge = call.role === "aux_judge";
+  if (isJudge) acc.auxJudgeCalls += 1;
+  if (priced.costUsd === null) {
+    if (priced.unpriced) acc.unpricedItems.push(priced.unpriced);
+    return;
+  }
+  acc.pricedCallsCount += 1;
+  acc.totalCost += priced.costUsd;
+  if (isJudge) {
+    acc.auxJudgePriced += 1;
+    acc.auxJudgeCost += priced.costUsd;
+  }
+}
+
 function summarizeLaneCosts(
   turns: readonly BundleTurnRecord[],
   lane: "raw" | "pacehelm",
   pricingTable: PricingTable | null,
 ): RegradeLaneCostSummary {
   const laneTurns = turns.filter((turn) => turn.lane === lane);
-  const unpricedItems: UnpricedCallItem[] = [];
-  let callsCount = 0;
-  let pricedCallsCount = 0;
-  let totalCost = 0;
-  let auxJudgeCalls = 0;
-  let auxJudgePriced = 0;
-  let auxJudgeCost = 0;
+  const acc: LaneCostAccumulator = {
+    unpricedItems: [],
+    callsCount: 0,
+    pricedCallsCount: 0,
+    totalCost: 0,
+    auxJudgeCalls: 0,
+    auxJudgePriced: 0,
+    auxJudgeCost: 0,
+  };
   const primaryUsages: Array<BundleCallRecord["usage"]> = [];
 
   for (const turn of laneTurns) {
-    const primaryUsage = turn.calls.findLast((c) => c.role !== "aux_judge" && c.usage !== null)?.usage ?? null;
-    primaryUsages.push(primaryUsage);
+    primaryUsages.push(turn.calls.findLast((c) => c.role !== "aux_judge" && c.usage !== null)?.usage ?? null);
     for (const call of turn.calls) {
-      callsCount += 1;
-      const priced = priceSingleCall(call, lane, pricingTable);
-      if (call.role === "aux_judge") auxJudgeCalls += 1;
-      if (priced.costUsd === null) {
-        if (priced.unpriced) unpricedItems.push(priced.unpriced);
-        continue;
-      }
-      pricedCallsCount += 1;
-      totalCost += priced.costUsd;
-      if (call.role === "aux_judge") {
-        auxJudgePriced += 1;
-        auxJudgeCost += priced.costUsd;
-      }
+      accumulateLaneCallCost(call, lane, pricingTable, acc);
     }
   }
-  const hasCompleteCost = callsCount > 0 && unpricedItems.length === 0;
+  const hasCompleteCost = acc.callsCount > 0 && acc.unpricedItems.length === 0;
   return {
-    callsCount,
-    pricedCallsCount,
-    totalCostUsd: hasCompleteCost ? totalCost : null,
-    auxJudgeCostUsd: resolveAuxJudgeCost(auxJudgeCalls, auxJudgePriced, auxJudgeCost),
-    unpricedItems,
+    callsCount: acc.callsCount,
+    pricedCallsCount: acc.pricedCallsCount,
+    totalCostUsd: hasCompleteCost ? acc.totalCost : null,
+    auxJudgeCostUsd: resolveAuxJudgeCost(acc.auxJudgeCalls, acc.auxJudgePriced, acc.auxJudgeCost),
+    unpricedItems: acc.unpricedItems,
     cache: aggregateCacheUsage(primaryUsages),
   };
 }
@@ -703,7 +721,7 @@ function resolveTurnScores(params: {
 
 function computeRepeatedTrialPassAtK(
   turns: readonly BundleTurnRecord[],
-  pairOutcomeMap: ReadonlyMap<string, "win" | "tie" | "loss">,
+  pairOutcomeMap: ReadonlyMap<string, PairOutcomeKind>,
 ): number | null {
   const taskTrials = new Map<string, Array<{ trialId: string; win: boolean }>>();
   const seenPair = new Set<string>();
@@ -722,7 +740,7 @@ function computeRepeatedTrialPassAtK(
   return values.reduce((sum, v) => sum + v, 0) / values.length;
 }
 
-function classifyPairOutcome(delta: number, tieBand: number): "win" | "tie" | "loss" {
+function classifyPairOutcome(delta: number, tieBand: number): PairOutcomeKind {
   if (delta === 0 || Math.abs(delta) < tieBand) return "tie";
   return delta > 0 ? "win" : "loss";
 }
@@ -750,14 +768,14 @@ function summarizePairOutcomes(
   tieBand: number,
 ): {
   pairOutcomes: RegradePairOutcome[];
-  pairOutcomeMap: Map<string, "win" | "tie" | "loss">;
+  pairOutcomeMap: Map<string, PairOutcomeKind>;
   wins: number;
   ties: number;
   losses: number;
   pairedTurns: number;
 } {
   const pairOutcomes: RegradePairOutcome[] = [];
-  const pairOutcomeMap = new Map<string, "win" | "tie" | "loss">();
+  const pairOutcomeMap = new Map<string, PairOutcomeKind>();
   let wins = 0;
   let ties = 0;
   let losses = 0;
@@ -915,11 +933,16 @@ export function regradeCompareBundle(options: RegradeBundleOptions): RegradeRepo
   };
 }
 
+const DEFAULT_REGRADE_CLI_IO: RegradeCliIo = {
+  stdout: (l) => console.log(l),
+  stderr: (l) => console.error(l),
+};
+
 /** Runs the fully offline `regrade` CLI subcommand without touching bridge, network, browser, or credentials. */
-export async function runRegradeCli(
+export function runRegradeCli(
   argv: readonly string[],
-  io: RegradeCliIo = { stdout: (l) => console.log(l), stderr: (l) => console.error(l) },
-): Promise<{ exitCode: number; report?: RegradeReport }> {
+  io: RegradeCliIo = DEFAULT_REGRADE_CLI_IO,
+): { exitCode: number; report?: RegradeReport } {
   let parsed: RegradeCliArgs;
   try {
     parsed = parseRegradeCliArgs(argv);

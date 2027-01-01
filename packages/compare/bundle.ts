@@ -262,11 +262,11 @@ export function canonicalizeJson(value: unknown): string {
     return `[${value.map((item) => canonicalizeJson(item)).join(",")}]`;
   }
   const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
-  return `{${keys
+  const keys = Object.keys(record).sort((a, b) => a.localeCompare(b, "en"));
+  const entries = keys
     .filter((key) => record[key] !== undefined)
-    .map((key) => `${JSON.stringify(key)}:${canonicalizeJson(record[key])}`)
-    .join(",")}}`;
+    .map((key) => `${JSON.stringify(key)}:${canonicalizeJson(record[key])}`);
+  return `{${entries.join(",")}}`;
 }
 
 /** Computes lowercase hex SHA-256 digest of a UTF-8 string or Buffer. */
@@ -589,9 +589,7 @@ export class CompareBundleWriter {
       this.callsCount += validated.calls.length;
     });
     this.writeChain = task.catch((err: unknown) => {
-      if (!this.writeError) {
-        this.writeError = err instanceof Error ? err : new Error(String(err));
-      }
+      this.writeError ??= err instanceof Error ? err : new Error(String(err));
     });
     return task;
   }
@@ -623,7 +621,7 @@ export class CompareBundleWriter {
       createdAt: this.createdAt,
       completedAt: new Date().toISOString(),
       suiteHash: this.suiteHash,
-      providersSeen: [...this.providersSeen].sort(),
+      providersSeen: [...this.providersSeen].sort((a, b) => a.localeCompare(b, "en")),
       includesText: this.includesText,
       pricingTable: this.pricingTable,
       rubricWeights: this.rubricWeights,
