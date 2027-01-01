@@ -14,6 +14,7 @@ import {
   BundleManifestSchema,
   BundleScoresFileSchema,
   BundleTurnRecordSchema,
+  compareCodeUnits,
   computeLaneMappingSha256,
   LaneMapFileSchema,
   PricingTableSchema,
@@ -780,7 +781,7 @@ function summarizePairOutcomes(
   let ties = 0;
   let losses = 0;
   let pairedTurns = 0;
-  for (const [pairId, items] of [...pairBuckets.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+  for (const [pairId, items] of [...pairBuckets.entries()].sort((a, b) => compareCodeUnits(a[0], b[0]))) {
     const rawMean = items.reduce((s, i) => s + i.raw, 0) / items.length;
     const pacehelmMean = items.reduce((s, i) => s + i.pacehelm, 0) / items.length;
     const delta = pacehelmMean - rawMean;
@@ -938,10 +939,9 @@ const DEFAULT_REGRADE_CLI_IO: RegradeCliIo = {
   stderr: (l) => console.error(l),
 };
 
-/** Runs the fully offline `regrade` CLI subcommand without touching bridge, network, browser, or credentials. */
-export function runRegradeCli(
+function executeRegradeCli(
   argv: readonly string[],
-  io: RegradeCliIo = DEFAULT_REGRADE_CLI_IO,
+  io: RegradeCliIo,
 ): { exitCode: number; report?: RegradeReport } {
   let parsed: RegradeCliArgs;
   try {
@@ -991,4 +991,12 @@ export function runRegradeCli(
     io.stderr(err instanceof Error ? err.message : "Offline regrade failed.");
     return { exitCode: 1 };
   }
+}
+
+/** Runs the fully offline `regrade` CLI subcommand without touching bridge, network, browser, or credentials. */
+export function runRegradeCli(
+  argv: readonly string[],
+  io: RegradeCliIo = DEFAULT_REGRADE_CLI_IO,
+): Promise<{ exitCode: number; report?: RegradeReport }> {
+  return Promise.resolve(executeRegradeCli(argv, io));
 }

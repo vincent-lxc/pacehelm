@@ -177,6 +177,12 @@ function verifyContractTelemetryExample(contractText) {
   assert(parsed.value?.judgeSkipReason === "high_certainty", "telemetry example judgeSkipReason must be high_certainty");
 }
 
+function compareCodeUnits(a, b) {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 function canonicalizeJson(value) {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
@@ -184,7 +190,7 @@ function canonicalizeJson(value) {
   if (Array.isArray(value)) {
     return `[${value.map((item) => canonicalizeJson(item)).join(",")}]`;
   }
-  const keys = Object.keys(value).sort((a, b) => a.localeCompare(b, "en"));
+  const keys = Object.keys(value).sort(compareCodeUnits);
   const entries = keys.map((key) => `${JSON.stringify(key)}:${canonicalizeJson(value[key])}`);
   return `{${entries.join(",")}}`;
 }

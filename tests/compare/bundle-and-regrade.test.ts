@@ -5,12 +5,15 @@ import { afterEach, describe, expect, it } from "vitest";
 import { PROVIDER_USAGE_SOURCE_NOTE, type CompareProviderUsage } from "../../packages/ag-ui/index.ts";
 import {
   attachScoresToBundle,
+  canonicalizeJson,
   COMPARE_BUNDLE_SCHEMA_VERSION,
+  compareCodeUnits,
   CompareBundleWriter,
   computeLaneMappingSha256,
   parseCompareCliArgs,
   regradeCompareBundle,
   runCompareCli,
+  runRegradeCli,
   sha256Hex,
   startCompareBridgeServer,
   type BundleManifest,
@@ -538,5 +541,16 @@ describe("offline pacehelm regrade pricing, attach-scores, and r10 arbitration",
     ).toThrow(/per-dimension/i);
     expect(regradeCompareBundle({ bundleDir: overallDir, tieBand: 0.2 }).quality?.ties).toBe(1);
     expect(regradeCompareBundle({ bundleDir: overallDir, tieBand: 0.05 }).quality?.wins).toBe(1);
+  });
+
+  it("uses deterministic UTF-16 code unit ordering and preserves Promise return on runRegradeCli", async () => {
+    expect(compareCodeUnits("A", "a")).toBeLessThan(0);
+    expect(compareCodeUnits("a", "A")).toBeGreaterThan(0);
+    expect(compareCodeUnits("same", "same")).toBe(0);
+    expect(canonicalizeJson({ b: 1, A: 2, _x: 3, a: 4 })).toBe('{"A":2,"_x":3,"a":4,"b":1}');
+
+    const helpPromise = runRegradeCli(["--help"], { stdout: () => {}, stderr: () => {} });
+    expect(helpPromise).toBeInstanceOf(Promise);
+    expect((await helpPromise).exitCode).toBe(0);
   });
 });

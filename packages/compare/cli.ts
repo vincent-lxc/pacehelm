@@ -276,7 +276,8 @@ export async function runCompareCli(
 ): Promise<{ exitCode: number; close?: () => Promise<void>; url?: string }> {
   // Dispatch offline regrade strictly before touching bridge, network, browser, or credentials.
   if (argv[0] === "regrade") {
-    return { exitCode: runRegradeCli(argv.slice(1), io).exitCode };
+    const regradeResult = await runRegradeCli(argv.slice(1), io);
+    return { exitCode: regradeResult.exitCode };
   }
 
   let parsed: CompareCliArgs;

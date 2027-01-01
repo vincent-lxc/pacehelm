@@ -253,6 +253,13 @@ export const BundleScoresFileSchema = z
   .strict();
 export type BundleScoresFile = z.infer<typeof BundleScoresFileSchema>;
 
+/** Deterministic, locale-independent UTF-16 code unit comparator. */
+export function compareCodeUnits(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 /** Deterministic canonical JSON serializer with recursively sorted object keys. */
 export function canonicalizeJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
@@ -262,7 +269,7 @@ export function canonicalizeJson(value: unknown): string {
     return `[${value.map((item) => canonicalizeJson(item)).join(",")}]`;
   }
   const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort((a, b) => a.localeCompare(b, "en"));
+  const keys = Object.keys(record).sort(compareCodeUnits);
   const entries = keys
     .filter((key) => record[key] !== undefined)
     .map((key) => `${JSON.stringify(key)}:${canonicalizeJson(record[key])}`);
@@ -284,7 +291,7 @@ export function computeLaneMappingSha256(entries: readonly LaneMappingEntry[]): 
       laneY: entry.laneY,
     }))
     .sort((a, b) => {
-      if (a.pairId !== b.pairId) return a.pairId.localeCompare(b.pairId);
+      if (a.pairId !== b.pairId) return compareCodeUnits(a.pairId, b.pairId);
       return a.pass - b.pass;
     });
   return sha256Hex(canonicalizeJson(normalized));
@@ -621,7 +628,7 @@ export class CompareBundleWriter {
       createdAt: this.createdAt,
       completedAt: new Date().toISOString(),
       suiteHash: this.suiteHash,
-      providersSeen: [...this.providersSeen].sort((a, b) => a.localeCompare(b, "en")),
+      providersSeen: [...this.providersSeen].sort(compareCodeUnits),
       includesText: this.includesText,
       pricingTable: this.pricingTable,
       rubricWeights: this.rubricWeights,
