@@ -16,11 +16,35 @@ export const CompareContextBoundarySchema = z.enum([
 ]);
 export type CompareContextBoundary = z.infer<typeof CompareContextBoundarySchema>;
 
+export const UsageSemanticsSchema = z.enum([
+  "inclusive_prompt_tokens",
+  "exclusive_input_tokens",
+  "unknown",
+]);
+export type UsageSemantics = z.infer<typeof UsageSemanticsSchema>;
+
+export const CacheWriteBreakdownSchema = z.object({
+  ephemeral5mTokens: z.number().int().nonnegative().optional(),
+  ephemeral1hTokens: z.number().int().nonnegative().optional(),
+});
+export type CacheWriteBreakdown = z.infer<typeof CacheWriteBreakdownSchema>;
+
 export const CompareProviderUsageSchema = z.object({
   inputTokens: z.number().int().nonnegative().optional(),
   outputTokens: z.number().int().nonnegative().optional(),
   totalTokens: z.number().int().nonnegative().optional(),
   cachedInputTokens: z.number().int().nonnegative().optional(),
+  totalInputTokens: z.number().int().nonnegative().optional(),
+  uncachedInputTokens: z.number().int().nonnegative().optional(),
+  cacheWriteInputTokens: z.number().int().nonnegative().optional(),
+  cacheWriteBreakdown: CacheWriteBreakdownSchema.optional(),
+  toolUsePromptTokens: z.number().int().nonnegative().optional(),
+  reasoningOutputTokens: z.number().int().nonnegative().optional(),
+  canonicalOutputTokens: z.number().int().nonnegative().optional(),
+  canonicalTotalTokens: z.number().int().nonnegative().optional(),
+  cacheHitRate: z.number().min(0).max(1).optional(),
+  usageSemantics: UsageSemanticsSchema.optional(),
+  usageAnomaly: z.string().min(1).max(120).optional(),
   sourceNote: z.literal(PROVIDER_USAGE_SOURCE_NOTE),
 });
 export type CompareProviderUsage = z.infer<typeof CompareProviderUsageSchema>;
@@ -60,11 +84,18 @@ export const AgUiMessageSchema = z.object({
 export type AgUiMessage = z.infer<typeof AgUiMessageSchema>;
 
 export const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,127}$/;
+export const SAFE_CORRELATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 /** Returns true when a forwarded model identifier is safe to pass to APIs or CLI flags. */
 export function isValidForwardedModelId(value: string): boolean {
   return SAFE_MODEL_ID_RE.test(value);
 }
+
+const CorrelationIdSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(SAFE_CORRELATION_ID_RE, "Invalid correlation identifier.");
 
 export const AgUiForwardedPropsSchema = z
   .object({
@@ -77,6 +108,9 @@ export const AgUiForwardedPropsSchema = z
       .regex(SAFE_MODEL_ID_RE, "Invalid model identifier.")
       .optional(),
     scenarioId: z.string().min(1).optional(),
+    pairId: CorrelationIdSchema.optional(),
+    taskId: CorrelationIdSchema.optional(),
+    trialId: CorrelationIdSchema.optional(),
   })
   .strict();
 export type AgUiForwardedProps = z.infer<typeof AgUiForwardedPropsSchema>;

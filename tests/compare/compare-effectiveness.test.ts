@@ -542,17 +542,18 @@ describe("DualCompareRunner zero-config effectiveness & dual-axis routing", () =
   });
 
   it("removes both state dataDir and isolated emptyWorkspaceDir on dispose()", () => {
-    const tmpRoot = os.tmpdir();
-    const before = new Set(fs.readdirSync(tmpRoot));
-    const runner = new DualCompareRunner();
-    const created = fs
-      .readdirSync(tmpRoot)
-      .filter((name) => !before.has(name) && name.startsWith("pacehelm-compare-"));
-    expect(created.some((n) => n.startsWith("pacehelm-compare-state-"))).toBe(true);
-    expect(created.some((n) => n.startsWith("pacehelm-compare-workspace-"))).toBe(true);
-    runner.dispose();
-    for (const name of created) {
-      expect(fs.existsSync(path.join(tmpRoot, name))).toBe(false);
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pacehelm-dispose-root-"));
+    try {
+      const runner = new DualCompareRunner({ tempRootDir: tmpRoot });
+      const created = fs.readdirSync(tmpRoot);
+      expect(created.some((n) => n.startsWith("pacehelm-compare-state-"))).toBe(true);
+      expect(created.some((n) => n.startsWith("pacehelm-compare-workspace-"))).toBe(true);
+      runner.dispose();
+      for (const name of created) {
+        expect(fs.existsSync(path.join(tmpRoot, name))).toBe(false);
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

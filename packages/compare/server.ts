@@ -9,6 +9,7 @@ import {
   type CompareLane,
 } from "../ag-ui/events.ts";
 import { COMPARE_REPLAY_SCENARIOS } from "../ag-ui/replay-scenarios.ts";
+import { CompareBundleWriter } from "./bundle.ts";
 import { DualCompareRunner, type DualCompareRunnerOptions } from "./dual-runner.ts";
 import {
   LOCAL_UI_CSS,
@@ -51,6 +52,8 @@ export interface CompareBridgeServerOptions {
   runnerOptions?: DualCompareRunnerOptions;
   rescanProviders?: () => Promise<DetectedProvidersResult>;
   rescanCooldownMs?: number;
+  saveBundleDir?: string;
+  bundleIncludeText?: boolean;
 }
 
 export interface CompareBridgeServerHandle {
@@ -234,7 +237,23 @@ export async function startCompareBridgeServer(
   let inFlightRescan: Promise<DetectedProvidersResult> | null = null;
   let lastRescanCompletedAt = 0;
 
-  const runner = new DualCompareRunner(options.runnerOptions);
+  const bundleWriter = options.saveBundleDir
+    ? new CompareBundleWriter({
+        dir: options.saveBundleDir,
+        includesText: options.bundleIncludeText === true,
+      })
+    : null;
+  const runner = new DualCompareRunner({
+    ...options.runnerOptions,
+    ...(bundleWriter
+      ? {
+          includeBundleText: options.bundleIncludeText === true,
+          onTurnRecorded: (record) => bundleWriter.appendTurn(record),
+        }
+      : {}),
+  });
+  let acceptingRequests = true;
+  const activeRuns = new Set<Promise<void>>();
   let activePort = requestedPort;
   let allowedOrigins: Set<string> = new Set();
 
@@ -311,16 +330,19 @@ export async function startCompareBridgeServer(
       res.write(encodeAgUiSseEvent(event));
     };
 
+    const runPromise = runner.runLane({
+      lane,
+      input: parsed.data,
+      provider,
+      signal: abortController.signal,
+      onEvent: emit,
+      secrets: secretsSnapshot,
+    });
+    activeRuns.add(runPromise);
     try {
-      await runner.runLane({
-        lane,
-        input: parsed.data,
-        provider,
-        signal: abortController.signal,
-        onEvent: emit,
-        secrets: secretsSnapshot,
-      });
+      await runPromise;
     } finally {
+      activeRuns.delete(runPromise);
       req.removeListener("close", onClose);
       res.removeListener("close", onClose);
       if (!res.writableEnded) {
@@ -506,6 +528,10 @@ export async function startCompareBridgeServer(
       writeJson(res, 401, { error: "Unauthorized." }, corsHeaders);
       return true;
     }
+    if (!acceptingRequests) {
+      writeJson(res, 503, { error: "Bridge server is shutting down." }, corsHeaders);
+      return true;
+    }
     if (pathname === "/ag-ui/run") {
       await handleAuthenticatedSse(req, res, undefined, corsHeaders);
       return true;
@@ -571,26 +597,44 @@ export async function startCompareBridgeServer(
     writeJson(res, 404, { error: "Not Found" }, corsHeaders);
   }
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(requestedPort, bindHost, () => {
-      server.removeListener("error", reject);
-      resolve();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(requestedPort, bindHost, () => {
+        server.removeListener("error", reject);
+        resolve();
+      });
     });
-  });
+  } catch (err) {
+    bundleWriter?.abort();
+    runner.dispose();
+    throw err;
+  }
 
   const address = server.address() as AddressInfo;
   activePort = address.port;
   allowedOrigins = buildAllowedOrigins(activePort, options.extraOrigins);
 
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    });
-    runner.dispose();
+  let closePromise: Promise<void> | null = null;
+  const close = () => {
+    if (closePromise) return closePromise;
+    acceptingRequests = false;
+    closePromise = (async () => {
+      const serverClosed = new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      await Promise.allSettled(activeRuns);
+      server.closeIdleConnections?.();
+      await serverClosed;
+      try {
+        if (bundleWriter) {
+          await bundleWriter.finalize();
+        }
+      } finally {
+        runner.dispose();
+      }
+    })();
+    return closePromise;
   };
 
   return {

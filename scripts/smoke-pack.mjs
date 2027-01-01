@@ -39,6 +39,8 @@ const REQUIRED_TAR_ENTRIES = [
   "package/dist/compare/index.d.ts",
   "package/dist/compare/acp-client.js",
   "package/dist/compare/acp-client.d.ts",
+  "package/dist/compare/bundle.js",
+  "package/dist/compare/bundle.d.ts",
   "package/dist/compare/config.js",
   "package/dist/compare/config.d.ts",
   "package/dist/compare/discovery.js",
@@ -47,6 +49,8 @@ const REQUIRED_TAR_ENTRIES = [
   "package/dist/compare/local-judge.d.ts",
   "package/dist/compare/open-browser.js",
   "package/dist/compare/open-browser.d.ts",
+  "package/dist/compare/regrade.js",
+  "package/dist/compare/regrade.d.ts",
   "package/dist/compare/version.js",
   "package/dist/compare/version.d.ts",
   "package/dist/compare/cli.js",
@@ -402,9 +406,12 @@ import {
   parseAgUiSseChunk,
 } from ${JSON.stringify(`${pkgName}/ag-ui`)};
 import {
+  CompareBundleWriter,
   detectLocalProvidersAsync,
+  normalizeProviderUsage,
   openPairInBrowser,
   parseCompareCliArgs,
+  regradeCompareBundle,
   runAcpPrompt,
   shouldAutoOpenBrowser,
   startCompareBridgeServer,
@@ -427,6 +434,9 @@ assert.equal(COMPARE_REPLAY_SCENARIOS.length, 3);
 assert.equal(typeof encodeAgUiSseEvent, "function");
 assert.equal(typeof parseAgUiSseChunk, "function");
 assert.equal(typeof parseCompareCliArgs, "function");
+assert.equal(typeof CompareBundleWriter, "function");
+assert.equal(typeof normalizeProviderUsage, "function");
+assert.equal(typeof regradeCompareBundle, "function");
 assert.equal(typeof openPairInBrowser, "function");
 assert.equal(typeof shouldAutoOpenBrowser, "function");
 assert.equal(typeof startCompareBridgeServer, "function");
@@ -467,7 +477,14 @@ console.log("ESM runtime smoke PASSED:", {
     if (cliVersionOut !== String(pkg.version)) {
       throw new Error(`Expected CLI --version ${JSON.stringify(pkg.version)}, got ${JSON.stringify(cliVersionOut)}`);
     }
-    console.log("CLI bin smoke PASSED (compare --help & --version).");
+    const regradeHelpOut = execFileSync(process.execPath, [extractedCliPath, "regrade", "--help"], {
+      cwd: consumerDir,
+      encoding: "utf8",
+    });
+    if (!regradeHelpOut.includes("pacehelm regrade")) {
+      throw new Error(`Unexpected CLI regrade --help output: ${regradeHelpOut}`);
+    }
+    console.log("CLI bin smoke PASSED (compare --help, regrade --help & --version).");
 
     // 2. Consumer TypeScript check under both NodeNext and bundler moduleResolution across all 6 entrypoints.
     const tsCheckSource = `

@@ -1,14 +1,18 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  CompareProviderUsageSchema,
   isValidForwardedModelId,
   PROVIDER_USAGE_SOURCE_NOTE,
   parseAgUiSseChunk,
   type AgUiMessage,
   type AgUiRunInput,
+  type CacheWriteBreakdown,
   type CompareProviderUsage,
+  type JsonPatchOp,
 } from "../ag-ui/events.ts";
 import { runAcpPrompt } from "./acp-client.ts";
 import { loadCompareConfig, type CompareConfigProvider } from "./config.ts";
@@ -84,6 +88,46 @@ export interface CompareProviderDescriptor {
   unavailableReason?: string;
 }
 
+export type ProviderUsageFamily = "openai" | "deepseek" | "anthropic" | "gemini";
+
+export type UsageCompletenessStatus = "complete" | "partial" | "missing" | "anomaly";
+
+export type ProviderCallRole =
+  | "primary"
+  | "primary_fallback"
+  | "effort_retry"
+  | "token_limit_retry"
+  | "aux_judge";
+
+export type ProviderCallStatus = "ok" | "invalid_output" | "timeout" | "aborted" | "error";
+
+export type ProviderPricingStatus =
+  | "priced"
+  | "unpriced_model"
+  | "incomplete_usage"
+  | "anomaly"
+  | "pending";
+
+export interface ProviderCallAttempt {
+  callId: string;
+  role: ProviderCallRole;
+  model: string | null;
+  status: ProviderCallStatus;
+  latencyMs: number;
+  usage: CompareProviderUsage | null;
+  usageStatus: UsageCompletenessStatus;
+  pricingStatus: ProviderPricingStatus;
+}
+
+export interface CacheUsageAggregate {
+  totalCachedInputTokens: number;
+  totalInputTokens: number;
+  cacheHitRate: number | null;
+  reportedTurns: number;
+  totalTurns: number;
+  cacheCoverage: number;
+}
+
 export interface ProviderTurnInput {
   threadId: string;
   runId: string;
@@ -95,6 +139,7 @@ export interface ProviderTurnInput {
   signal: AbortSignal;
   timeoutMs: number;
   onDelta?: (delta: string) => void;
+  onCallAttempt?: (attempt: ProviderCallAttempt) => void;
 }
 
 export interface ProviderTurnResult {
@@ -105,6 +150,7 @@ export interface ProviderTurnResult {
   effortRequested?: string | null;
   effortApplied?: boolean;
   responseModel?: string | null;
+  attempts?: readonly ProviderCallAttempt[];
 }
 
 export interface CompareProviderAdapter {
@@ -533,32 +579,527 @@ async function withProviderFetch<T>(params: {
   }
 }
 
-function normalizeUsage(raw: {
-  inputTokens?: unknown;
-  outputTokens?: unknown;
-  totalTokens?: unknown;
-  cachedInputTokens?: unknown;
-}): CompareProviderUsage | null {
-  const num = (value: unknown): number | undefined =>
-    typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
-  const inputTokens = num(raw.inputTokens);
-  const outputTokens = num(raw.outputTokens);
-  const totalTokens = num(raw.totalTokens);
-  const cachedInputTokens = num(raw.cachedInputTokens);
-  if (
-    inputTokens === undefined &&
-    outputTokens === undefined &&
-    totalTokens === undefined &&
-    cachedInputTokens === undefined
-  ) {
-    return null;
+type ParsedSafeInt =
+  | { state: "absent" }
+  | { state: "valid"; value: number }
+  | { state: "invalid"; reason: string };
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseNonNegativeSafeInt(value: unknown, field: string): ParsedSafeInt {
+  if (value === undefined || value === null) {
+    return { state: "absent" };
   }
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return { state: "valid", value };
+  }
+  return { state: "invalid", reason: `invalid_${field}` };
+}
+
+function safeAddInts(values: readonly number[]): number | null {
+  let sum = 0;
+  for (const val of values) {
+    if (!Number.isSafeInteger(val) || val < 0) return null;
+    sum += val;
+    if (!Number.isSafeInteger(sum)) return null;
+  }
+  return sum;
+}
+
+function buildAnomalyUsage(
+  reason: string,
+  legacy?: { inputTokens?: number; outputTokens?: number; totalTokens?: number },
+): CompareProviderUsage {
   return {
-    ...(inputTokens !== undefined ? { inputTokens } : {}),
-    ...(outputTokens !== undefined ? { outputTokens } : {}),
-    ...(totalTokens !== undefined ? { totalTokens } : {}),
-    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(legacy?.inputTokens !== undefined ? { inputTokens: legacy.inputTokens } : {}),
+    ...(legacy?.outputTokens !== undefined ? { outputTokens: legacy.outputTokens } : {}),
+    ...(legacy?.totalTokens !== undefined ? { totalTokens: legacy.totalTokens } : {}),
+    usageSemantics: "unknown",
+    usageAnomaly: reason.slice(0, 120),
     sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
+  };
+}
+
+function extractValidLegacyValue(parsed: ParsedSafeInt): number | undefined {
+  return parsed.state === "valid" ? parsed.value : undefined;
+}
+
+function collectInvalidReason(fields: readonly ParsedSafeInt[]): string | null {
+  for (const field of fields) {
+    if (field.state === "invalid") return field.reason;
+  }
+  return null;
+}
+
+function hasAnyPresent(fields: readonly ParsedSafeInt[]): boolean {
+  return fields.some((field) => field.state !== "absent");
+}
+
+function parseOptionalWriteAlias(
+  raw: Record<string, unknown>,
+  details: Record<string, unknown> | null,
+): { parsed: ParsedSafeInt; conflict: boolean } {
+  const candidates = [
+    parseNonNegativeSafeInt(details?.cache_write_tokens, "cache_write_tokens"),
+    parseNonNegativeSafeInt(details?.cache_creation_tokens, "cache_creation_tokens"),
+    parseNonNegativeSafeInt(details?.cache_write_input_tokens, "cache_write_input_tokens"),
+    parseNonNegativeSafeInt(details?.cache_creation_input_tokens, "cache_creation_input_tokens"),
+    parseNonNegativeSafeInt(raw.cache_write_tokens, "cache_write_tokens"),
+    parseNonNegativeSafeInt(raw.cache_creation_input_tokens, "cache_creation_input_tokens"),
+  ];
+  const invalid = collectInvalidReason(candidates);
+  if (invalid) return { parsed: { state: "invalid", reason: invalid }, conflict: false };
+  const valid = candidates.filter((c): c is { state: "valid"; value: number } => c.state === "valid");
+  if (valid.length === 0) return { parsed: { state: "absent" }, conflict: false };
+  const first = valid[0].value;
+  if (valid.some((v) => v.value !== first)) {
+    return { parsed: { state: "invalid", reason: "conflicting_cache_write_fields" }, conflict: true };
+  }
+  return { parsed: { state: "valid", value: first }, conflict: false };
+}
+
+function normalizeOpenAiLikeUsage(raw: Record<string, unknown>, isDeepSeek: boolean): CompareProviderUsage | null {
+  const details = isPlainRecord(raw.prompt_tokens_details) ? raw.prompt_tokens_details : null;
+  const compDetails = isPlainRecord(raw.completion_tokens_details) ? raw.completion_tokens_details : null;
+
+  const promptP = parseNonNegativeSafeInt(raw.prompt_tokens, "prompt_tokens");
+  const compP = parseNonNegativeSafeInt(raw.completion_tokens, "completion_tokens");
+  const totalP = parseNonNegativeSafeInt(raw.total_tokens, "total_tokens");
+  const detailsCachedP = parseNonNegativeSafeInt(details?.cached_tokens, "cached_tokens");
+  const reasoningP = parseNonNegativeSafeInt(compDetails?.reasoning_tokens, "reasoning_tokens");
+  const hitP = parseNonNegativeSafeInt(raw.prompt_cache_hit_tokens, "prompt_cache_hit_tokens");
+  const missP = parseNonNegativeSafeInt(raw.prompt_cache_miss_tokens, "prompt_cache_miss_tokens");
+  const writeInfo = isDeepSeek
+    ? { parsed: { state: "absent" } as ParsedSafeInt }
+    : parseOptionalWriteAlias(raw, details);
+
+  const allFields = [promptP, compP, totalP, detailsCachedP, reasoningP, hitP, missP, writeInfo.parsed];
+  if (!hasAnyPresent(allFields)) return null;
+
+  const legacy = {
+    inputTokens: extractValidLegacyValue(promptP),
+    outputTokens: extractValidLegacyValue(compP),
+    totalTokens: extractValidLegacyValue(totalP),
+  };
+  const invalid = collectInvalidReason(allFields);
+  if (invalid) return buildAnomalyUsage(invalid, legacy);
+
+  return isDeepSeek
+    ? finalizeDeepSeekUsage(promptP, compP, totalP, detailsCachedP, reasoningP, hitP, missP, legacy)
+    : finalizeOpenAiUsage(promptP, compP, totalP, detailsCachedP, reasoningP, writeInfo.parsed, legacy);
+}
+
+function resolveReasoningAndTotal(params: {
+  totalInput: number | undefined;
+  comp: number | undefined;
+  total: number | undefined;
+  reasoning: number | undefined;
+  legacy: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+}): { anomaly?: CompareProviderUsage; canonicalTotal?: number } {
+  if (params.reasoning !== undefined && params.comp !== undefined && params.reasoning > params.comp) {
+    return { anomaly: buildAnomalyUsage("reasoning_exceeds_completion", params.legacy) };
+  }
+  const canonicalTotal =
+    params.totalInput !== undefined && params.comp !== undefined
+      ? safeAddInts([params.totalInput, params.comp])
+      : undefined;
+  if (canonicalTotal === null) {
+    return { anomaly: buildAnomalyUsage("canonical_total_overflow", params.legacy) };
+  }
+  if (params.total !== undefined && canonicalTotal !== undefined && params.total !== canonicalTotal) {
+    return { anomaly: buildAnomalyUsage("total_tokens_mismatch", params.legacy) };
+  }
+  return { canonicalTotal };
+}
+
+function finalizeOpenAiUsage(
+  promptP: ParsedSafeInt,
+  compP: ParsedSafeInt,
+  totalP: ParsedSafeInt,
+  cachedP: ParsedSafeInt,
+  reasoningP: ParsedSafeInt,
+  writeP: ParsedSafeInt,
+  legacy: { inputTokens?: number; outputTokens?: number; totalTokens?: number },
+): CompareProviderUsage {
+  const iVal = extractValidLegacyValue(promptP);
+  const rVal = extractValidLegacyValue(cachedP);
+  const wVal = extractValidLegacyValue(writeP);
+  const oVal = extractValidLegacyValue(compP);
+  const totalVal = extractValidLegacyValue(totalP);
+  const reasonVal = extractValidLegacyValue(reasoningP);
+
+  let uncached: number | undefined;
+  if (iVal !== undefined && (rVal !== undefined || wVal !== undefined)) {
+    const cacheSum = safeAddInts([rVal ?? 0, wVal ?? 0]);
+    if (cacheSum === null || cacheSum > iVal) {
+      return buildAnomalyUsage("cached_exceeds_prompt_tokens", legacy);
+    }
+    if (rVal !== undefined) {
+      uncached = iVal - cacheSum;
+      if (safeAddInts([uncached, rVal, wVal ?? 0]) !== iVal) {
+        return buildAnomalyUsage("prompt_split_mismatch", legacy);
+      }
+    }
+  }
+  const check = resolveReasoningAndTotal({
+    totalInput: iVal,
+    comp: oVal,
+    total: totalVal,
+    reasoning: reasonVal,
+    legacy,
+  });
+  if (check.anomaly) return check.anomaly;
+  const cacheHitRate = iVal !== undefined && rVal !== undefined && iVal > 0 ? rVal / iVal : undefined;
+  return {
+    ...legacy,
+    ...(rVal !== undefined ? { cachedInputTokens: rVal } : {}),
+    ...(iVal !== undefined ? { totalInputTokens: iVal } : {}),
+    ...(uncached !== undefined ? { uncachedInputTokens: uncached } : {}),
+    ...(wVal !== undefined ? { cacheWriteInputTokens: wVal } : {}),
+    ...(reasonVal !== undefined ? { reasoningOutputTokens: reasonVal } : {}),
+    ...(oVal !== undefined ? { canonicalOutputTokens: oVal } : {}),
+    ...(check.canonicalTotal !== undefined ? { canonicalTotalTokens: check.canonicalTotal } : {}),
+    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+    usageSemantics: "inclusive_prompt_tokens",
+    sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
+  };
+}
+
+function finalizeDeepSeekUsage(
+  promptP: ParsedSafeInt,
+  compP: ParsedSafeInt,
+  totalP: ParsedSafeInt,
+  detailsCachedP: ParsedSafeInt,
+  reasoningP: ParsedSafeInt,
+  hitP: ParsedSafeInt,
+  missP: ParsedSafeInt,
+  legacy: { inputTokens?: number; outputTokens?: number; totalTokens?: number },
+): CompareProviderUsage {
+  const promptVal = extractValidLegacyValue(promptP);
+  const oVal = extractValidLegacyValue(compP);
+  const totalVal = extractValidLegacyValue(totalP);
+  const detailCached = extractValidLegacyValue(detailsCachedP);
+  const reasonVal = extractValidLegacyValue(reasoningP);
+  const hitVal = extractValidLegacyValue(hitP);
+  const missVal = extractValidLegacyValue(missP);
+
+  if (hitVal !== undefined && detailCached !== undefined && hitVal !== detailCached) {
+    return buildAnomalyUsage("conflicting_cached_tokens", legacy);
+  }
+  const rVal = hitVal ?? detailCached;
+  let iVal = promptVal;
+  if (hitVal !== undefined && missVal !== undefined) {
+    const sum = safeAddInts([hitVal, missVal]);
+    if (sum === null) return buildAnomalyUsage("deepseek_prompt_overflow", legacy);
+    if (promptVal !== undefined && sum !== promptVal) {
+      return buildAnomalyUsage("deepseek_prompt_sum_mismatch", legacy);
+    }
+    iVal = promptVal ?? sum;
+  } else if (iVal !== undefined && rVal !== undefined && rVal > iVal) {
+    return buildAnomalyUsage("cached_exceeds_prompt_tokens", legacy);
+  }
+  const uncached = missVal ?? (iVal !== undefined && rVal !== undefined ? iVal - rVal : undefined);
+  const check = resolveReasoningAndTotal({
+    totalInput: iVal,
+    comp: oVal,
+    total: totalVal,
+    reasoning: reasonVal,
+    legacy,
+  });
+  if (check.anomaly) return check.anomaly;
+  const cacheHitRate = iVal !== undefined && rVal !== undefined && iVal > 0 ? rVal / iVal : undefined;
+  return {
+    ...legacy,
+    ...(rVal !== undefined ? { cachedInputTokens: rVal } : {}),
+    ...(iVal !== undefined ? { totalInputTokens: iVal } : {}),
+    ...(uncached !== undefined ? { uncachedInputTokens: uncached } : {}),
+    ...(reasonVal !== undefined ? { reasoningOutputTokens: reasonVal } : {}),
+    ...(oVal !== undefined ? { canonicalOutputTokens: oVal } : {}),
+    ...(check.canonicalTotal !== undefined ? { canonicalTotalTokens: check.canonicalTotal } : {}),
+    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+    usageSemantics: "inclusive_prompt_tokens",
+    sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
+  };
+}
+
+function parseAnthropicCacheBreakdown(
+  rawCacheCreation: unknown,
+  writeVal: number | undefined,
+): { breakdown?: CacheWriteBreakdown; anomaly?: string } {
+  if (rawCacheCreation === undefined || rawCacheCreation === null) return {};
+  if (!isPlainRecord(rawCacheCreation)) return { anomaly: "invalid_cache_creation" };
+  const e5mP = parseNonNegativeSafeInt(rawCacheCreation.ephemeral_5m_input_tokens, "ephemeral_5m_input_tokens");
+  const e1hP = parseNonNegativeSafeInt(rawCacheCreation.ephemeral_1h_input_tokens, "ephemeral_1h_input_tokens");
+  const invalid = collectInvalidReason([e5mP, e1hP]);
+  if (invalid) return { anomaly: invalid };
+  if (!hasAnyPresent([e5mP, e1hP])) return {};
+  if (writeVal === undefined) return { anomaly: "missing_cache_creation_total" };
+  const e5m = extractValidLegacyValue(e5mP);
+  const e1h = extractValidLegacyValue(e1hP);
+  const sum = safeAddInts([e5m ?? 0, e1h ?? 0]);
+  if (sum === null || sum !== writeVal) return { anomaly: "cache_creation_ttl_mismatch" };
+  return {
+    breakdown: {
+      ...(e5m !== undefined ? { ephemeral5mTokens: e5m } : {}),
+      ...(e1h !== undefined ? { ephemeral1hTokens: e1h } : {}),
+    },
+  };
+}
+
+function normalizeAnthropicUsage(raw: Record<string, unknown>): CompareProviderUsage | null {
+  const inputP = parseNonNegativeSafeInt(raw.input_tokens, "input_tokens");
+  const outputP = parseNonNegativeSafeInt(raw.output_tokens, "output_tokens");
+  const readP = parseNonNegativeSafeInt(raw.cache_read_input_tokens, "cache_read_input_tokens");
+  const writeP = parseNonNegativeSafeInt(raw.cache_creation_input_tokens, "cache_creation_input_tokens");
+  const allFields = [inputP, outputP, readP, writeP];
+  if (!hasAnyPresent(allFields) && raw.cache_creation === undefined) return null;
+
+  const uVal = extractValidLegacyValue(inputP);
+  const oVal = extractValidLegacyValue(outputP);
+  const legacyTotal = uVal !== undefined && oVal !== undefined ? safeAddInts([uVal, oVal]) : undefined;
+  const legacy = {
+    inputTokens: uVal,
+    outputTokens: oVal,
+    totalTokens: legacyTotal !== null ? legacyTotal : undefined,
+  };
+  const invalid = collectInvalidReason(allFields);
+  if (invalid) return buildAnomalyUsage(invalid, legacy);
+  if (legacyTotal === null) return buildAnomalyUsage("anthropic_total_overflow", legacy);
+
+  const rVal = extractValidLegacyValue(readP);
+  const wVal = extractValidLegacyValue(writeP);
+  const ttl = parseAnthropicCacheBreakdown(raw.cache_creation, wVal);
+  if (ttl.anomaly) return buildAnomalyUsage(ttl.anomaly, legacy);
+
+  const hasAllInputParts = uVal !== undefined && rVal !== undefined && wVal !== undefined;
+  const totalInput = hasAllInputParts ? safeAddInts([uVal, rVal, wVal]) : undefined;
+  if (totalInput === null) return buildAnomalyUsage("anthropic_input_overflow", legacy);
+  const canonicalTotal =
+    totalInput !== undefined && oVal !== undefined ? safeAddInts([totalInput, oVal]) : undefined;
+  if (canonicalTotal === null) return buildAnomalyUsage("anthropic_canonical_total_overflow", legacy);
+  const cacheHitRate = totalInput !== undefined && rVal !== undefined && totalInput > 0 ? rVal / totalInput : undefined;
+
+  return {
+    ...legacy,
+    ...(rVal !== undefined ? { cachedInputTokens: rVal } : {}),
+    ...(totalInput !== undefined ? { totalInputTokens: totalInput } : {}),
+    ...(uVal !== undefined ? { uncachedInputTokens: uVal } : {}),
+    ...(wVal !== undefined ? { cacheWriteInputTokens: wVal } : {}),
+    ...(ttl.breakdown ? { cacheWriteBreakdown: ttl.breakdown } : {}),
+    ...(oVal !== undefined ? { canonicalOutputTokens: oVal } : {}),
+    ...(canonicalTotal !== undefined ? { canonicalTotalTokens: canonicalTotal } : {}),
+    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+    usageSemantics: "exclusive_input_tokens",
+    sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
+  };
+}
+
+function normalizeGeminiUsage(raw: Record<string, unknown>): CompareProviderUsage | null {
+  const promptP = parseNonNegativeSafeInt(raw.promptTokenCount, "promptTokenCount");
+  const candP = parseNonNegativeSafeInt(raw.candidatesTokenCount, "candidatesTokenCount");
+  const totalP = parseNonNegativeSafeInt(raw.totalTokenCount, "totalTokenCount");
+  const cachedP = parseNonNegativeSafeInt(raw.cachedContentTokenCount, "cachedContentTokenCount");
+  const thoughtsP = parseNonNegativeSafeInt(raw.thoughtsTokenCount, "thoughtsTokenCount");
+  const toolUseP = parseNonNegativeSafeInt(raw.toolUsePromptTokenCount, "toolUsePromptTokenCount");
+  const allFields = [promptP, candP, totalP, cachedP, thoughtsP, toolUseP];
+  if (!hasAnyPresent(allFields)) return null;
+
+  const legacy = {
+    inputTokens: extractValidLegacyValue(promptP),
+    outputTokens: extractValidLegacyValue(candP),
+    totalTokens: extractValidLegacyValue(totalP),
+  };
+  const invalid = collectInvalidReason(allFields);
+  if (invalid) return buildAnomalyUsage(invalid, legacy);
+
+  const iVal = legacy.inputTokens;
+  const cVal = legacy.outputTokens;
+  const totalVal = legacy.totalTokens;
+  const rVal = extractValidLegacyValue(cachedP);
+  const tVal = extractValidLegacyValue(thoughtsP);
+  const toolVal = extractValidLegacyValue(toolUseP);
+
+  if (iVal !== undefined && rVal !== undefined && rVal > iVal) {
+    return buildAnomalyUsage("cached_exceeds_prompt_tokens", legacy);
+  }
+  const uncached = iVal !== undefined && rVal !== undefined ? iVal - rVal : undefined;
+  const canonicalOutput = cVal !== undefined ? safeAddInts([cVal, tVal ?? 0]) : undefined;
+  if (canonicalOutput === null) return buildAnomalyUsage("gemini_output_overflow", legacy);
+  const canonicalTotal =
+    iVal !== undefined && canonicalOutput !== undefined ? safeAddInts([iVal, toolVal ?? 0, canonicalOutput]) : undefined;
+  if (canonicalTotal === null) return buildAnomalyUsage("gemini_total_overflow", legacy);
+  if (totalVal !== undefined && canonicalTotal !== undefined && totalVal !== canonicalTotal) {
+    return buildAnomalyUsage("total_tokens_mismatch", legacy);
+  }
+  const cacheHitRate = iVal !== undefined && rVal !== undefined && iVal > 0 ? rVal / iVal : undefined;
+  return {
+    ...legacy,
+    ...(rVal !== undefined ? { cachedInputTokens: rVal } : {}),
+    ...(iVal !== undefined ? { totalInputTokens: iVal } : {}),
+    ...(uncached !== undefined ? { uncachedInputTokens: uncached } : {}),
+    ...(toolVal !== undefined ? { toolUsePromptTokens: toolVal } : {}),
+    ...(tVal !== undefined ? { reasoningOutputTokens: tVal } : {}),
+    ...(canonicalOutput !== undefined ? { canonicalOutputTokens: canonicalOutput } : {}),
+    ...(canonicalTotal !== undefined ? { canonicalTotalTokens: canonicalTotal } : {}),
+    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+    usageSemantics: "inclusive_prompt_tokens",
+    sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
+  };
+}
+
+/** Normalizes raw provider usage payloads into canonical B+ token semantics without rounding or clamping. */
+export function normalizeProviderUsage(
+  family: ProviderUsageFamily,
+  raw: unknown,
+): CompareProviderUsage | null {
+  if (!isPlainRecord(raw)) return null;
+  if (family === "anthropic") return normalizeAnthropicUsage(raw);
+  if (family === "gemini") return normalizeGeminiUsage(raw);
+  const isDeepSeek =
+    family === "deepseek" ||
+    raw.prompt_cache_hit_tokens !== undefined ||
+    raw.prompt_cache_miss_tokens !== undefined;
+  return normalizeOpenAiLikeUsage(raw, isDeepSeek);
+}
+
+/** Validates and passes through an already-normalized CompareProviderUsage object from upstream AG-UI events. */
+export function passthroughNormalizedUsage(raw: unknown): CompareProviderUsage | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainRecord(raw)) return buildAnomalyUsage("invalid_upstream_usage");
+  const keys = Object.keys(raw).filter((key) => key !== "sourceNote");
+  if (keys.length === 0) return null;
+  const candidate = { ...raw, sourceNote: PROVIDER_USAGE_SOURCE_NOTE };
+  const parsed = CompareProviderUsageSchema.safeParse(candidate);
+  if (!parsed.success) return buildAnomalyUsage("invalid_upstream_usage");
+  const u = parsed.data;
+  if (u.usageSemantics === "unknown" || u.usageAnomaly !== undefined) return u;
+  if (
+    u.totalInputTokens !== undefined &&
+    u.cachedInputTokens !== undefined &&
+    u.cachedInputTokens > u.totalInputTokens
+  ) {
+    return buildAnomalyUsage("cached_exceeds_total_input", {
+      inputTokens: u.inputTokens,
+      outputTokens: u.outputTokens,
+      totalTokens: u.totalTokens,
+    });
+  }
+  if (
+    u.totalInputTokens !== undefined &&
+    u.uncachedInputTokens !== undefined &&
+    u.cachedInputTokens !== undefined &&
+    safeAddInts([u.uncachedInputTokens, u.cachedInputTokens, u.cacheWriteInputTokens ?? 0]) !==
+      u.totalInputTokens
+  ) {
+    return buildAnomalyUsage("canonical_input_sum_mismatch", {
+      inputTokens: u.inputTokens,
+      outputTokens: u.outputTokens,
+      totalTokens: u.totalTokens,
+    });
+  }
+  return u;
+}
+
+/** Classifies whether a normalized usage object is complete enough for deterministic billing. */
+export function classifyUsageStatus(
+  usage: CompareProviderUsage | null | undefined,
+): UsageCompletenessStatus {
+  if (!usage) return "missing";
+  if (usage.usageSemantics === "unknown" || usage.usageAnomaly !== undefined) {
+    return "anomaly";
+  }
+  const hasCore =
+    usage.totalInputTokens !== undefined &&
+    usage.uncachedInputTokens !== undefined &&
+    usage.cachedInputTokens !== undefined &&
+    usage.canonicalOutputTokens !== undefined;
+  if (!hasCore) return "partial";
+  if (usage.usageSemantics === "exclusive_input_tokens" && usage.cacheWriteInputTokens === undefined) {
+    return "partial";
+  }
+  return "complete";
+}
+
+/** Returns initial pricingStatus before a pricing table is applied. */
+export function initialPricingStatusForUsage(
+  status: UsageCompletenessStatus,
+): ProviderPricingStatus {
+  if (status === "anomaly") return "anomaly";
+  if (status === "partial" || status === "missing") return "incomplete_usage";
+  return "pending";
+}
+
+/** Aggregates batch/lane cache hit rate strictly as sum(cached) / sum(totalInput) with reporting coverage. */
+export function aggregateCacheUsage(
+  usages: readonly (CompareProviderUsage | null | undefined)[],
+): CacheUsageAggregate {
+  let totalCachedInputTokens = 0;
+  let totalInputTokens = 0;
+  let reportedTurns = 0;
+  for (const usage of usages) {
+    if (!usage || usage.usageSemantics === "unknown" || usage.usageAnomaly !== undefined) continue;
+    if (usage.cachedInputTokens === undefined || usage.totalInputTokens === undefined) continue;
+    const nextCached = safeAddInts([totalCachedInputTokens, usage.cachedInputTokens]);
+    const nextInput = safeAddInts([totalInputTokens, usage.totalInputTokens]);
+    if (nextCached === null || nextInput === null) continue;
+    totalCachedInputTokens = nextCached;
+    totalInputTokens = nextInput;
+    reportedTurns += 1;
+  }
+  const totalTurns = usages.length;
+  return {
+    totalCachedInputTokens,
+    totalInputTokens,
+    cacheHitRate: reportedTurns > 0 && totalInputTokens > 0 ? totalCachedInputTokens / totalInputTokens : null,
+    reportedTurns,
+    totalTurns,
+    cacheCoverage: totalTurns > 0 ? reportedTurns / totalTurns : 0,
+  };
+}
+
+function classifyAttemptErrorStatus(err: unknown, signal: AbortSignal): ProviderCallStatus {
+  if (signal.aborted) return "aborted";
+  const msg = err instanceof Error ? err.message : "";
+  if (/timed out|timeout|stalled/i.test(msg)) return "timeout";
+  if (/aborted/i.test(msg)) return "aborted";
+  return "error";
+}
+
+interface AttemptTracker {
+  readonly attempts: ProviderCallAttempt[];
+  record: (params: {
+    role: ProviderCallRole;
+    model: string | null;
+    status: ProviderCallStatus;
+    latencyMs: number;
+    usage: CompareProviderUsage | null;
+  }) => ProviderCallAttempt;
+}
+
+function createAttemptTracker(
+  onCallAttempt?: (attempt: ProviderCallAttempt) => void,
+): AttemptTracker {
+  const attempts: ProviderCallAttempt[] = [];
+  return {
+    attempts,
+    record(params) {
+      const usageStatus = classifyUsageStatus(params.usage);
+      const attempt: ProviderCallAttempt = {
+        callId: randomUUID(),
+        role: params.role,
+        model: params.model,
+        status: params.status,
+        latencyMs: Math.max(0, Math.round(params.latencyMs)),
+        usage: params.usage,
+        usageStatus,
+        pricingStatus: initialPricingStatusForUsage(usageStatus),
+      };
+      attempts.push(attempt);
+      onCallAttempt?.(attempt);
+      return attempt;
+    },
   };
 }
 
@@ -668,10 +1209,15 @@ function isUnsupportedStreamOptionsError(status: number, safeDetail: string): bo
 }
 
 interface OpenAiChatUsage {
-  prompt_tokens?: number;
-  completion_tokens?: number;
-  total_tokens?: number;
-  prompt_tokens_details?: { cached_tokens?: number };
+  prompt_tokens?: unknown;
+  completion_tokens?: unknown;
+  total_tokens?: unknown;
+  prompt_cache_hit_tokens?: unknown;
+  prompt_cache_miss_tokens?: unknown;
+  cache_write_tokens?: unknown;
+  cache_creation_input_tokens?: unknown;
+  prompt_tokens_details?: Record<string, unknown>;
+  completion_tokens_details?: Record<string, unknown>;
 }
 
 interface OpenAiChatPayload {
@@ -693,6 +1239,64 @@ interface OpenAiSseAccum {
   textBytes: number;
   sawDoneOrFinish: boolean;
   emittedDelta: boolean;
+}
+
+function mergeDefinedFields(
+  target: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+  keys: readonly string[],
+): void {
+  for (const key of keys) {
+    if (incoming[key] !== undefined) {
+      target[key] = incoming[key];
+    }
+  }
+}
+
+function mergeNestedRecord(
+  target: Record<string, unknown>,
+  key: string,
+  incoming: unknown,
+  nestedKeys: readonly string[],
+): void {
+  if (!isPlainRecord(incoming)) {
+    if (incoming !== undefined) target[key] = incoming;
+    return;
+  }
+  const existing = isPlainRecord(target[key]) ? target[key] : {};
+  mergeDefinedFields(existing, incoming, nestedKeys);
+  target[key] = existing;
+}
+
+const OPENAI_USAGE_TOP_KEYS = [
+  "prompt_tokens",
+  "completion_tokens",
+  "total_tokens",
+  "prompt_cache_hit_tokens",
+  "prompt_cache_miss_tokens",
+  "cache_write_tokens",
+  "cache_creation_input_tokens",
+] as const;
+
+const OPENAI_PROMPT_DETAIL_KEYS = [
+  "cached_tokens",
+  "cache_write_tokens",
+  "cache_creation_tokens",
+  "cache_write_input_tokens",
+  "cache_creation_input_tokens",
+] as const;
+
+/** Merges OpenAI/DeepSeek SSE usage chunks field-wise without double-counting. */
+export function mergeOpenAiUsage(
+  target: OpenAiChatUsage,
+  incoming: OpenAiChatUsage | undefined,
+): void {
+  if (!incoming || !isPlainRecord(incoming)) return;
+  const tgt = target as Record<string, unknown>;
+  const inc = incoming as Record<string, unknown>;
+  mergeDefinedFields(tgt, inc, OPENAI_USAGE_TOP_KEYS);
+  mergeNestedRecord(tgt, "prompt_tokens_details", inc.prompt_tokens_details, OPENAI_PROMPT_DETAIL_KEYS);
+  mergeNestedRecord(tgt, "completion_tokens_details", inc.completion_tokens_details, ["reasoning_tokens"]);
 }
 
 function applyOpenAiSseLine(
@@ -718,8 +1322,9 @@ function applyOpenAiSseLine(
   if (typeof chunk.model === "string" && chunk.model.trim()) {
     state.model = chunk.model;
   }
-  if (chunk.usage) {
-    state.usage = chunk.usage;
+  if (chunk.usage && isPlainRecord(chunk.usage)) {
+    state.usage ??= {};
+    mergeOpenAiUsage(state.usage, chunk.usage);
   }
   const finishReason = chunk.choices?.[0]?.finish_reason;
   if (typeof finishReason === "string" && finishReason.length > 0) {
@@ -867,16 +1472,16 @@ async function runWithEffortFallback<T>(params: {
   unsupportedModels: Set<string>;
   hasEffort: boolean;
   runWithEffort: () => Promise<T>;
-  runWithoutEffort: () => Promise<T>;
+  runWithoutEffort: (role: ProviderCallRole) => Promise<T>;
 }): Promise<{ value: T; effortApplied: boolean }> {
   if (!params.hasEffort || params.unsupportedModels.has(params.model)) {
-    return { value: await params.runWithoutEffort(), effortApplied: false };
+    return { value: await params.runWithoutEffort("primary"), effortApplied: false };
   }
   try {
     return { value: await params.runWithEffort(), effortApplied: true };
   } catch (err) {
     if (err instanceof HttpApiError && isUnsupportedEffortParamError(err.status, err.safeDetail)) {
-      const value = await params.runWithoutEffort();
+      const value = await params.runWithoutEffort("effort_retry");
       params.unsupportedModels.add(params.model);
       return { value, effortApplied: false };
     }
@@ -901,6 +1506,7 @@ interface OpenAiRequestContext {
   unsupportedStreamOptionsModels: Set<string>;
   maxCompletionTokensModels: Set<string>;
   legacyMaxTokensModels: Set<string>;
+  tracker: AttemptTracker;
 }
 
 async function postOpenAiChat(
@@ -909,57 +1515,94 @@ async function postOpenAiChat(
   tokenLimitField: OpenAiTokenLimitField,
   useStream: boolean,
   includeStreamOptions: boolean,
+  role: ProviderCallRole,
 ) {
-  return withProviderFetch({
-    fetchImpl: ctx.fetchImpl,
-    url: ctx.endpoint,
-    headers: ctx.headers,
-    body: {
+  const started = Date.now();
+  try {
+    const res = await withProviderFetch({
+      fetchImpl: ctx.fetchImpl,
+      url: ctx.endpoint,
+      headers: ctx.headers,
+      body: {
+        model: ctx.model,
+        messages: ctx.messages,
+        ...(useStream ? { stream: true } : {}),
+        ...(useStream && includeStreamOptions ? { stream_options: { include_usage: true } } : {}),
+        ...(ctx.maxTokens ? { [tokenLimitField]: ctx.maxTokens } : {}),
+        ...(includeEffort && ctx.mappedEffort ? { reasoning_effort: ctx.mappedEffort } : {}),
+      },
+      signal: ctx.signal,
+      timeoutMs: ctx.timeoutMs,
+      useStreamBudget: useStream,
+      errorPrefix: ctx.label,
+      secrets: ctx.secrets,
+      consume: (response, budget) =>
+        readOpenAiChatResponse({
+          response,
+          errorPrefix: ctx.label,
+          budget,
+          onDelta: useStream ? ctx.onDelta : undefined,
+        }),
+    });
+    const willFallback = ctx.wantStream && useStream && res.incompleteStream && !res.emittedDelta;
+    ctx.tracker.record({
+      role,
+      model: res.model ?? ctx.model,
+      status: willFallback ? "error" : "ok",
+      latencyMs: Date.now() - started,
+      usage: normalizeProviderUsage("openai", res.usage),
+    });
+    return res;
+  } catch (err) {
+    ctx.tracker.record({
+      role,
       model: ctx.model,
-      messages: ctx.messages,
-      ...(useStream ? { stream: true } : {}),
-      ...(useStream && includeStreamOptions ? { stream_options: { include_usage: true } } : {}),
-      ...(ctx.maxTokens ? { [tokenLimitField]: ctx.maxTokens } : {}),
-      ...(includeEffort && ctx.mappedEffort ? { reasoning_effort: ctx.mappedEffort } : {}),
-    },
-    signal: ctx.signal,
-    timeoutMs: ctx.timeoutMs,
-    useStreamBudget: useStream,
-    errorPrefix: ctx.label,
-    secrets: ctx.secrets,
-    consume: (response, budget) =>
-      readOpenAiChatResponse({
-        response,
-        errorPrefix: ctx.label,
-        budget,
-        onDelta: useStream ? ctx.onDelta : undefined,
-      }),
-  });
+      status: classifyAttemptErrorStatus(err, ctx.signal),
+      latencyMs: Date.now() - started,
+      usage: null,
+    });
+    throw err;
+  }
 }
 
 async function sendOpenAiWithStreamFallback(
   ctx: OpenAiRequestContext,
   includeEffort: boolean,
   tokenLimitField: OpenAiTokenLimitField,
+  baseRole: ProviderCallRole,
 ) {
   const includeStreamOptions = ctx.wantStream && !ctx.unsupportedStreamOptionsModels.has(ctx.model);
   let res;
   try {
-    res = await postOpenAiChat(ctx, includeEffort, tokenLimitField, ctx.wantStream, includeStreamOptions);
+    res = await postOpenAiChat(
+      ctx,
+      includeEffort,
+      tokenLimitField,
+      ctx.wantStream,
+      includeStreamOptions,
+      baseRole,
+    );
   } catch (err) {
     if (
       includeStreamOptions &&
       err instanceof HttpApiError &&
       isUnsupportedStreamOptionsError(err.status, err.safeDetail)
     ) {
-      res = await postOpenAiChat(ctx, includeEffort, tokenLimitField, ctx.wantStream, false);
+      res = await postOpenAiChat(
+        ctx,
+        includeEffort,
+        tokenLimitField,
+        ctx.wantStream,
+        false,
+        "primary_fallback",
+      );
       ctx.unsupportedStreamOptionsModels.add(ctx.model);
     } else {
       throw err;
     }
   }
   if (ctx.wantStream && res.incompleteStream && !res.emittedDelta) {
-    return postOpenAiChat(ctx, includeEffort, tokenLimitField, false, false);
+    return postOpenAiChat(ctx, includeEffort, tokenLimitField, false, false, "primary_fallback");
   }
   return res;
 }
@@ -967,6 +1610,7 @@ async function sendOpenAiWithStreamFallback(
 async function sendOpenAiWithTokenLimitFallback(
   ctx: OpenAiRequestContext,
   includeEffort: boolean,
+  baseRole: ProviderCallRole,
 ) {
   const field = resolveOpenAiTokenLimitField(
     ctx.model,
@@ -974,12 +1618,12 @@ async function sendOpenAiWithTokenLimitFallback(
     ctx.legacyMaxTokensModels,
   );
   try {
-    return await sendOpenAiWithStreamFallback(ctx, includeEffort, field);
+    return await sendOpenAiWithStreamFallback(ctx, includeEffort, field, baseRole);
   } catch (err) {
     if (!ctx.maxTokens || !(err instanceof HttpApiError)) throw err;
     const altField = getAlternateOpenAiTokenLimitField(field, err.status, err.safeDetail);
     if (!altField) throw err;
-    const res = await sendOpenAiWithStreamFallback(ctx, includeEffort, altField);
+    const res = await sendOpenAiWithStreamFallback(ctx, includeEffort, altField, "token_limit_retry");
     if (altField === "max_completion_tokens") {
       ctx.maxCompletionTokensModels.add(ctx.model);
       ctx.legacyMaxTokensModels.delete(ctx.model);
@@ -1052,6 +1696,7 @@ function createOpenAiCompatibleAdapter(params: {
         headers.authorization = `Bearer ${params.apiKey}`;
       }
       const messages = extractChatMessages(input.messages, input.systemInstruction);
+      const tracker = createAttemptTracker(input.onCallAttempt);
       const reqCtx: OpenAiRequestContext = {
         fetchImpl: params.fetchImpl,
         endpoint,
@@ -1069,13 +1714,14 @@ function createOpenAiCompatibleAdapter(params: {
         unsupportedStreamOptionsModels,
         maxCompletionTokensModels,
         legacyMaxTokensModels,
+        tracker,
       };
       const { value: data, effortApplied } = await runWithEffortFallback({
         model,
         unsupportedModels: unsupportedEffortModels,
         hasEffort: mappedEffort !== undefined,
-        runWithEffort: () => sendOpenAiWithTokenLimitFallback(reqCtx, true),
-        runWithoutEffort: () => sendOpenAiWithTokenLimitFallback(reqCtx, false),
+        runWithEffort: () => sendOpenAiWithTokenLimitFallback(reqCtx, true, "primary"),
+        runWithoutEffort: (role) => sendOpenAiWithTokenLimitFallback(reqCtx, false, role),
       });
       const text = data.text;
       if (!data.streamed && text) input.onDelta?.(text);
@@ -1086,21 +1732,19 @@ function createOpenAiCompatibleAdapter(params: {
         effortRequested: input.effort ?? null,
         effortApplied,
         durationMs: Date.now() - started,
-        providerUsage: normalizeUsage({
-          inputTokens: data.usage?.prompt_tokens,
-          outputTokens: data.usage?.completion_tokens,
-          totalTokens: data.usage?.total_tokens,
-          cachedInputTokens: data.usage?.prompt_tokens_details?.cached_tokens,
-        }),
+        providerUsage: normalizeProviderUsage("openai", data.usage),
+        attempts: tracker.attempts,
       };
     },
   };
 }
 
 interface AnthropicUsagePayload {
-  input_tokens?: number;
-  output_tokens?: number;
-  cache_read_input_tokens?: number;
+  input_tokens?: unknown;
+  output_tokens?: unknown;
+  cache_read_input_tokens?: unknown;
+  cache_creation_input_tokens?: unknown;
+  cache_creation?: Record<string, unknown>;
 }
 
 interface AnthropicResponsePayload {
@@ -1127,13 +1771,28 @@ interface AnthropicSseAccum {
   emittedDelta: boolean;
 }
 
-function mergeAnthropicUsage(target: AnthropicUsagePayload, incoming: AnthropicUsagePayload | undefined): void {
-  if (!incoming) return;
-  if (typeof incoming.input_tokens === "number") target.input_tokens = incoming.input_tokens;
-  if (typeof incoming.output_tokens === "number") target.output_tokens = incoming.output_tokens;
-  if (typeof incoming.cache_read_input_tokens === "number") {
-    target.cache_read_input_tokens = incoming.cache_read_input_tokens;
-  }
+const ANTHROPIC_USAGE_TOP_KEYS = [
+  "input_tokens",
+  "output_tokens",
+  "cache_read_input_tokens",
+  "cache_creation_input_tokens",
+] as const;
+
+const ANTHROPIC_CACHE_CREATION_KEYS = [
+  "ephemeral_5m_input_tokens",
+  "ephemeral_1h_input_tokens",
+] as const;
+
+/** Merges Anthropic SSE usage chunks field-wise, including cache creation TTL fields. */
+export function mergeAnthropicUsage(
+  target: AnthropicUsagePayload,
+  incoming: AnthropicUsagePayload | undefined,
+): void {
+  if (!incoming || !isPlainRecord(incoming)) return;
+  const tgt = target as Record<string, unknown>;
+  const inc = incoming as Record<string, unknown>;
+  mergeDefinedFields(tgt, inc, ANTHROPIC_USAGE_TOP_KEYS);
+  mergeNestedRecord(tgt, "cache_creation", inc.cache_creation, ANTHROPIC_CACHE_CREATION_KEYS);
 }
 
 function applyAnthropicSseLine(
@@ -1271,42 +1930,68 @@ function createAnthropicAdapter(params: {
         role: msg.role,
         content: msg.content,
       }));
-      const postMessage = (includeThinking: boolean, useStream: boolean) => {
+      const tracker = createAttemptTracker(input.onCallAttempt);
+      const postMessage = async (
+        includeThinking: boolean,
+        useStream: boolean,
+        role: ProviderCallRole,
+      ) => {
         const useThinking = includeThinking && thinkingBudget !== undefined;
         const maxTokens = resolveAnthropicMaxTokens(useThinking, thinkingBudget, input.maxTokens);
-        return withProviderFetch({
-          fetchImpl: params.fetchImpl,
-          url: "https://api.anthropic.com/v1/messages",
-          headers: {
-            "x-api-key": params.apiKey,
-            "anthropic-version": "2023-06-01",
-          },
-          body: {
+        const callStarted = Date.now();
+        try {
+          const res = await withProviderFetch({
+            fetchImpl: params.fetchImpl,
+            url: "https://api.anthropic.com/v1/messages",
+            headers: {
+              "x-api-key": params.apiKey,
+              "anthropic-version": "2023-06-01",
+            },
+            body: {
+              model,
+              max_tokens: maxTokens,
+              ...(useStream ? { stream: true } : {}),
+              ...(useThinking ? { thinking: { type: "enabled", budget_tokens: thinkingBudget } } : {}),
+              ...(systemText ? { system: systemText } : {}),
+              messages: formattedMessages,
+            },
+            signal: input.signal,
+            timeoutMs: input.timeoutMs,
+            useStreamBudget: useStream,
+            errorPrefix: "Anthropic",
+            secrets: params.secrets,
+            consume: (response, budget) =>
+              readAnthropicResponse({
+                response,
+                budget,
+                secrets: params.secrets,
+                onDelta: useStream ? input.onDelta : undefined,
+              }),
+          });
+          const willFallback = wantStream && useStream && res.incompleteStream && !res.emittedDelta;
+          tracker.record({
+            role,
+            model: res.model ?? model,
+            status: willFallback ? "error" : "ok",
+            latencyMs: Date.now() - callStarted,
+            usage: normalizeProviderUsage("anthropic", res.usage),
+          });
+          return res;
+        } catch (err) {
+          tracker.record({
+            role,
             model,
-            max_tokens: maxTokens,
-            ...(useStream ? { stream: true } : {}),
-            ...(useThinking ? { thinking: { type: "enabled", budget_tokens: thinkingBudget } } : {}),
-            ...(systemText ? { system: systemText } : {}),
-            messages: formattedMessages,
-          },
-          signal: input.signal,
-          timeoutMs: input.timeoutMs,
-          useStreamBudget: useStream,
-          errorPrefix: "Anthropic",
-          secrets: params.secrets,
-          consume: (response, budget) =>
-            readAnthropicResponse({
-              response,
-              budget,
-              secrets: params.secrets,
-              onDelta: useStream ? input.onDelta : undefined,
-            }),
-        });
+            status: classifyAttemptErrorStatus(err, input.signal),
+            latencyMs: Date.now() - callStarted,
+            usage: null,
+          });
+          throw err;
+        }
       };
-      const sendWithStreamFallback = async (includeThinking: boolean) => {
-        const res = await postMessage(includeThinking, wantStream);
+      const sendWithStreamFallback = async (includeThinking: boolean, baseRole: ProviderCallRole) => {
+        const res = await postMessage(includeThinking, wantStream, baseRole);
         if (wantStream && res.incompleteStream && !res.emittedDelta) {
-          return postMessage(includeThinking, false);
+          return postMessage(includeThinking, false, "primary_fallback");
         }
         return res;
       };
@@ -1314,15 +1999,11 @@ function createAnthropicAdapter(params: {
         model,
         unsupportedModels: unsupportedEffortModels,
         hasEffort: thinkingBudget !== undefined,
-        runWithEffort: () => sendWithStreamFallback(true),
-        runWithoutEffort: () => sendWithStreamFallback(false),
+        runWithEffort: () => sendWithStreamFallback(true, "primary"),
+        runWithoutEffort: (role) => sendWithStreamFallback(false, role),
       });
       const text = data.text;
       if (!data.streamed && text) input.onDelta?.(text);
-      const total =
-        typeof data.usage?.input_tokens === "number" && typeof data.usage?.output_tokens === "number"
-          ? data.usage.input_tokens + data.usage.output_tokens
-          : undefined;
       return {
         text,
         modelLabel: data.model ?? model,
@@ -1330,22 +2011,38 @@ function createAnthropicAdapter(params: {
         effortRequested: input.effort ?? null,
         effortApplied,
         durationMs: Date.now() - started,
-        providerUsage: normalizeUsage({
-          inputTokens: data.usage?.input_tokens,
-          outputTokens: data.usage?.output_tokens,
-          totalTokens: total,
-          cachedInputTokens: data.usage?.cache_read_input_tokens,
-        }),
+        providerUsage: normalizeProviderUsage("anthropic", data.usage),
+        attempts: tracker.attempts,
       };
     },
   };
 }
 
 interface GeminiUsageMetadata {
-  promptTokenCount?: number;
-  candidatesTokenCount?: number;
-  totalTokenCount?: number;
-  cachedContentTokenCount?: number;
+  promptTokenCount?: unknown;
+  candidatesTokenCount?: unknown;
+  totalTokenCount?: unknown;
+  cachedContentTokenCount?: unknown;
+  thoughtsTokenCount?: unknown;
+  toolUsePromptTokenCount?: unknown;
+}
+
+const GEMINI_USAGE_KEYS = [
+  "promptTokenCount",
+  "candidatesTokenCount",
+  "totalTokenCount",
+  "cachedContentTokenCount",
+  "thoughtsTokenCount",
+  "toolUsePromptTokenCount",
+] as const;
+
+/** Merges Gemini SSE usageMetadata chunks field-wise, preserving thoughts and tool-use counters. */
+export function mergeGeminiUsageMetadata(
+  target: GeminiUsageMetadata,
+  incoming: GeminiUsageMetadata | undefined,
+): void {
+  if (!incoming || !isPlainRecord(incoming)) return;
+  mergeDefinedFields(target as Record<string, unknown>, incoming as Record<string, unknown>, GEMINI_USAGE_KEYS);
 }
 
 interface GeminiResponsePayload {
@@ -1399,8 +2096,9 @@ function applyGeminiSseLine(
     );
     throw new Error(`Gemini stream error: ${detail}`);
   }
-  if (chunk.usageMetadata) {
-    state.usageMetadata = chunk.usageMetadata;
+  if (chunk.usageMetadata && isPlainRecord(chunk.usageMetadata)) {
+    state.usageMetadata ??= {};
+    mergeGeminiUsageMetadata(state.usageMetadata, chunk.usageMetadata);
   }
   const finishReason = chunk.candidates?.[0]?.finishReason;
   if (typeof finishReason === "string" && finishReason.length > 0) {
@@ -1500,7 +2198,12 @@ function createGeminiAdapter(params: {
         role: msg.role === "assistant" ? "model" : "user",
         parts: [{ text: msg.content }],
       }));
-      const postContent = (includeThinking: boolean, useStream: boolean) => {
+      const tracker = createAttemptTracker(input.onCallAttempt);
+      const postContent = async (
+        includeThinking: boolean,
+        useStream: boolean,
+        role: ProviderCallRole,
+      ) => {
         const useThinking = includeThinking && effectiveThinkingBudget !== undefined;
         const generationConfig: Record<string, unknown> = {};
         if (requestedMaxTokens !== undefined) {
@@ -1512,36 +2215,57 @@ function createGeminiAdapter(params: {
         if (useThinking) {
           generationConfig.thinkingConfig = { thinkingBudget: effectiveThinkingBudget };
         }
-        return withProviderFetch({
-          fetchImpl: params.fetchImpl,
-          url: useStream ? streamEndpoint : nonStreamEndpoint,
-          headers: {
-            // Pass API key via header instead of query string to prevent URL/log exposure.
-            "x-goog-api-key": params.apiKey,
-          },
-          body: {
-            ...(systemText ? { system_instruction: { parts: [{ text: systemText }] } } : {}),
-            ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
-            contents,
-          },
-          signal: input.signal,
-          timeoutMs: input.timeoutMs,
-          useStreamBudget: useStream,
-          errorPrefix: "Gemini",
-          secrets: params.secrets,
-          consume: (response, budget) =>
-            readGeminiResponse({
-              response,
-              budget,
-              secrets: params.secrets,
-              onDelta: useStream ? input.onDelta : undefined,
-            }),
-        });
+        const callStarted = Date.now();
+        try {
+          const res = await withProviderFetch({
+            fetchImpl: params.fetchImpl,
+            url: useStream ? streamEndpoint : nonStreamEndpoint,
+            headers: {
+              // Pass API key via header instead of query string to prevent URL/log exposure.
+              "x-goog-api-key": params.apiKey,
+            },
+            body: {
+              ...(systemText ? { system_instruction: { parts: [{ text: systemText }] } } : {}),
+              ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
+              contents,
+            },
+            signal: input.signal,
+            timeoutMs: input.timeoutMs,
+            useStreamBudget: useStream,
+            errorPrefix: "Gemini",
+            secrets: params.secrets,
+            consume: (response, budget) =>
+              readGeminiResponse({
+                response,
+                budget,
+                secrets: params.secrets,
+                onDelta: useStream ? input.onDelta : undefined,
+              }),
+          });
+          const willFallback = wantStream && useStream && res.incompleteStream && !res.emittedDelta;
+          tracker.record({
+            role,
+            model,
+            status: willFallback ? "error" : "ok",
+            latencyMs: Date.now() - callStarted,
+            usage: normalizeProviderUsage("gemini", res.usageMetadata),
+          });
+          return res;
+        } catch (err) {
+          tracker.record({
+            role,
+            model,
+            status: classifyAttemptErrorStatus(err, input.signal),
+            latencyMs: Date.now() - callStarted,
+            usage: null,
+          });
+          throw err;
+        }
       };
-      const sendWithStreamFallback = async (includeThinking: boolean) => {
-        const res = await postContent(includeThinking, wantStream);
+      const sendWithStreamFallback = async (includeThinking: boolean, baseRole: ProviderCallRole) => {
+        const res = await postContent(includeThinking, wantStream, baseRole);
         if (wantStream && res.incompleteStream && !res.emittedDelta) {
-          return postContent(includeThinking, false);
+          return postContent(includeThinking, false, "primary_fallback");
         }
         return res;
       };
@@ -1549,8 +2273,8 @@ function createGeminiAdapter(params: {
         model,
         unsupportedModels: unsupportedEffortModels,
         hasEffort: effectiveThinkingBudget !== undefined,
-        runWithEffort: () => sendWithStreamFallback(true),
-        runWithoutEffort: () => sendWithStreamFallback(false),
+        runWithEffort: () => sendWithStreamFallback(true, "primary"),
+        runWithoutEffort: (role) => sendWithStreamFallback(false, role),
       });
       const text = data.text;
       if (!data.streamed && text) input.onDelta?.(text);
@@ -1561,12 +2285,8 @@ function createGeminiAdapter(params: {
         effortRequested: input.effort ?? null,
         effortApplied,
         durationMs: Date.now() - started,
-        providerUsage: normalizeUsage({
-          inputTokens: data.usageMetadata?.promptTokenCount,
-          outputTokens: data.usageMetadata?.candidatesTokenCount,
-          totalTokens: data.usageMetadata?.totalTokenCount,
-          cachedInputTokens: data.usageMetadata?.cachedContentTokenCount,
-        }),
+        providerUsage: normalizeProviderUsage("gemini", data.usageMetadata),
+        attempts: tracker.attempts,
       };
     },
   };
@@ -1582,13 +2302,31 @@ function applyUpstreamSnapshot(
   snapshot: Record<string, unknown>,
   state: UpstreamStreamState,
 ): void {
-  const snapUsage = snapshot.providerUsage as Record<string, unknown> | undefined;
-  const maybeUsage = snapUsage ? normalizeUsage(snapUsage) : null;
-  if (maybeUsage) {
-    state.providerUsage = maybeUsage;
+  if ("providerUsage" in snapshot) {
+    const maybeUsage = passthroughNormalizedUsage(snapshot.providerUsage);
+    if (maybeUsage) {
+      state.providerUsage = maybeUsage;
+    }
   }
   if (typeof snapshot.modelLabel === "string" && snapshot.modelLabel.length > 0) {
     state.modelLabel = snapshot.modelLabel;
+  }
+}
+
+function applyUpstreamStateDelta(
+  delta: readonly JsonPatchOp[],
+  state: UpstreamStreamState,
+): void {
+  for (const op of delta) {
+    if (op.op !== "add" && op.op !== "replace") continue;
+    if (op.path === "/providerUsage") {
+      const maybeUsage = passthroughNormalizedUsage(op.value);
+      if (maybeUsage) {
+        state.providerUsage = maybeUsage;
+      }
+    } else if (op.path === "/modelLabel" && typeof op.value === "string" && op.value.length > 0) {
+      state.modelLabel = op.value;
+    }
   }
 }
 
@@ -1604,6 +2342,8 @@ function applyUpstreamAgUiEvents(
       onDelta?.(event.delta);
     } else if (event.type === "STATE_SNAPSHOT") {
       applyUpstreamSnapshot(event.snapshot, state);
+    } else if (event.type === "STATE_DELTA") {
+      applyUpstreamStateDelta(event.delta, state);
     } else if (event.type === "RUN_ERROR") {
       throw new Error(redactBridgeSecrets(event.message, secrets));
     }
@@ -1691,6 +2431,7 @@ function createAgUiUpstreamAdapter(params: {
     },
     async runTurn(input) {
       const started = Date.now();
+      const tracker = createAttemptTracker(input.onCallAttempt);
       const payload: AgUiRunInput = {
         threadId: input.threadId,
         runId: input.runId,
@@ -1733,6 +2474,22 @@ function createAgUiUpstreamAdapter(params: {
           validated.host,
           budget,
         );
+        tracker.record({
+          role: "primary",
+          model: state.modelLabel,
+          status: "ok",
+          latencyMs: Date.now() - started,
+          usage: state.providerUsage,
+        });
+      } catch (err) {
+        tracker.record({
+          role: "primary",
+          model: validated.host,
+          status: classifyAttemptErrorStatus(err, input.signal),
+          latencyMs: Date.now() - started,
+          usage: null,
+        });
+        throw err;
       } finally {
         budget.dispose();
       }
@@ -1741,6 +2498,7 @@ function createAgUiUpstreamAdapter(params: {
         modelLabel: state.modelLabel,
         durationMs: Date.now() - started,
         providerUsage: state.providerUsage,
+        attempts: tracker.attempts,
       };
     },
   };
@@ -1975,43 +2733,66 @@ function createCliAdapter(params: {
     descriptor,
     async runTurn(input) {
       const started = Date.now();
+      const tracker = createAttemptTracker(input.onCallAttempt);
       const requestedModel = assertValidRequestedModel(input.model);
       const effectiveModel = requestedModel && requestedModel !== params.id ? requestedModel : undefined;
       const mappedEffort =
         params.supportsEffort && !effortFlagUnsupported ? mapThreeLevelEffort(input.effort) : undefined;
       const prompt = buildCliPrompt(input.messages, input.systemInstruction);
-      const runWith = (effort?: ThreeLevelEffort) =>
-        runCliSubprocess({
-          binaryPath: params.binaryPath,
-          args: params.buildArgs(prompt, effectiveModel, effort),
-          env: buildMinimalCliEnv(params.sourceEnv, params.authEnvKeys),
-          timeoutMs: input.timeoutMs || params.timeoutMs,
-          signal: input.signal,
-          secrets: params.secrets,
-          ...(params.stdinPrompt ? { stdinText: prompt } : {}),
-          ...(input.onDelta ? { onDelta: input.onDelta } : {}),
-          platform: params.platform,
-        });
+      const runWith = async (effort: ThreeLevelEffort | undefined, role: ProviderCallRole) => {
+        const callStarted = Date.now();
+        try {
+          const out = await runCliSubprocess({
+            binaryPath: params.binaryPath,
+            args: params.buildArgs(prompt, effectiveModel, effort),
+            env: buildMinimalCliEnv(params.sourceEnv, params.authEnvKeys),
+            timeoutMs: input.timeoutMs || params.timeoutMs,
+            signal: input.signal,
+            secrets: params.secrets,
+            ...(params.stdinPrompt ? { stdinText: prompt } : {}),
+            ...(input.onDelta ? { onDelta: input.onDelta } : {}),
+            platform: params.platform,
+          });
+          tracker.record({
+            role,
+            model: effectiveModel ?? defaultModel,
+            status: "ok",
+            latencyMs: Date.now() - callStarted,
+            usage: null,
+          });
+          return out;
+        } catch (err) {
+          tracker.record({
+            role,
+            model: effectiveModel ?? defaultModel,
+            status: classifyAttemptErrorStatus(err, input.signal),
+            latencyMs: Date.now() - callStarted,
+            usage: null,
+          });
+          throw err;
+        }
+      };
       let output: string;
       if (mappedEffort) {
         try {
-          output = await runWith(mappedEffort);
+          output = await runWith(mappedEffort, "primary");
         } catch (err) {
           if (isUnsupportedCliEffortError(err)) {
-            output = await runWith(undefined);
+            output = await runWith(undefined, "effort_retry");
             effortFlagUnsupported = true;
           } else {
             throw err;
           }
         }
       } else {
-        output = await runWith(undefined);
+        output = await runWith(undefined, "primary");
       }
       return {
         text: output,
         modelLabel: effectiveModel ?? defaultModel,
         durationMs: Date.now() - started,
         providerUsage: null,
+        attempts: tracker.attempts,
       };
     },
   };
@@ -2048,27 +2829,47 @@ function createAcpAdapter(params: {
     },
     async runTurn(input) {
       const started = Date.now();
+      const tracker = createAttemptTracker(input.onCallAttempt);
       const requestedModel = assertValidRequestedModel(input.model);
       const effectiveModel = requestedModel && requestedModel !== params.id ? requestedModel : undefined;
       const prompt = buildCliPrompt(input.messages, input.systemInstruction);
-      const result = await runAcpPrompt({
-        binaryPath: params.binaryPath,
-        args: params.args,
-        env: buildMinimalCliEnv(params.sourceEnv, params.authEnvKeys),
-        prompt,
-        ...(effectiveModel ? { model: effectiveModel } : {}),
-        timeoutMs: input.timeoutMs || params.timeoutMs,
-        signal: input.signal,
-        secrets: params.secrets,
-        onDelta: input.onDelta,
-        platform: params.platform,
-      });
-      return {
-        text: result.text,
-        modelLabel: result.modelLabel ?? effectiveModel ?? defaultModel,
-        durationMs: Date.now() - started,
-        providerUsage: null,
-      };
+      try {
+        const result = await runAcpPrompt({
+          binaryPath: params.binaryPath,
+          args: params.args,
+          env: buildMinimalCliEnv(params.sourceEnv, params.authEnvKeys),
+          prompt,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          timeoutMs: input.timeoutMs || params.timeoutMs,
+          signal: input.signal,
+          secrets: params.secrets,
+          onDelta: input.onDelta,
+          platform: params.platform,
+        });
+        tracker.record({
+          role: "primary",
+          model: result.modelLabel ?? effectiveModel ?? defaultModel,
+          status: "ok",
+          latencyMs: Date.now() - started,
+          usage: null,
+        });
+        return {
+          text: result.text,
+          modelLabel: result.modelLabel ?? effectiveModel ?? defaultModel,
+          durationMs: Date.now() - started,
+          providerUsage: null,
+          attempts: tracker.attempts,
+        };
+      } catch (err) {
+        tracker.record({
+          role: "primary",
+          model: effectiveModel ?? defaultModel,
+          status: classifyAttemptErrorStatus(err, input.signal),
+          latencyMs: Date.now() - started,
+          usage: null,
+        });
+        throw err;
+      }
     },
   };
 }

@@ -6,8 +6,10 @@ import {
   applyJsonPatch,
   COMPARE_REPLAY_SCENARIOS,
   CompareLaneStateSchema,
+  CompareProviderUsageSchema,
   encodeAgUiSseEvent,
   parseAgUiSseChunk,
+  PROVIDER_USAGE_SOURCE_NOTE,
   type AgUiEvent,
 } from "../../packages/ag-ui/index.ts";
 
@@ -65,6 +67,48 @@ describe("packages/ag-ui event codec and JSON patch", () => {
         forwardedProps: { lane: "pacehelm", apiKey: "sk-should-not-exist" },
       }).success,
     ).toBe(false);
+
+    expect(
+      AgUiRunInputSchema.safeParse({
+        threadId: "t1",
+        runId: "r1",
+        messages: [{ role: "user", content: "hello" }],
+        forwardedProps: {
+          lane: "raw",
+          pairId: "pair-1",
+          taskId: "task:alpha_1",
+          trialId: "trial.2",
+        },
+      }).success,
+    ).toBe(true);
+
+    expect(
+      AgUiRunInputSchema.safeParse({
+        threadId: "t1",
+        runId: "r1",
+        messages: [{ role: "user", content: "hello" }],
+        forwardedProps: { pairId: "../bad/id" },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      CompareProviderUsageSchema.safeParse({
+        inputTokens: 100,
+        outputTokens: 20,
+        totalInputTokens: 150,
+        uncachedInputTokens: 50,
+        cachedInputTokens: 60,
+        cacheWriteInputTokens: 40,
+        cacheWriteBreakdown: { ephemeral5mTokens: 30, ephemeral1hTokens: 10 },
+        toolUsePromptTokens: 12,
+        reasoningOutputTokens: 5,
+        canonicalOutputTokens: 25,
+        canonicalTotalTokens: 187,
+        cacheHitRate: 0.4,
+        usageSemantics: "exclusive_input_tokens",
+        sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
+      }).success,
+    ).toBe(true);
   });
 
   it("validates forwardedProps.model against CLI flag injection and invalid characters", () => {
@@ -141,7 +185,7 @@ describe("packages/ag-ui synthetic replay scenarios", () => {
     for (const scenario of COMPARE_REPLAY_SCENARIOS) {
       expect(scenario.provenance).toBe("synthetic");
       expect(scenario.modelCalled).toBe(false);
-      expect(scenario.packageVersion).toBe("0.5.4");
+      expect(scenario.packageVersion).toBe("0.5.5");
       expect(scenario.badge.en).toBe("Example replay · no model was called");
       expect(scenario.badge.zhHans).toBe("预置回放 · 未调用模型");
       expect(scenario.turns).toHaveLength(2);
