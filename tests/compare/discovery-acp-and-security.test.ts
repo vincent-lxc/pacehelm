@@ -747,7 +747,7 @@ describe("local runtime async probing and host compare.json config", () => {
 });
 
 describe("/health hygiene, POST /ag-ui/providers/rescan, forwardedProps.model, and /ui controls", () => {
-  it("reports dynamic 0.5.4 version, leaks no absolute paths/secrets, enforces rescan auth/single-flight/cooldown, rejects model injection, and renders /ui controls", async () => {
+  it("reports dynamic 0.5.5 version, leaks no absolute paths/secrets, enforces rescan auth/single-flight/cooldown, rejects model injection, and renders /ui controls", async () => {
     const dir = makeTempDir("pacehelm-srv-");
     const fakeCli = writeNodeScript(path.join(dir, "claude"), "console.log('ok');\n");
     let scanCalls = 0;
@@ -822,7 +822,7 @@ describe("/health hygiene, POST /ag-ui/providers/rescan, forwardedProps.model, a
       packageVersion: string;
       capabilities?: { rescan?: boolean };
     };
-    expect(parsedHealth.packageVersion).toBe("0.5.4");
+    expect(parsedHealth.packageVersion).toBe("0.5.5");
     expect(parsedHealth.capabilities?.rescan).toBe(true);
     expect(health.body).not.toContain(dir);
     expect(health.body).not.toMatch(/(?:\/tmp\/|\/home\/|\/Users\/|[A-Za-z]:\\\\)/);

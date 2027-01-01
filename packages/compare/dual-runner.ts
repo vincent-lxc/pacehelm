@@ -18,6 +18,8 @@ import {
   type LocalDeciderAnswer,
 } from "../core/index.ts";
 import type { TurnExecutionPolicy } from "../shared/policy-schema.ts";
+import type { BundleCallRecord, BundleErrorCode, BundleTurnRecord } from "./bundle.ts";
+import { COMPARE_BUNDLE_SCHEMA_VERSION } from "./bundle.ts";
 import {
   buildCompareCatalogModels,
   classifyCompareTurnWithCertainty,
@@ -28,7 +30,12 @@ import {
   type CompareDeterministicJudgeInput,
   type CompareJudgeCertainty,
 } from "./local-judge.ts";
-import type { CompareProviderAdapter } from "./providers.ts";
+import {
+  classifyUsageStatus,
+  initialPricingStatusForUsage,
+  type CompareProviderAdapter,
+  type ProviderCallAttempt,
+} from "./providers.ts";
 import {
   createStreamingSecretRedactor,
   redactBridgeSecrets,
@@ -65,18 +72,77 @@ interface ActivePacehelmRunContext {
   signal: AbortSignal;
   secrets: readonly string[];
   telemetry: JudgeTelemetryMeta;
+  judgeCalls: BundleCallRecord[];
 }
 
 export interface DualCompareRunnerOptions {
   providerTimeoutMs?: number;
   enableHttpModelJudge?: boolean;
   httpJudgeTimeoutMs?: number;
+  includeBundleText?: boolean;
+  tempRootDir?: string;
+  onTurnRecorded?: (record: BundleTurnRecord) => void | Promise<void>;
   localDecide?: (input: {
     kind: "pre" | "post";
     state: Record<string, unknown>;
     phase: "direct" | "clarifying" | "executing_isolated" | "verifying" | "awaiting_fix" | "awaiting_acceptance";
     signal: AbortSignal;
   }) => Promise<LocalDeciderAnswer | null>;
+}
+
+const MAX_BUNDLE_TEXT_LEN = 128 * 1024;
+
+function errorCodeToCallStatus(errCode: BundleErrorCode): BundleCallRecord["status"] {
+  if (errCode === "aborted") return "aborted";
+  if (errCode === "timeout") return "timeout";
+  return "error";
+}
+
+function classifyBundleErrorCode(err: unknown, signal: AbortSignal): BundleErrorCode {
+  if (signal.aborted) return "aborted";
+  const msg = err instanceof Error ? err.message : "";
+  if (/timed out|timeout|stalled/i.test(msg)) return "timeout";
+  if (/stream error/i.test(msg)) return "stream_error";
+  if (/HTTP\s+\d{3}/i.test(msg)) return "http_error";
+  if (/unavailable/i.test(msg)) return "unavailable";
+  if (/aborted/i.test(msg)) return "aborted";
+  return "provider_error";
+}
+
+function toBundleCallRecord(
+  attempt: ProviderCallAttempt,
+  roleOverride?: BundleCallRecord["role"],
+): BundleCallRecord {
+  return {
+    callId: attempt.callId,
+    role: roleOverride ?? attempt.role,
+    model: attempt.model,
+    status: attempt.status,
+    latencyMs: attempt.latencyMs,
+    usage: attempt.usage,
+    usageStatus: attempt.usageStatus,
+    pricingStatus: attempt.pricingStatus,
+  };
+}
+
+function buildFallbackCallRecord(params: {
+  role: BundleCallRecord["role"];
+  model: string | null;
+  status: BundleCallRecord["status"];
+  latencyMs: number;
+  usage: BundleCallRecord["usage"];
+}): BundleCallRecord {
+  const usageStatus = classifyUsageStatus(params.usage);
+  return {
+    callId: randomUUID(),
+    role: params.role,
+    model: params.model,
+    status: params.status,
+    latencyMs: Math.max(0, Math.round(params.latencyMs)),
+    usage: params.usage,
+    usageStatus,
+    pricingStatus: initialPricingStatusForUsage(usageStatus),
+  };
 }
 
 function emptyThreadState(): ThreadDualState {
@@ -303,6 +369,8 @@ export class DualCompareRunner {
   private readonly providerTimeoutMs: number;
   private readonly enableHttpModelJudge: boolean;
   private readonly httpJudgeTimeoutMs: number;
+  private readonly includeBundleText: boolean;
+  private readonly onTurnRecorded?: (record: BundleTurnRecord) => void | Promise<void>;
   private freshSeq = 0;
   private workerSeq = 0;
   private disposed = false;
@@ -311,9 +379,12 @@ export class DualCompareRunner {
     this.providerTimeoutMs = options.providerTimeoutMs ?? 60_000;
     this.enableHttpModelJudge = options.enableHttpModelJudge ?? true;
     this.httpJudgeTimeoutMs = options.httpJudgeTimeoutMs ?? DEFAULT_HTTP_JUDGE_TIMEOUT_MS;
-    this.dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacehelm-compare-state-"));
+    this.includeBundleText = options.includeBundleText === true;
+    this.onTurnRecorded = options.onTurnRecorded;
+    const tempRoot = options.tempRootDir ?? os.tmpdir();
+    this.dataDir = fs.mkdtempSync(path.join(tempRoot, "pacehelm-compare-state-"));
     fs.chmodSync(this.dataDir, 0o700);
-    this.emptyWorkspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacehelm-compare-workspace-"));
+    this.emptyWorkspaceDir = fs.mkdtempSync(path.join(tempRoot, "pacehelm-compare-workspace-"));
     fs.chmodSync(this.emptyWorkspaceDir, 0o700);
 
     this.store = new SessionLifecycleStore(this.dataDir, { flushDebounceMs: 250 });
@@ -479,6 +550,7 @@ export class DualCompareRunner {
     if (opts?.signal) signals.push(opts.signal);
     const compactJudgePrompt = buildCompactJudgePrompt(detInput, ctx.secrets);
     const judgeStart = Date.now();
+    const capturedAttempts: BundleCallRecord[] = [];
     try {
       const res = await ctx.provider.runTurn({
         threadId: `${threadId}-judge`,
@@ -489,9 +561,30 @@ export class DualCompareRunner {
         maxTokens: 1024,
         signal: AbortSignal.any(signals),
         timeoutMs: judgeTimeoutMs,
+        onCallAttempt: (attempt) => {
+          capturedAttempts.push(toBundleCallRecord(attempt, "aux_judge"));
+        },
       });
-      ctx.telemetry.judgeLatencyMs = Date.now() - judgeStart;
+      const latencyMs = Date.now() - judgeStart;
+      ctx.telemetry.judgeLatencyMs = latencyMs;
       const validJson = extractValidJudgeJsonText(res.text);
+      if (capturedAttempts.length === 0) {
+        capturedAttempts.push(
+          buildFallbackCallRecord({
+            role: "aux_judge",
+            model: res.responseModel ?? res.modelLabel ?? judgeModel,
+            status: validJson ? "ok" : "invalid_output",
+            latencyMs,
+            usage: res.providerUsage,
+          }),
+        );
+      } else if (!validJson) {
+        const last = capturedAttempts.at(-1);
+        if (last?.status === "ok") {
+          last.status = "invalid_output";
+        }
+      }
+      ctx.judgeCalls.push(...capturedAttempts);
       if (validJson) {
         this.httpJudgeConsecutiveFailures.delete(breakerKey);
         this.httpJudgeCooldownUntil.delete(breakerKey);
@@ -500,8 +593,22 @@ export class DualCompareRunner {
         ctx.telemetry.judgeSkipReason = null;
         return JSON.stringify(fused.verdict);
       }
-    } catch {
-      ctx.telemetry.judgeLatencyMs = Date.now() - judgeStart;
+    } catch (err) {
+      const latencyMs = Date.now() - judgeStart;
+      ctx.telemetry.judgeLatencyMs = latencyMs;
+      if (capturedAttempts.length === 0) {
+        const errCode = classifyBundleErrorCode(err, ctx.signal);
+        capturedAttempts.push(
+          buildFallbackCallRecord({
+            role: "aux_judge",
+            model: judgeModel,
+            status: errorCodeToCallStatus(errCode),
+            latencyMs,
+            usage: null,
+          }),
+        );
+      }
+      ctx.judgeCalls.push(...capturedAttempts);
       if (ctx.signal.aborted) {
         ctx.telemetry.judgeSkipReason = "aborted";
         return deterministicJson;
@@ -610,6 +717,9 @@ export class DualCompareRunner {
     });
 
     const safeUserPrompt = redactBridgeSecrets(userPrompt, secrets);
+    const requestedModel = input.forwardedProps?.model ?? provider.descriptor.defaultModel;
+    const primaryCalls: BundleCallRecord[] = [];
+    const callStarted = Date.now();
     let result;
     try {
       result = await provider.runTurn({
@@ -622,16 +732,65 @@ export class DualCompareRunner {
         onDelta: (delta) => {
           redactor.push(delta);
         },
+        onCallAttempt: (attempt) => {
+          primaryCalls.push(toBundleCallRecord(attempt));
+        },
       });
     } catch (err) {
       redactor.flush();
+      if (primaryCalls.length === 0) {
+        const errCode = classifyBundleErrorCode(err, signal);
+        primaryCalls.push(
+          buildFallbackCallRecord({
+            role: "primary",
+            model: requestedModel,
+            status: errorCodeToCallStatus(errCode),
+            latencyMs: Date.now() - callStarted,
+            usage: null,
+          }),
+        );
+      }
       st.rawHistory.push(
         { role: "user", content: safeUserPrompt },
         { role: "assistant", content: signal.aborted ? "[no response: timeout]" : "[no response: error]" },
       );
+      await this.recordBundleTurn({
+        input,
+        lane: "raw",
+        turnIndex: st.rawTurnCount - 1,
+        provider,
+        requestedModel,
+        effectiveModel: requestedModel,
+        responseModel: null,
+        effortRequested: null,
+        effortApplied: false,
+        action: "passthrough",
+        phase: "direct",
+        contextBoundary: "same_thread",
+        judgeSkipReason: "raw_lane",
+        judgeLatencyMs: null,
+        llmUsed: false,
+        certainty: null,
+        durationMs: Date.now() - callStarted,
+        errorCode: classifyBundleErrorCode(err, signal),
+        calls: primaryCalls,
+        safeUserPrompt,
+      });
       throw err;
     }
     redactor.flush();
+
+    if (primaryCalls.length === 0) {
+      primaryCalls.push(
+        buildFallbackCallRecord({
+          role: "primary",
+          model: result.responseModel ?? result.modelLabel ?? requestedModel,
+          status: "ok",
+          latencyMs: result.durationMs,
+          usage: result.providerUsage,
+        }),
+      );
+    }
 
     onEvent({ type: "TEXT_MESSAGE_END", messageId });
     const safeText = redactBridgeSecrets(result.text, secrets);
@@ -654,8 +813,8 @@ export class DualCompareRunner {
       name: COMPARE_TELEMETRY_EVENT_NAME,
       value: {
         lane: "raw",
-        requestedModel: input.forwardedProps?.model ?? provider.descriptor.defaultModel,
-        effectiveModel: input.forwardedProps?.model ?? provider.descriptor.defaultModel,
+        requestedModel,
+        effectiveModel: requestedModel,
         responseModel: result.responseModel ?? result.modelLabel,
         effortRequested: result.effortRequested ?? null,
         effortApplied: result.effortApplied ?? false,
@@ -664,6 +823,29 @@ export class DualCompareRunner {
         llmUsed: false,
         certainty: null,
       },
+    });
+    await this.recordBundleTurn({
+      input,
+      lane: "raw",
+      turnIndex: st.rawTurnCount - 1,
+      provider,
+      requestedModel,
+      effectiveModel: requestedModel,
+      responseModel: result.responseModel ?? result.modelLabel,
+      effortRequested: result.effortRequested ?? null,
+      effortApplied: result.effortApplied ?? false,
+      action: "passthrough",
+      phase: "direct",
+      contextBoundary: "same_thread",
+      judgeSkipReason: "raw_lane",
+      judgeLatencyMs: null,
+      llmUsed: false,
+      certainty: null,
+      durationMs: result.durationMs,
+      errorCode: null,
+      calls: primaryCalls,
+      safeUserPrompt,
+      safeReplyText: safeText,
     });
   }
 
@@ -690,6 +872,7 @@ export class DualCompareRunner {
       llmUsed: false,
       certainty: null,
     };
+    const judgeCalls: BundleCallRecord[] = [];
     this.activeRunContexts.set(input.threadId, {
       provider,
       requestedModel,
@@ -697,6 +880,7 @@ export class DualCompareRunner {
       signal,
       secrets,
       telemetry,
+      judgeCalls,
     });
     let outcome;
     try {
@@ -776,10 +960,9 @@ export class DualCompareRunner {
     });
 
     const safeUserPrompt = redactBridgeSecrets(userPrompt, secrets);
-    const effectiveTimeoutMs =
-      outcome.decision?.taskDifficulty === "deep_reasoning" && this.providerTimeoutMs >= 10_000
-        ? Math.max(this.providerTimeoutMs, 150_000)
-        : this.providerTimeoutMs;
+    const effectiveTimeoutMs = this.resolvePaceHelmTimeoutMs(outcome.decision?.taskDifficulty);
+    const primaryCalls: BundleCallRecord[] = [];
+    const callStarted = Date.now();
     let result;
     try {
       result = await provider.runTurn({
@@ -794,25 +977,46 @@ export class DualCompareRunner {
         onDelta: (delta) => {
           redactor.push(delta);
         },
+        onCallAttempt: (attempt) => {
+          primaryCalls.push(toBundleCallRecord(attempt));
+        },
       });
     } catch (err) {
       redactor.flush();
-      st.pacehelmHistory.push(
-        { role: "user", content: safeUserPrompt },
-        { role: "assistant", content: signal.aborted ? "[no response: timeout]" : "[no response: error]" },
-      );
-      await this.engine
-        .afterTurn({
-          botId: COMPARE_BOT_ID,
-          threadId: completionThreadId,
-          ok: false,
-          stopped: signal.aborted,
-          replyText: "",
-        })
-        .catch(() => {});
+      await this.handlePaceHelmTurnFailure({
+        err,
+        st,
+        input,
+        provider,
+        completionThreadId,
+        effectiveRequest,
+        resolvedModel: effectiveModel ?? effectiveRequest,
+        effort: effort ?? null,
+        action,
+        phase: snap.phase,
+        contextBoundary,
+        telemetry,
+        judgeCalls,
+        primaryCalls,
+        safeUserPrompt,
+        callStarted,
+        signal,
+      });
       throw err;
     }
     redactor.flush();
+
+    if (primaryCalls.length === 0) {
+      primaryCalls.push(
+        buildFallbackCallRecord({
+          role: "primary",
+          model: result.responseModel ?? result.modelLabel ?? effectiveModel ?? effectiveRequest,
+          status: "ok",
+          latencyMs: result.durationMs,
+          usage: result.providerUsage,
+        }),
+      );
+    }
 
     onEvent({ type: "TEXT_MESSAGE_END", messageId });
     const safeText = redactBridgeSecrets(result.text, secrets);
@@ -829,6 +1033,57 @@ export class DualCompareRunner {
       replyText: safeText,
     });
     const postSnap = this.store.getThread(input.threadId);
+    this.emitPaceHelmPostTurnEvents({
+      onEvent,
+      postSnap,
+      result,
+      effectiveRequest,
+      resolvedModel: effectiveModel ?? effectiveRequest,
+      effort: effort ?? null,
+      telemetry,
+    });
+    await this.recordBundleTurn({
+      input,
+      lane: "pacehelm",
+      turnIndex: st.pacehelmTurnCount - 1,
+      provider,
+      requestedModel: effectiveRequest,
+      effectiveModel: effectiveModel ?? effectiveRequest,
+      responseModel: result.responseModel ?? result.modelLabel,
+      effortRequested: result.effortRequested ?? effort ?? null,
+      effortApplied: result.effortApplied ?? false,
+      action,
+      phase: postSnap.phase,
+      contextBoundary,
+      judgeSkipReason: resolvePaceHelmJudgeSkipReason(telemetry),
+      judgeLatencyMs: telemetry.judgeLatencyMs,
+      llmUsed: telemetry.llmUsed,
+      certainty: telemetry.certainty,
+      durationMs: result.durationMs,
+      errorCode: null,
+      calls: [...judgeCalls, ...primaryCalls],
+      safeUserPrompt,
+      safeReplyText: safeText,
+    });
+  }
+
+  private resolvePaceHelmTimeoutMs(taskDifficulty: string | undefined): number {
+    if (taskDifficulty === "deep_reasoning" && this.providerTimeoutMs >= 10_000) {
+      return Math.max(this.providerTimeoutMs, 150_000);
+    }
+    return this.providerTimeoutMs;
+  }
+
+  private emitPaceHelmPostTurnEvents(params: {
+    onEvent: (event: AgUiEvent) => void;
+    postSnap: ReturnType<SessionLifecycleStore["getThread"]>;
+    result: Awaited<ReturnType<CompareProviderAdapter["runTurn"]>>;
+    effectiveRequest: string;
+    resolvedModel: string;
+    effort: string | null;
+    telemetry: JudgeTelemetryMeta;
+  }): void {
+    const { onEvent, postSnap, result, effectiveRequest, resolvedModel, effort, telemetry } = params;
     onEvent({
       type: "STATE_DELTA",
       delta: [
@@ -846,9 +1101,9 @@ export class DualCompareRunner {
       value: {
         lane: "pacehelm",
         requestedModel: effectiveRequest,
-        effectiveModel: effectiveModel ?? effectiveRequest,
+        effectiveModel: resolvedModel,
         responseModel: result.responseModel ?? result.modelLabel,
-        effortRequested: result.effortRequested ?? effort ?? null,
+        effortRequested: result.effortRequested ?? effort,
         effortApplied: result.effortApplied ?? false,
         judgeSkipReason: resolvePaceHelmJudgeSkipReason(telemetry),
         judgeLatencyMs: telemetry.judgeLatencyMs,
@@ -856,6 +1111,137 @@ export class DualCompareRunner {
         certainty: telemetry.certainty,
       },
     });
+  }
+
+  private async handlePaceHelmTurnFailure(params: {
+    err: unknown;
+    st: ThreadDualState;
+    input: AgUiRunInput;
+    provider: CompareProviderAdapter;
+    completionThreadId: string;
+    effectiveRequest: string;
+    resolvedModel: string;
+    effort: string | null;
+    action: string;
+    phase: string;
+    contextBoundary: CompareContextBoundary;
+    telemetry: JudgeTelemetryMeta;
+    judgeCalls: BundleCallRecord[];
+    primaryCalls: BundleCallRecord[];
+    safeUserPrompt: string;
+    callStarted: number;
+    signal: AbortSignal;
+  }): Promise<void> {
+    const errCode = classifyBundleErrorCode(params.err, params.signal);
+    if (params.primaryCalls.length === 0) {
+      params.primaryCalls.push(
+        buildFallbackCallRecord({
+          role: "primary",
+          model: params.resolvedModel,
+          status: errorCodeToCallStatus(errCode),
+          latencyMs: Date.now() - params.callStarted,
+          usage: null,
+        }),
+      );
+    }
+    params.st.pacehelmHistory.push(
+      { role: "user", content: params.safeUserPrompt },
+      { role: "assistant", content: params.signal.aborted ? "[no response: timeout]" : "[no response: error]" },
+    );
+    await this.engine
+      .afterTurn({
+        botId: COMPARE_BOT_ID,
+        threadId: params.completionThreadId,
+        ok: false,
+        stopped: params.signal.aborted,
+        replyText: "",
+      })
+      .catch(() => {});
+    await this.recordBundleTurn({
+      input: params.input,
+      lane: "pacehelm",
+      turnIndex: params.st.pacehelmTurnCount - 1,
+      provider: params.provider,
+      requestedModel: params.effectiveRequest,
+      effectiveModel: params.resolvedModel,
+      responseModel: null,
+      effortRequested: params.effort,
+      effortApplied: false,
+      action: params.action,
+      phase: params.phase,
+      contextBoundary: params.contextBoundary,
+      judgeSkipReason: resolvePaceHelmJudgeSkipReason(params.telemetry),
+      judgeLatencyMs: params.telemetry.judgeLatencyMs,
+      llmUsed: params.telemetry.llmUsed,
+      certainty: params.telemetry.certainty,
+      durationMs: Date.now() - params.callStarted,
+      errorCode: errCode,
+      calls: [...params.judgeCalls, ...params.primaryCalls],
+      safeUserPrompt: params.safeUserPrompt,
+    });
+  }
+
+  private async recordBundleTurn(params: {
+    input: AgUiRunInput;
+    lane: CompareLane;
+    turnIndex: number;
+    provider: CompareProviderAdapter;
+    requestedModel: string;
+    effectiveModel: string;
+    responseModel: string | null;
+    effortRequested: string | null;
+    effortApplied: boolean;
+    action: string;
+    phase: string;
+    contextBoundary: CompareContextBoundary;
+    judgeSkipReason: string | null;
+    judgeLatencyMs: number | null;
+    llmUsed: boolean;
+    certainty: CompareJudgeCertainty | null;
+    durationMs: number | null;
+    errorCode: BundleErrorCode | null;
+    calls: BundleCallRecord[];
+    safeUserPrompt: string;
+    safeReplyText?: string;
+  }): Promise<void> {
+    if (!this.onTurnRecorded) return;
+    const record: BundleTurnRecord = {
+      schemaVersion: COMPARE_BUNDLE_SCHEMA_VERSION,
+      threadId: params.input.threadId,
+      runId: params.input.runId,
+      ...(params.input.forwardedProps?.pairId ? { pairId: params.input.forwardedProps.pairId } : {}),
+      ...(params.input.forwardedProps?.taskId ? { taskId: params.input.forwardedProps.taskId } : {}),
+      ...(params.input.forwardedProps?.trialId ? { trialId: params.input.forwardedProps.trialId } : {}),
+      turnIndex: params.turnIndex,
+      lane: params.lane,
+      providerId: params.provider.descriptor.id,
+      transport: params.provider.descriptor.transport ?? null,
+      timestamp: new Date().toISOString(),
+      requestedModel: params.requestedModel,
+      effectiveModel: params.effectiveModel,
+      responseModel: params.responseModel,
+      effortRequested: params.effortRequested,
+      effortApplied: params.effortApplied,
+      action: params.action,
+      phase: params.phase,
+      contextBoundary: params.contextBoundary,
+      judgeSkipReason: params.judgeSkipReason,
+      judgeLatencyMs: params.judgeLatencyMs,
+      llmUsed: params.llmUsed,
+      certainty: params.certainty,
+      durationMs: params.durationMs,
+      errorCode: params.errorCode,
+      calls: params.calls,
+      ...(this.includeBundleText
+        ? {
+            userTextRedacted: params.safeUserPrompt.slice(0, MAX_BUNDLE_TEXT_LEN),
+            ...(params.safeReplyText !== undefined
+              ? { replyTextRedacted: params.safeReplyText.slice(0, MAX_BUNDLE_TEXT_LEN) }
+              : {}),
+          }
+        : {}),
+    };
+    await this.onTurnRecorded(record);
   }
 
   async undoAutoFresh(threadId: string): Promise<{ ok: boolean; canUndoFresh: boolean }> {

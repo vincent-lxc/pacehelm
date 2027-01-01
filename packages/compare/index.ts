@@ -1,4 +1,5 @@
 export * from "./acp-client.ts";
+export * from "./bundle.ts";
 export * from "./cli.ts";
 export * from "./config.ts";
 export * from "./discovery.ts";
@@ -6,6 +7,7 @@ export * from "./dual-runner.ts";
 export * from "./local-judge.ts";
 export * from "./open-browser.ts";
 export * from "./providers.ts";
+export * from "./regrade.ts";
 export * from "./security.ts";
 export * from "./server.ts";
 export * from "./version.ts";

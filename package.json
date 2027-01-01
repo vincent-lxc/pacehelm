@@ -1,6 +1,6 @@
 {
   "name": "@pacehelm/core",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "description": "Cache-safe session lifecycle control plane, adaptive verification loop, and dual-axis compute router for stateful AI agents.",
   "license": "Apache-2.0",
   "type": "module",
@@ -67,7 +67,7 @@
     "replay": "node examples/minimal-agent/replay.ts",
     "example": "node examples/minimal-agent/demo.ts",
     "bench:traces": "node examples/trace-benchmark/run.ts",
-    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm pack:smoke && pnpm example && pnpm replay && pnpm bench:traces"
+    "check": "pnpm lint && pnpm typecheck && pnpm test && node benchmarks/v0.5.3-r10/verify.mjs && pnpm build && pnpm pack:smoke && pnpm example && pnpm replay && pnpm bench:traces"
   },
   "dependencies": {
     "zod": "4.6.7"

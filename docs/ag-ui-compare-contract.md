@@ -1,7 +1,7 @@
 # PaceHelm AG-UI Compare Contract (`ag-ui-compare-v1`)
 
 > Contract version: `ag-ui-compare-v1`  
-> Baseline package version: `@pacehelm/core@0.5.4`
+> Baseline package version: `@pacehelm/core@0.5.5`
 
 This document defines the wire contract between the `pacehelm.org/compare` client (and the local fallback UI served at `/ui`) and the local loopback bridge CLI:
 
@@ -14,7 +14,8 @@ PaceHelm speaks the **AG-UI event stream** (`HTTP POST` in, `text/event-stream` 
 ## 1. CLI Options & Safe Output
 
 ```bash
-npx @pacehelm/core compare [--port 4789] [--ag-ui-url <url>] [--ollama-url <url>] [--config <path>] [--acp <id>=<binary>] [--allow-non-readonly-cli] [--no-auto-probe-local] [--no-open] [--allow-origin <origin>]
+npx @pacehelm/core compare [--port 4789] [--ag-ui-url <url>] [--ollama-url <url>] [--config <path>] [--acp <id>=<binary>] [--allow-non-readonly-cli] [--no-auto-probe-local] [--no-open] [--save-bundle <dir>] [--bundle-include-text] [--allow-origin <origin>]
+npx @pacehelm/core regrade --bundle <dir> [--pricing <pricing.json>] [--tie-band <0..5>] [--weights <c,s,k>] [--out <report.json>] [--attach-scores <scores.json> --lane-map <lane-map.json> [--out-bundle <derived-dir>]]
 ```
 
 - Always binds strictly to `127.0.0.1`. Any non-loopback bind host is rejected.
@@ -25,7 +26,9 @@ npx @pacehelm/core compare [--port 4789] [--ag-ui-url <url>] [--ollama-url <url>
 - `--allow-non-readonly-cli` explicitly unlocks discovered CLIs that lack native read-only flags and are not running over ACP. Without this flag, those entries stay visible as `available: false` and are rejected (`403`) on `POST /ag-ui/*`.
 - `--no-auto-probe-local` disables automatic async probing of local model servers (Ollama `127.0.0.1:11434/api/tags` and LM Studio `127.0.0.1:1234/v1/models`). Generic ports such as `8080` and `8000` are never blind-scanned; opt in explicitly via `LLAMA_SERVER_URL`, `VLLM_BASE_URL`, or `compare.json`.
 - `--no-open` disables automatic browser launch. By default, in interactive desktop terminals the CLI launches `http://127.0.0.1:<port>/pair` in the OS default browser (shell-free, strictly validated loopback URL with zero session tokens or `#hash` fragments in argv). It skips silently under `--no-open`, non-TTY / non-interactive runs, `CI`, SSH (`SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY`), or headless Linux (missing `DISPLAY` and `WAYLAND_DISPLAY`), and writes a static fallback hint to `stderr` on launch failure without leaking raw OS errors or local paths.
-- Detected provider descriptors expose names, kinds, capabilities, and model IDs only. Session tokens, API keys, proxy credentials, and local absolute paths are never written to `stdout`, `stderr`, `/health`, or SSE events.
+- `--save-bundle <dir>` (default off) writes an append-only `pacehelm-compare-bundle-v1` directory (`0o700` dir, `0o600` files, rejecting symlinks, non-empty dirs, repository source dirs, and nested bundles). By default **no prompt or reply text is saved** (`includesText: false`); pass `--bundle-include-text` only when secret-redacted transcripts are explicitly required (`includesText: true`). On shutdown, the bridge stops accepting new requests (`503`), waits for active runs, drains the single write queue, `fsync`s `turns.jsonl`, computes `turnsSha256`, and atomically publishes `manifest.json` (returning a non-zero exit code on write failure).
+- `pacehelm regrade` is dispatched strictly before bridge, network, browser, or credential initialization for offline deterministic re-evaluation (`inferenceCostUsd: 0`, `costBasis: "reference_estimate"`). It verifies `turnsSha256`, `turnCount`, `callsCount`, and global `callId` uniqueness (reported as SHA-256 consistency checking only — no external trust anchor). When attaching blind scores via `--attach-scores <scores.json> --lane-map <lane-map.json>`, it verifies canonical `lane-map.json` SHA-256 (covering Pass 2 lane swaps), enforces `r10-cap-v1` and `r10-tiebreak-v1` (3-pass median on dimension diff `> 1` or winner flip, else Pass 1/2 mean), requires per-dimension scores for `--weights`, allows `--tie-band` on complete paired overall scores (`|Δ| < tieBand` => tie, `0` stays tie), and outputs either a derived bundle (`--out-bundle`) or an atomic `manifest.json` update. Unpriced non-zero billable items or `partial`/`missing`/`anomaly` usage return `cost: null` with `unpricedItems[]` (never `$0`).
+- Detected provider descriptors expose names, kinds, capabilities, and model IDs only. Session tokens, API keys, proxy credentials, and local absolute paths are never written to `stdout`, `stderr`, `/health`, bundle files, or SSE events.
 
 ## 2. Pairing & Security Model
 
@@ -83,7 +86,10 @@ Request body (`AgUiRunInputSchema`):
   "forwardedProps": {
     "lane": "pacehelm",
     "providerId": "openai",
-    "model": "gpt-4.1-mini"
+    "model": "gpt-4.1-mini",
+    "pairId": "pair-1",
+    "taskId": "task-1",
+    "trialId": "trial-1"
   }
 }
 ```
@@ -123,7 +129,8 @@ Supported event types: `RUN_STARTED`, `TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTEN
 - `contextBoundary`: `"same_thread" | "fresh_turn" | "isolated_workspace"`
 - `modelLabel`: `string | null`
 - `durationMs`: `number | null`
-- `providerUsage`: `null` or `{ inputTokens?, outputTokens?, totalTokens?, cachedInputTokens?, sourceNote: "as reported by the provider for this run" }`
+- `providerUsage`: `null` or `{ inputTokens?, outputTokens?, totalTokens?, cachedInputTokens?, totalInputTokens?, uncachedInputTokens?, cacheWriteInputTokens?, cacheWriteBreakdown?: { ephemeral5mTokens?, ephemeral1hTokens? }, toolUsePromptTokens?, reasoningOutputTokens?, canonicalOutputTokens?, canonicalTotalTokens?, cacheHitRate?, usageSemantics?: "inclusive_prompt_tokens" | "exclusive_input_tokens" | "unknown", usageAnomaly?, sourceNote: "as reported by the provider for this run" }` (legacy v1 fields preserved per provider; unreported cache fields stay `undefined`, contradictory or non-integer counts set `usageSemantics: "unknown"` + `usageAnomaly` without clamping, and batch rates aggregate strictly as `ΣR / ΣI` with `cacheCoverage`).
+- `forwardedProps`: `.strict()` object accepting optional `lane`, `providerId`, `model`, `scenarioId`, and correlation IDs `pairId`, `taskId`, `trialId` (`/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/`).
 - `turnCount`: `number`
 - `summaryNote`: `string | null`
 
@@ -164,7 +171,7 @@ Starting in `@pacehelm/core@0.5.3`, each completed `raw` and `pacehelm` run emit
 ## 5. Provenance & Replay Rules
 
 - Preset scenarios exported by `COMPARE_REPLAY_SCENARIOS` (`@pacehelm/core/ag-ui`) and returned in `/health` are **isomorphic** to live SSE event streams.
-- Every preset scenario carries `provenance: "synthetic"`, `modelCalled: false`, `fixtureId`, `packageVersion: "0.5.4"`, and the badge `"Example replay · no model was called"` (`"预置回放 · 未调用模型"`).
+- Every preset scenario carries `provenance: "synthetic"`, `modelCalled: false`, `fixtureId`, `packageVersion: "0.5.5"`, and the badge `"Example replay · no model was called"` (`"预置回放 · 未调用模型"`).
 - Replay scenarios never include fabricated savings percentages, speedup multipliers, or win/loss scores.
 - Live runs carry `provenance: "live"` and report token counts only when returned by the provider, labeled `"as reported by the provider for this run"`.
 - Scenario order:
