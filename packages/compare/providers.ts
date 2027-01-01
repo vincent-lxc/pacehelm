@@ -826,15 +826,14 @@ function finalizeOpenAiUsage(params: {
 
 function resolveDeepSeekInputTotals(params: {
   promptVal: number | undefined;
-  hitVal: number | undefined;
   missVal: number | undefined;
   rVal: number | undefined;
   legacy: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
 }): { totalInput?: number; uncached?: number; anomaly?: CompareProviderUsage } {
-  const { promptVal, hitVal, missVal, rVal, legacy } = params;
+  const { promptVal, missVal, rVal, legacy } = params;
   let totalInput = promptVal;
-  if (hitVal !== undefined && missVal !== undefined) {
-    const sum = safeAddInts([hitVal, missVal]);
+  if (rVal !== undefined && missVal !== undefined) {
+    const sum = safeAddInts([rVal, missVal]);
     if (sum === null) return { anomaly: buildAnomalyUsage("deepseek_prompt_overflow", legacy) };
     if (promptVal !== undefined && sum !== promptVal) {
       return { anomaly: buildAnomalyUsage("deepseek_prompt_sum_mismatch", legacy) };
@@ -842,6 +841,8 @@ function resolveDeepSeekInputTotals(params: {
     totalInput = promptVal ?? sum;
   } else if (totalInput !== undefined && rVal !== undefined && rVal > totalInput) {
     return { anomaly: buildAnomalyUsage("cached_exceeds_prompt_tokens", legacy) };
+  } else if (totalInput !== undefined && missVal !== undefined && missVal > totalInput) {
+    return { anomaly: buildAnomalyUsage("uncached_exceeds_prompt_tokens", legacy) };
   }
   const uncached =
     missVal ?? (totalInput !== undefined && rVal !== undefined ? totalInput - rVal : undefined);
@@ -866,7 +867,6 @@ function finalizeDeepSeekUsage(params: {
   const rVal = hitVal ?? detailCached;
   const inputTotals = resolveDeepSeekInputTotals({
     promptVal: extractValidLegacyValue(params.promptP),
-    hitVal,
     missVal: extractValidLegacyValue(params.missP),
     rVal,
     legacy: params.legacy,
@@ -1063,6 +1063,39 @@ export function normalizeProviderUsage(
   return normalizeOpenAiLikeUsage(raw, isDeepSeek);
 }
 
+function findNormalizedUsageAnomaly(u: CompareProviderUsage): string | null {
+  if (
+    u.totalInputTokens !== undefined &&
+    u.cachedInputTokens !== undefined &&
+    u.cachedInputTokens > u.totalInputTokens
+  ) {
+    return "cached_exceeds_total_input";
+  }
+  if (
+    u.totalInputTokens !== undefined &&
+    u.uncachedInputTokens !== undefined &&
+    u.cachedInputTokens !== undefined &&
+    safeAddInts([u.uncachedInputTokens, u.cachedInputTokens, u.cacheWriteInputTokens ?? 0]) !==
+      u.totalInputTokens
+  ) {
+    return "canonical_input_sum_mismatch";
+  }
+  if (u.cacheWriteBreakdown !== undefined) {
+    const ttlSum = safeAddInts([
+      u.cacheWriteBreakdown.ephemeral5mTokens ?? 0,
+      u.cacheWriteBreakdown.ephemeral1hTokens ?? 0,
+    ]);
+    if (
+      u.cacheWriteInputTokens === undefined ||
+      ttlSum === null ||
+      ttlSum !== u.cacheWriteInputTokens
+    ) {
+      return "cache_creation_ttl_mismatch";
+    }
+  }
+  return null;
+}
+
 /** Validates and passes through an already-normalized CompareProviderUsage object from upstream AG-UI events. */
 export function passthroughNormalizedUsage(raw: unknown): CompareProviderUsage | null {
   if (raw === undefined || raw === null) return null;
@@ -1074,25 +1107,9 @@ export function passthroughNormalizedUsage(raw: unknown): CompareProviderUsage |
   if (!parsed.success) return buildAnomalyUsage("invalid_upstream_usage");
   const u = parsed.data;
   if (u.usageSemantics === "unknown" || u.usageAnomaly !== undefined) return u;
-  if (
-    u.totalInputTokens !== undefined &&
-    u.cachedInputTokens !== undefined &&
-    u.cachedInputTokens > u.totalInputTokens
-  ) {
-    return buildAnomalyUsage("cached_exceeds_total_input", {
-      inputTokens: u.inputTokens,
-      outputTokens: u.outputTokens,
-      totalTokens: u.totalTokens,
-    });
-  }
-  if (
-    u.totalInputTokens !== undefined &&
-    u.uncachedInputTokens !== undefined &&
-    u.cachedInputTokens !== undefined &&
-    safeAddInts([u.uncachedInputTokens, u.cachedInputTokens, u.cacheWriteInputTokens ?? 0]) !==
-      u.totalInputTokens
-  ) {
-    return buildAnomalyUsage("canonical_input_sum_mismatch", {
+  const anomaly = findNormalizedUsageAnomaly(u);
+  if (anomaly !== null) {
+    return buildAnomalyUsage(anomaly, {
       inputTokens: u.inputTokens,
       outputTokens: u.outputTokens,
       totalTokens: u.totalTokens,
@@ -1346,8 +1363,9 @@ function mergeDefinedFields(
   keys: readonly string[],
 ): void {
   for (const key of keys) {
-    if (incoming[key] !== undefined) {
-      target[key] = incoming[key];
+    const value = incoming[key];
+    if (value !== undefined && value !== null) {
+      target[key] = value;
     }
   }
 }
@@ -1359,7 +1377,7 @@ function mergeNestedRecord(
   nestedKeys: readonly string[],
 ): void {
   if (!isPlainRecord(incoming)) {
-    if (incoming !== undefined) target[key] = incoming;
+    if (incoming !== undefined && incoming !== null) target[key] = incoming;
     return;
   }
   const existing = isPlainRecord(target[key]) ? target[key] : {};

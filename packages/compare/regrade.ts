@@ -7,6 +7,7 @@ import {
   type ConfidenceInterval95,
 } from "../shared/routing-benchmark.ts";
 import {
+  assertNotRepoOrBundlePath,
   assertSafeBundleDirForWrite,
   assertSafeNonSymlinkPath,
   atomicWriteFileSync,
@@ -386,12 +387,17 @@ export function attachScoresToBundle(options: AttachScoresOptions): {
     return { targetBundleDir: absDerived, manifest: updatedManifest, scoresSha256, laneMappingSha256 };
   }
 
-  atomicWriteFileSync(path.join(loaded.bundleDir, "scores.json"), scoresData.raw, 0o600);
-  atomicWriteFileSync(path.join(loaded.bundleDir, "lane-map.json"), laneMapData.raw, 0o600);
+  atomicWriteFileSync(path.join(loaded.bundleDir, "scores.json"), scoresData.raw, 0o600, {
+    allowExistingBundleDir: true,
+  });
+  atomicWriteFileSync(path.join(loaded.bundleDir, "lane-map.json"), laneMapData.raw, 0o600, {
+    allowExistingBundleDir: true,
+  });
   atomicWriteFileSync(
     path.join(loaded.bundleDir, "manifest.json"),
     `${JSON.stringify(updatedManifest, null, 2)}\n`,
     0o600,
+    { allowExistingBundleDir: true },
   );
   return {
     targetBundleDir: loaded.bundleDir,
@@ -450,13 +456,30 @@ function computeCompleteCallCost(
   return { cost, missingRates };
 }
 
+function hasInvalidCacheWriteBreakdown(usage: NonNullable<BundleCallRecord["usage"]>): boolean {
+  const breakdown = usage.cacheWriteBreakdown;
+  if (!breakdown) return false;
+  const hasAnyField =
+    breakdown.ephemeral5mTokens !== undefined || breakdown.ephemeral1hTokens !== undefined;
+  if (!hasAnyField || usage.cacheWriteInputTokens === undefined) return true;
+  const e5m = breakdown.ephemeral5mTokens ?? 0;
+  const e1h = breakdown.ephemeral1hTokens ?? 0;
+  const sum = e5m + e1h;
+  return !Number.isSafeInteger(sum) || sum !== usage.cacheWriteInputTokens;
+}
+
 function priceSingleCall(
   call: BundleCallRecord,
   lane: "raw" | "pacehelm",
   pricingTable: PricingTable | null,
 ): { costUsd: number | null; unpriced?: UnpricedCallItem } {
   const usage = call.usage;
-  if (call.usageStatus === "anomaly" || usage?.usageSemantics === "unknown" || usage?.usageAnomaly) {
+  if (
+    call.usageStatus === "anomaly" ||
+    usage?.usageSemantics === "unknown" ||
+    usage?.usageAnomaly ||
+    (usage && hasInvalidCacheWriteBreakdown(usage))
+  ) {
     return {
       costUsd: null,
       unpriced: { callId: call.callId, lane, role: call.role, model: call.model, reason: "anomaly", missingRates: [] },
@@ -939,6 +962,53 @@ const DEFAULT_REGRADE_CLI_IO: RegradeCliIo = {
   stderr: (l) => console.error(l),
 };
 
+function isPathInsideDir(targetPath: string, dirPath: string): boolean {
+  return targetPath === dirPath || targetPath.startsWith(`${dirPath}${path.sep}`);
+}
+
+function tryRealpath(filePath: string): string {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+function validateRegradeOutPath(parsed: RegradeCliArgs): string | undefined {
+  if (!parsed.outPath) return undefined;
+  const absOut = assertSafeNonSymlinkPath(parsed.outPath, "report output path");
+  try {
+    const existing = fs.lstatSync(absOut);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error("Report output path must not be a symlink or non-file.");
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+  }
+  assertNotRepoOrBundlePath(path.dirname(absOut), "report output path");
+  const realOut = tryRealpath(absOut);
+  const protectedDirs = [parsed.bundleDir!, parsed.outBundleDir].filter(
+    (dir): dir is string => typeof dir === "string" && dir.length > 0,
+  );
+  for (const dir of protectedDirs) {
+    const absDir = path.resolve(dir);
+    const realDir = tryRealpath(absDir);
+    if (isPathInsideDir(absOut, absDir) || isPathInsideDir(realOut, realDir)) {
+      throw new Error("Refusing to write --out report inside a bundle directory.");
+    }
+  }
+  const protectedInputs = [parsed.pricingPath, parsed.attachScoresPath, parsed.laneMapPath].filter(
+    (p): p is string => typeof p === "string" && p.length > 0,
+  );
+  for (const inputPath of protectedInputs) {
+    const absInput = path.resolve(inputPath);
+    if (absOut === absInput || realOut === tryRealpath(absInput)) {
+      throw new Error("Refusing to overwrite an input file with --out.");
+    }
+  }
+  return absOut;
+}
+
 function executeRegradeCli(
   argv: readonly string[],
   io: RegradeCliIo,
@@ -955,6 +1025,7 @@ function executeRegradeCli(
     return { exitCode: 0 };
   }
   try {
+    const absOut = validateRegradeOutPath(parsed);
     let targetBundleDir = parsed.bundleDir!;
     if (parsed.attachScoresPath && parsed.laneMapPath) {
       const attached = attachScoresToBundle({
@@ -976,12 +1047,7 @@ function executeRegradeCli(
       laneMapPath: parsed.attachScoresPath ? undefined : parsed.laneMapPath,
     });
     const output = `${JSON.stringify(report, null, 2)}\n`;
-    if (parsed.outPath) {
-      const absOut = assertSafeNonSymlinkPath(parsed.outPath, "report output path");
-      const absBundle = path.resolve(targetBundleDir);
-      if (absOut === absBundle || absOut.startsWith(`${absBundle}${path.sep}`)) {
-        throw new Error("Refusing to write --out report inside the bundle directory.");
-      }
+    if (absOut) {
       atomicWriteFileSync(absOut, output, 0o600);
     } else {
       io.stdout(output.trimEnd());

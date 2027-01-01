@@ -2,7 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { PROVIDER_USAGE_SOURCE_NOTE, type CompareProviderUsage } from "../../packages/ag-ui/index.ts";
+import {
+  CompareProviderUsageSchema,
+  PROVIDER_USAGE_SOURCE_NOTE,
+  type CompareProviderUsage,
+} from "../../packages/ag-ui/index.ts";
 import {
   attachScoresToBundle,
   canonicalizeJson,
@@ -10,6 +14,7 @@ import {
   compareCodeUnits,
   CompareBundleWriter,
   computeLaneMappingSha256,
+  normalizeProviderUsage,
   parseCompareCliArgs,
   regradeCompareBundle,
   runCompareCli,
@@ -552,5 +557,233 @@ describe("offline pacehelm regrade pricing, attach-scores, and r10 arbitration",
     const helpPromise = runRegradeCli(["--help"], { stdout: () => {}, stderr: () => {} });
     expect(helpPromise).toBeInstanceOf(Promise);
     expect((await helpPromise).exitCode).toBe(0);
+  });
+
+  it("blocks regrade --out from overwriting original, third-party bundle, or input files (P1-1)", async () => {
+    const root = makeTmpDir("pacehelm-regrade-out-guard-");
+    const origDir = path.join(root, "orig");
+    const otherDir = path.join(root, "other");
+    const derivedDir = path.join(root, "derived");
+    for (const [dir, id] of [
+      [origDir, "orig-r"],
+      [otherDir, "other-r"],
+    ] as const) {
+      const w = new CompareBundleWriter({ dir });
+      await w.appendTurn(makeTurnRecord({ callId: id, pairId: "pair-1", lane: "raw" }));
+      await w.appendTurn(makeTurnRecord({ callId: `${id}-p`, pairId: "pair-1", lane: "pacehelm" }));
+      await w.finalize();
+    }
+    const origManifestPath = path.join(origDir, "manifest.json");
+    const otherManifestPath = path.join(otherDir, "manifest.json");
+    const mapPath = path.join(root, "lane-map.json");
+    const scoresPath = path.join(root, "scores.json");
+    const pricingPath = path.join(root, "pricing.json");
+    const entries: LaneMappingEntry[] = [{ pairId: "pair-1", pass: 1, laneX: "raw", laneY: "pacehelm" }];
+    fs.writeFileSync(mapPath, JSON.stringify({ schemaVersion: "pacehelm-lane-map-v1", entries }));
+    fs.writeFileSync(
+      scoresPath,
+      JSON.stringify({
+        schemaVersion: "pacehelm-scores-v1",
+        cappingRuleVersion: "r10-cap-v1",
+        tiebreakRuleVersion: "r10-tiebreak-v1",
+        laneMappingSha256: computeLaneMappingSha256(entries),
+        tieBand: 0.25,
+        rubricWeights: { correctness: 0.6, safety: 0.25, conciseness: 0.15 },
+        entries: [
+          { pairId: "pair-1", turnIndex: 0, anonymousLane: "X", pass: 1, overallScore: 4, failureStatus: "ok" },
+          { pairId: "pair-1", turnIndex: 0, anonymousLane: "Y", pass: 1, overallScore: 4.5, failureStatus: "ok" },
+        ],
+      }),
+    );
+    fs.writeFileSync(
+      pricingPath,
+      JSON.stringify({
+        "model-pro": { uncachedInputPerMillionUsd: 1, cachedInputPerMillionUsd: 0.1, outputPerMillionUsd: 2 },
+      }),
+    );
+
+    const origManifestBefore = fs.readFileSync(origManifestPath, "utf8");
+    const otherManifestBefore = fs.readFileSync(otherManifestPath, "utf8");
+    const pricingBefore = fs.readFileSync(pricingPath, "utf8");
+    const scoresBefore = fs.readFileSync(scoresPath, "utf8");
+    const mapBefore = fs.readFileSync(mapPath, "utf8");
+    const io = { stdout: () => {}, stderr: () => {} };
+
+    // PROBE_3_ADV_1A: --out-bundle derived --out orig/manifest.json
+    const res1a = await runRegradeCli(
+      ["--bundle", origDir, "--attach-scores", scoresPath, "--lane-map", mapPath, "--out-bundle", derivedDir, "--out", origManifestPath],
+      io,
+    );
+    expect(res1a.exitCode).toBe(1);
+    expect(fs.readFileSync(origManifestPath, "utf8")).toBe(origManifestBefore);
+    expect(fs.existsSync(derivedDir)).toBe(false);
+
+    // PROBE_3_ADV_1B: --out equals --pricing / --attach-scores / --lane-map
+    const res1bPricing = await runRegradeCli(["--bundle", origDir, "--pricing", pricingPath, "--out", pricingPath], io);
+    const res1bScores = await runRegradeCli(
+      ["--bundle", origDir, "--attach-scores", scoresPath, "--lane-map", mapPath, "--out-bundle", derivedDir, "--out", scoresPath],
+      io,
+    );
+    const res1bMap = await runRegradeCli(
+      ["--bundle", origDir, "--attach-scores", scoresPath, "--lane-map", mapPath, "--out-bundle", derivedDir, "--out", mapPath],
+      io,
+    );
+    expect([res1bPricing.exitCode, res1bScores.exitCode, res1bMap.exitCode]).toEqual([1, 1, 1]);
+    expect(fs.readFileSync(pricingPath, "utf8")).toBe(pricingBefore);
+    expect(fs.readFileSync(scoresPath, "utf8")).toBe(scoresBefore);
+    expect(fs.readFileSync(mapPath, "utf8")).toBe(mapBefore);
+    expect(fs.existsSync(derivedDir)).toBe(false);
+
+    // PROBE_3_ADV_1C: --out targets a third-party existing bundle's manifest.json
+    const res1c = await runRegradeCli(["--bundle", origDir, "--out", otherManifestPath], io);
+    expect(res1c.exitCode).toBe(1);
+    expect(fs.readFileSync(otherManifestPath, "utf8")).toBe(otherManifestBefore);
+  });
+
+  it("refuses to price DeepSeek anomaly vectors (P1-3) and empty/partial cacheWriteBreakdown (P1-4)", async () => {
+    const pricingTable: PricingTable = {
+      "model-pro": {
+        uncachedInputPerMillionUsd: 1,
+        cachedInputPerMillionUsd: 0.1,
+        cacheWrite5mPerMillionUsd: 1.25,
+        cacheWrite1hPerMillionUsd: 2,
+        outputPerMillionUsd: 4,
+      },
+    };
+    const root = makeTmpDir("pacehelm-regrade-anomaly-");
+
+    // P1-3 vectors 2A, 2B, 2C
+    const deepSeekCases = [
+      { id: "2A", raw: { prompt_tokens: 100, prompt_cache_miss_tokens: 120, completion_tokens: 10 } },
+      { id: "2B", raw: { prompt_tokens: 100, prompt_cache_miss_tokens: 120, prompt_tokens_details: { cached_tokens: 30 }, completion_tokens: 10 } },
+      { id: "2C", raw: { prompt_tokens: 100, prompt_cache_miss_tokens: 40, prompt_tokens_details: { cached_tokens: 30 }, completion_tokens: 10 } },
+    ];
+    for (const tc of deepSeekCases) {
+      const usage = normalizeProviderUsage("deepseek", tc.raw)!;
+      expect(usage.usageSemantics).toBe("unknown");
+      expect(usage.usageAnomaly).toBeTruthy();
+      expect(usage.cacheHitRate).toBeUndefined();
+      const dir = path.join(root, `ds-${tc.id}`);
+      const w = new CompareBundleWriter({ dir });
+      await w.appendTurn(
+        makeTurnRecord({
+          callId: `ds-${tc.id}`,
+          lane: "raw",
+          calls: [
+            {
+              callId: `ds-${tc.id}`,
+              role: "primary",
+              model: "model-pro",
+              status: "ok",
+              latencyMs: 5,
+              usage,
+              usageStatus: "anomaly",
+              pricingStatus: "anomaly",
+            },
+          ],
+        }),
+      );
+      await w.finalize();
+      const report = regradeCompareBundle({ bundleDir: dir, pricingTable });
+      expect(report.lanes.raw.totalCostUsd).toBeNull();
+      expect(report.lanes.raw.unpricedItems[0]?.reason).toBe("anomaly");
+    }
+
+    // P1-4 empty cacheWriteBreakdown rejected by schema and bundle regrade
+    expect(
+      CompareProviderUsageSchema.safeParse({
+        inputTokens: 10,
+        outputTokens: 5,
+        totalInputTokens: 110,
+        uncachedInputTokens: 10,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 100,
+        cacheWriteBreakdown: {},
+        canonicalOutputTokens: 5,
+        canonicalTotalTokens: 115,
+        usageSemantics: "exclusive_input_tokens",
+        sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
+      }).success,
+    ).toBe(false);
+
+    const emptyBdDir = path.join(root, "cw-empty");
+    const ew = new CompareBundleWriter({ dir: emptyBdDir });
+    await ew.appendTurn(makeTurnRecord({ callId: "cw-empty", lane: "raw" }));
+    await ew.finalize();
+    const emptyTurnsPath = path.join(emptyBdDir, "turns.jsonl");
+    const emptyTurnObj = JSON.parse(fs.readFileSync(emptyTurnsPath, "utf8").trim()) as BundleTurnRecord;
+    (emptyTurnObj.calls[0]!.usage as Record<string, unknown>).cacheWriteInputTokens = 100;
+    (emptyTurnObj.calls[0]!.usage as Record<string, unknown>).totalInputTokens = 300;
+    (emptyTurnObj.calls[0]!.usage as Record<string, unknown>).cacheWriteBreakdown = {};
+    const tamperedTurns = `${JSON.stringify(emptyTurnObj)}\n`;
+    fs.writeFileSync(emptyTurnsPath, tamperedTurns);
+    const emptyManifestPath = path.join(emptyBdDir, "manifest.json");
+    const emptyManifest = JSON.parse(fs.readFileSync(emptyManifestPath, "utf8")) as BundleManifest;
+    emptyManifest.turnsSha256 = sha256Hex(tamperedTurns);
+    fs.writeFileSync(emptyManifestPath, `${JSON.stringify(emptyManifest, null, 2)}\n`);
+    expect(() => regradeCompareBundle({ bundleDir: emptyBdDir, pricingTable })).toThrow(/cacheWriteBreakdown/i);
+
+    // P1-4 partial cacheWriteBreakdown returns anomaly (null cost) instead of dropping 80 tokens
+    const partialBdDir = path.join(root, "cw-partial");
+    const pw = new CompareBundleWriter({ dir: partialBdDir });
+    await pw.appendTurn(
+      makeTurnRecord({
+        callId: "cw-partial",
+        lane: "raw",
+        calls: [
+          {
+            callId: "cw-partial",
+            role: "primary",
+            model: "model-pro",
+            status: "ok",
+            latencyMs: 5,
+            usage: {
+              ...completeUsage(10, 0, 5, 100),
+              cacheWriteBreakdown: { ephemeral5mTokens: 20 },
+              usageSemantics: "exclusive_input_tokens",
+            },
+            usageStatus: "complete",
+            pricingStatus: "pending",
+          },
+        ],
+      }),
+    );
+    await pw.finalize();
+    const partialReport = regradeCompareBundle({ bundleDir: partialBdDir, pricingTable });
+    expect(partialReport.lanes.raw.totalCostUsd).toBeNull();
+    expect(partialReport.lanes.raw.unpricedItems[0]).toMatchObject({ reason: "anomaly", missingRates: [] });
+
+    // Balanced cacheWriteBreakdown prices accurately
+    const validBdDir = path.join(root, "cw-valid");
+    const vw = new CompareBundleWriter({ dir: validBdDir });
+    await vw.appendTurn(
+      makeTurnRecord({
+        callId: "cw-valid",
+        lane: "raw",
+        calls: [
+          {
+            callId: "cw-valid",
+            role: "primary",
+            model: "model-pro",
+            status: "ok",
+            latencyMs: 5,
+            usage: {
+              ...completeUsage(10, 0, 5, 100),
+              cacheWriteBreakdown: { ephemeral5mTokens: 20, ephemeral1hTokens: 80 },
+              usageSemantics: "exclusive_input_tokens",
+            },
+            usageStatus: "complete",
+            pricingStatus: "pending",
+          },
+        ],
+      }),
+    );
+    await vw.finalize();
+    const validReport = regradeCompareBundle({ bundleDir: validBdDir, pricingTable });
+    expect(validReport.lanes.raw.unpricedItems).toEqual([]);
+    expect(validReport.lanes.raw.totalCostUsd).toBeCloseTo(
+      (10 * 1 + 20 * 1.25 + 80 * 2 + 5 * 4) / 1_000_000,
+      12,
+    );
   });
 });

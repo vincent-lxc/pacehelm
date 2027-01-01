@@ -359,14 +359,19 @@ function isExistingBundleDir(dirPath: string): boolean {
   }
 }
 
-function assertNotRepoOrBundlePath(absPath: string, label: string): void {
+/** Rejects paths inside the repository root/source dirs or inside an existing compare bundle. */
+export function assertNotRepoOrBundlePath(
+  absPath: string,
+  label: string,
+  allowSelfExistingBundle = false,
+): void {
   if (isPaceHelmRepoRoot(absPath)) {
     throw new Error(`Refusing ${label} inside repository root.`);
   }
   let current = absPath;
   while (true) {
-    if (current !== absPath && isExistingBundleDir(current)) {
-      throw new Error(`Refusing ${label} nested inside an existing compare bundle.`);
+    if ((!allowSelfExistingBundle || current !== absPath) && isExistingBundleDir(current)) {
+      throw new Error(`Refusing ${label} inside an existing compare bundle.`);
     }
     const base = path.basename(current);
     const parent = path.dirname(current);
@@ -442,14 +447,23 @@ export function readBoundedNonSymlinkFile(
   }
 }
 
+export interface AtomicWriteOptions {
+  allowExistingBundleDir?: boolean;
+}
+
 /** Writes a file atomically via a sibling temp file, fsync, chmod, and rename while rejecting symlinks. */
 export function atomicWriteFileSync(
   filePath: string,
   content: string | Buffer,
   mode = 0o600,
+  options?: AtomicWriteOptions,
 ): void {
   const abs = assertSafeNonSymlinkPath(filePath, "output file");
-  assertNotRepoOrBundlePath(path.dirname(abs), "output file");
+  assertNotRepoOrBundlePath(
+    path.dirname(abs),
+    "output file",
+    options?.allowExistingBundleDir ?? false,
+  );
   try {
     const existing = fs.lstatSync(abs);
     if (existing.isSymbolicLink() || !existing.isFile()) {

@@ -23,10 +23,16 @@ export const UsageSemanticsSchema = z.enum([
 ]);
 export type UsageSemantics = z.infer<typeof UsageSemanticsSchema>;
 
-export const CacheWriteBreakdownSchema = z.object({
-  ephemeral5mTokens: z.number().int().nonnegative().optional(),
-  ephemeral1hTokens: z.number().int().nonnegative().optional(),
-});
+export const CacheWriteBreakdownSchema = z
+  .object({
+    ephemeral5mTokens: z.number().int().nonnegative().optional(),
+    ephemeral1hTokens: z.number().int().nonnegative().optional(),
+  })
+  .strict()
+  .refine(
+    (value) => value.ephemeral5mTokens !== undefined || value.ephemeral1hTokens !== undefined,
+    { message: "cacheWriteBreakdown requires at least one TTL field." },
+  );
 export type CacheWriteBreakdown = z.infer<typeof CacheWriteBreakdownSchema>;
 
 export const CompareProviderUsageSchema = z.object({

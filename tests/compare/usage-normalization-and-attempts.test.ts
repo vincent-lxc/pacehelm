@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { PROVIDER_USAGE_SOURCE_NOTE, type CompareProviderUsage } from "../../packages/ag-ui/index.ts";
+import {
+  CacheWriteBreakdownSchema,
+  PROVIDER_USAGE_SOURCE_NOTE,
+  type CompareProviderUsage,
+} from "../../packages/ag-ui/index.ts";
 import {
   aggregateCacheUsage,
   classifyUsageStatus,
@@ -204,6 +208,9 @@ describe("B+ cross-provider token normalization truth table", () => {
     ["reasoning exceeds completion", "openai", { prompt_tokens: 10, completion_tokens: 5, completion_tokens_details: { reasoning_tokens: 8 } }],
     ["openai total_tokens mismatch", "openai", { prompt_tokens: 10, completion_tokens: 5, total_tokens: 99 }],
     ["deepseek hit+miss mismatch", "deepseek", { prompt_tokens: 100, prompt_cache_hit_tokens: 60, prompt_cache_miss_tokens: 30 }],
+    ["deepseek miss exceeds prompt (2A)", "deepseek", { prompt_tokens: 100, prompt_cache_miss_tokens: 120, completion_tokens: 10 }],
+    ["deepseek miss + details.cached exceeds prompt (2B)", "deepseek", { prompt_tokens: 100, prompt_cache_miss_tokens: 120, prompt_tokens_details: { cached_tokens: 30 }, completion_tokens: 10 }],
+    ["deepseek miss + details.cached sum mismatch (2C)", "deepseek", { prompt_tokens: 100, prompt_cache_miss_tokens: 40, prompt_tokens_details: { cached_tokens: 30 }, completion_tokens: 10 }],
     ["deepseek conflicting cached fields", "deepseek", { prompt_tokens: 100, prompt_cache_hit_tokens: 60, prompt_cache_miss_tokens: 40, prompt_tokens_details: { cached_tokens: 50 } }],
     ["anthropic TTL mismatch", "anthropic", { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 2, cache_creation_input_tokens: 10, cache_creation: { ephemeral_5m_input_tokens: 4, ephemeral_1h_input_tokens: 4 } }],
     ["anthropic TTL without total", "anthropic", { input_tokens: 10, output_tokens: 5, cache_creation: { ephemeral_5m_input_tokens: 4 } }],
@@ -313,6 +320,94 @@ describe("B+ cross-provider token normalization truth table", () => {
     });
     expect(upRes.modelLabel).toBe("upstream-model-v2");
     expect(upRes.providerUsage).toEqual(canonicalUsage);
+  });
+
+  it("ignores trailing null SSE usage fields while preserving explicit zero overrides", () => {
+    const openAiTarget: Record<string, unknown> = {};
+    mergeOpenAiUsage(openAiTarget, { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 60 } });
+    mergeOpenAiUsage(openAiTarget, {
+      prompt_tokens: null,
+      completion_tokens: 15,
+      prompt_tokens_details: null as unknown as Record<string, unknown>,
+    });
+    mergeOpenAiUsage(openAiTarget, { prompt_tokens_details: { cached_tokens: null } });
+    expect(openAiTarget).toEqual({
+      prompt_tokens: 100,
+      completion_tokens: 15,
+      prompt_tokens_details: { cached_tokens: 60 },
+    });
+    mergeOpenAiUsage(openAiTarget, { prompt_tokens_details: { cached_tokens: 0 } });
+    expect(openAiTarget.prompt_tokens_details).toEqual({ cached_tokens: 0 });
+
+    const anthTarget: Record<string, unknown> = {};
+    mergeAnthropicUsage(anthTarget, {
+      input_tokens: 20,
+      cache_creation_input_tokens: 15,
+      cache_creation: { ephemeral_5m_input_tokens: 15 },
+    });
+    mergeAnthropicUsage(anthTarget, {
+      input_tokens: null,
+      cache_creation_input_tokens: null,
+      cache_creation: null as unknown as Record<string, unknown>,
+      output_tokens: 8,
+    });
+    mergeAnthropicUsage(anthTarget, { cache_creation: { ephemeral_5m_input_tokens: null, ephemeral_1h_input_tokens: 0 } });
+    expect(anthTarget).toEqual({
+      input_tokens: 20,
+      cache_creation_input_tokens: 15,
+      output_tokens: 8,
+      cache_creation: { ephemeral_5m_input_tokens: 15, ephemeral_1h_input_tokens: 0 },
+    });
+
+    const gemTarget: Record<string, unknown> = {};
+    mergeGeminiUsageMetadata(gemTarget, { promptTokenCount: 40, cachedContentTokenCount: 12 });
+    mergeGeminiUsageMetadata(gemTarget, { promptTokenCount: null, cachedContentTokenCount: null, candidatesTokenCount: 9 });
+    expect(gemTarget).toEqual({ promptTokenCount: 40, cachedContentTokenCount: 12, candidatesTokenCount: 9 });
+    mergeGeminiUsageMetadata(gemTarget, { cachedContentTokenCount: 0 });
+    expect(gemTarget.cachedContentTokenCount).toBe(0);
+  });
+
+  it.each([
+    {
+      label: "empty cacheWriteBreakdown object",
+      raw: { cacheWriteInputTokens: 100, cacheWriteBreakdown: {} },
+      expectedAnomaly: "invalid_upstream_usage",
+      schemaValid: false,
+    },
+    {
+      label: "partial cacheWriteBreakdown missing 80 tokens",
+      raw: { cacheWriteInputTokens: 100, cacheWriteBreakdown: { ephemeral5mTokens: 20 } },
+      expectedAnomaly: "cache_creation_ttl_mismatch",
+      schemaValid: true,
+    },
+    {
+      label: "cacheWriteBreakdown without cacheWriteInputTokens total",
+      raw: { cacheWriteBreakdown: { ephemeral5mTokens: 20 } },
+      expectedAnomaly: "cache_creation_ttl_mismatch",
+      schemaValid: true,
+    },
+  ])("rejects invalid cacheWriteBreakdown in schema/passthrough: $label", ({ raw, expectedAnomaly, schemaValid }) => {
+    expect(CacheWriteBreakdownSchema.safeParse(raw.cacheWriteBreakdown).success).toBe(schemaValid);
+    const passed = passthroughNormalizedUsage({ ...raw, sourceNote: PROVIDER_USAGE_SOURCE_NOTE });
+    expect(passed?.usageSemantics).toBe("unknown");
+    expect(passed?.usageAnomaly).toBe(expectedAnomaly);
+  });
+
+  it("passes through valid balanced cacheWriteBreakdown", () => {
+    const valid: CompareProviderUsage = {
+      inputTokens: 10,
+      outputTokens: 5,
+      totalInputTokens: 110,
+      uncachedInputTokens: 10,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 100,
+      cacheWriteBreakdown: { ephemeral5mTokens: 20, ephemeral1hTokens: 80 },
+      canonicalOutputTokens: 5,
+      canonicalTotalTokens: 115,
+      usageSemantics: "exclusive_input_tokens",
+      sourceNote: PROVIDER_USAGE_SOURCE_NOTE,
+    };
+    expect(passthroughNormalizedUsage(valid)).toEqual(valid);
   });
 });
 
