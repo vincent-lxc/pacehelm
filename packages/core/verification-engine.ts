@@ -1,19 +1,23 @@
-import { execFile, execFileSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   accessSync,
+  closeSync,
   constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
-  mkdirSync,
+  mkdtempSync,
+  openSync,
   readdirSync,
-  readFileSync,
+  readSync,
   realpathSync,
   rmSync,
   statSync,
+  type Stats,
   writeFileSync,
 } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -33,6 +37,17 @@ export type { WorkspaceProjectState };
 const execFileAsync = promisify(execFile);
 
 export type WorkspaceSnapshot = Map<string, { size: number; mtimeMs: number }>;
+export type GitTrustMode = "trusted_repo" | "untrusted_snapshot_only";
+export type EvidenceState = "complete" | "incomplete" | "unavailable";
+
+export interface ControlledWorkspaceFileResult {
+  ok: boolean;
+  reason?: "outside" | "missing" | "symlink" | "non_regular" | "hardlink" | "raced" | "too_large" | "unreadable";
+  abs?: string;
+  rel?: string;
+  bytes?: Buffer;
+  stat?: Stats;
+}
 
 export interface GitDirtyEntry {
   status: string;
@@ -127,13 +142,106 @@ const WIN32_GIT_CANDIDATE_PATHS = [
   "C:\\Program Files\\Git\\bin\\git.exe",
   "C:\\Program Files (x86)\\Git\\cmd\\git.exe",
 ];
+const POSIX_PYTHON_CANDIDATE_PATHS = ["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"];
+const WIN32_PYTHON_CANDIDATE_PATHS = [
+  "C:\\Python312\\python.exe",
+  "C:\\Python311\\python.exe",
+  "C:\\Windows\\py.exe",
+];
+const SAFE_GIT_REF_RE = /^[0-9a-f]{7,64}$/i;
+const GIT_SAFE_CONFIG_ARGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.pager=cat",
+  "-c",
+  "core.quotepath=false",
+  "-c",
+  "diff.external=",
+  "-c",
+  "protocol.ext.allow=never",
+] as const;
+const MINIMAL_ENV_ALLOWLIST = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "SYSTEMROOT",
+  "SystemRoot",
+  "COMSPEC",
+  "ComSpec",
+  "WINDIR",
+  "PATHEXT",
+] as const;
+const GIT_EXEC_MAX_BUFFER = 1024 * 1024;
+const CHECK_EXEC_MAX_BUFFER = 256 * 1024;
+const MAX_EXCERPT_FILE_BYTES = 512 * 1024;
+const MAX_CHECK_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_PACKAGE_JSON_BYTES = 256 * 1024;
+const MAX_HTML_SCRIPT_BLOCKS = 64;
+const MAX_HTML_CHECK_TIME_MS = 10_000;
+const DISPLAY_FILE_CAP = 12;
+const VERIFY_FILE_CAP = 64;
+const READ_CHUNK_BYTES = 16_384;
+const PYTHON_COMPILE_SCRIPT =
+  "import sys; compile(sys.stdin.buffer.read(), sys.argv[1], 'exec', dont_inherit=True)";
 
 let cachedGitExecutable: string | null | undefined;
+let cachedPythonExecutable: { bin: string; prefixArgs: string[] } | null | undefined;
+
+function buildMinimalCheckEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of MINIMAL_ENV_ALLOWLIST) {
+    const val = baseEnv[key];
+    if (typeof val === "string") env[key] = val;
+  }
+  return env;
+}
+
+function buildMinimalGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env = buildMinimalCheckEnv(baseEnv);
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.GIT_OPTIONAL_LOCKS = "0";
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  if (process.platform !== "win32") {
+    env.GIT_CONFIG_GLOBAL = "/dev/null";
+  }
+  return env;
+}
+
+function isTrustedPathDir(dir: string, platform: NodeJS.Platform): boolean {
+  if (platform === "win32") {
+    if (!/^(?:[A-Za-z]:[\\/]|\\\\)/.test(dir) && !path.isAbsolute(dir)) return false;
+  } else if (!dir.startsWith("/")) {
+    return false;
+  }
+  try {
+    const st = statSync(dir);
+    if (!st.isDirectory()) return false;
+    if (platform !== "win32" && (st.mode & 0o002) !== 0 && (st.mode & 0o1000) === 0) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function isExecutableFile(candidate: string, platform: NodeJS.Platform): boolean {
   try {
-    if (!statSync(candidate).isFile()) return false;
+    const st = statSync(candidate);
+    if (!st.isFile()) return false;
     if (platform !== "win32") {
+      if ((st.mode & 0o002) !== 0) return false;
       accessSync(candidate, fsConstants.X_OK);
     }
     return true;
@@ -149,7 +257,40 @@ function stripOuterQuotes(dir: string): string {
   return dir;
 }
 
-/** Resolves the git executable by scanning `PATH` first, then falling back to standard install locations. */
+type ExecutableEntry = { binName: string; prefixArgs: string[] };
+type ResolvedExecutable = { bin: string; prefixArgs: string[] };
+
+function findExecutableInTrustedPath(
+  entriesForPlatform: (platform: NodeJS.Platform) => readonly ExecutableEntry[],
+  fallbacksForPlatform: (platform: NodeJS.Platform) => readonly string[],
+  options?: { envPath?: string; platform?: NodeJS.Platform },
+): ResolvedExecutable | null {
+  const platform = options?.platform ?? process.platform;
+  const envPath = options?.envPath ?? process.env.PATH ?? "";
+  const pathSep = platform === "win32" ? ";" : path.delimiter;
+  const entries = entriesForPlatform(platform);
+
+  for (const rawDir of envPath.split(pathSep)) {
+    const dir = stripOuterQuotes(rawDir.trim());
+    if (!dir || !isTrustedPathDir(dir, platform)) continue;
+    for (const entry of entries) {
+      const candidate = path.join(dir, entry.binName);
+      if (isExecutableFile(candidate, platform)) {
+        return { bin: candidate, prefixArgs: [...entry.prefixArgs] };
+      }
+    }
+  }
+
+  for (const candidate of fallbacksForPlatform(platform)) {
+    if (isExecutableFile(candidate, platform)) {
+      const prefixArgs = candidate.toLowerCase().endsWith("\\py.exe") ? ["-3"] : [];
+      return { bin: candidate, prefixArgs };
+    }
+  }
+  return null;
+}
+
+/** Resolves the git executable by scanning trusted absolute `PATH` entries first, then standard install locations. */
 export function resolveGitExecutable(options?: {
   envPath?: string;
   platform?: NodeJS.Platform;
@@ -159,33 +300,39 @@ export function resolveGitExecutable(options?: {
     !options?.bypassCache && options?.envPath === undefined && options?.platform === undefined;
   if (useCache && cachedGitExecutable !== undefined) return cachedGitExecutable;
 
-  const platform = options?.platform ?? process.platform;
-  const envPath = options?.envPath ?? process.env.PATH ?? "";
-  const binNames = platform === "win32" ? ["git.exe"] : ["git"];
-  const pathSep = platform === "win32" ? ";" : path.delimiter;
+  const found = findExecutableInTrustedPath(
+    (platform) => [{ binName: platform === "win32" ? "git.exe" : "git", prefixArgs: [] }],
+    (platform) => (platform === "win32" ? WIN32_GIT_CANDIDATE_PATHS : POSIX_GIT_CANDIDATE_PATHS),
+    options,
+  );
+  const result = found?.bin ?? null;
+  if (useCache) cachedGitExecutable = result;
+  return result;
+}
 
-  for (const rawDir of envPath.split(pathSep)) {
-    const dir = stripOuterQuotes(rawDir.trim());
-    if (!dir) continue;
-    for (const binName of binNames) {
-      const candidate = path.join(dir, binName);
-      if (isExecutableFile(candidate, platform)) {
-        if (useCache) cachedGitExecutable = candidate;
-        return candidate;
-      }
-    }
-  }
+/** Resolves a Python 3 interpreter from trusted absolute `PATH` entries or standard install locations. */
+export function resolvePythonExecutable(options?: {
+  envPath?: string;
+  platform?: NodeJS.Platform;
+  bypassCache?: boolean;
+}): { bin: string; prefixArgs: string[] } | null {
+  const useCache =
+    !options?.bypassCache && options?.envPath === undefined && options?.platform === undefined;
+  if (useCache && cachedPythonExecutable !== undefined) return cachedPythonExecutable;
 
-  const fallbacks = platform === "win32" ? WIN32_GIT_CANDIDATE_PATHS : POSIX_GIT_CANDIDATE_PATHS;
-  for (const candidate of fallbacks) {
-    if (isExecutableFile(candidate, platform)) {
-      if (useCache) cachedGitExecutable = candidate;
-      return candidate;
-    }
-  }
-
-  if (useCache) cachedGitExecutable = null;
-  return null;
+  const result = findExecutableInTrustedPath(
+    (platform) =>
+      platform === "win32"
+        ? [
+            { binName: "python.exe", prefixArgs: [] },
+            { binName: "py.exe", prefixArgs: ["-3"] },
+          ]
+        : [{ binName: "python3", prefixArgs: [] }],
+    (platform) => (platform === "win32" ? WIN32_PYTHON_CANDIDATE_PATHS : POSIX_PYTHON_CANDIDATE_PATHS),
+    options,
+  );
+  if (useCache) cachedPythonExecutable = result;
+  return result;
 }
 
 function readSortedEntries(dir: string) {
@@ -198,7 +345,7 @@ function readSortedEntries(dir: string) {
 
 function statRegularFile(absPath: string): { size: number; mtimeMs: number } | null {
   try {
-    const st = statSync(absPath);
+    const st = lstatSync(absPath);
     return st.isFile() ? { size: st.size, mtimeMs: Math.trunc(st.mtimeMs) } : null;
   } catch {
     return null;
@@ -224,6 +371,123 @@ function safeRealpath(target: string): string | null {
 
 function isWithinRealRoot(realPath: string, realRoot: string): boolean {
   return realPath === realRoot || realPath.startsWith(`${realRoot}${path.sep}`);
+}
+
+function isLexicallyUnderRoot(root: string, abs: string): boolean {
+  return abs !== root && abs.startsWith(`${root}${path.sep}`);
+}
+
+function isEnoent(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+}
+
+function isErrnoCode(err: unknown, code: string): boolean {
+  return (err as NodeJS.ErrnoException)?.code === code;
+}
+
+function inspectWorkspaceLexicalPath(cwd: string, relOrAbs: string): ControlledWorkspaceFileResult {
+  const root = path.resolve(cwd);
+  const abs = path.isAbsolute(relOrAbs) ? path.resolve(relOrAbs) : path.resolve(root, relOrAbs);
+  if (!isLexicallyUnderRoot(root, abs)) {
+    return { ok: false, reason: "outside" };
+  }
+  const rel = toPosix(path.relative(root, abs));
+  if (!rel || rel === "." || rel.startsWith("..")) {
+    return { ok: false, reason: "outside" };
+  }
+  const segments = rel.split("/").filter(Boolean);
+  let cursor = root;
+  let leafStat: Stats | undefined;
+  for (let i = 0; i < segments.length; i += 1) {
+    cursor = path.join(cursor, segments[i]!);
+    let st: Stats;
+    try {
+      st = lstatSync(cursor);
+    } catch (err) {
+      if (isEnoent(err)) return { ok: false, reason: "missing", abs, rel };
+      if (isErrnoCode(err, "ENOTDIR")) return { ok: false, reason: "non_regular", abs, rel };
+      return { ok: false, reason: "unreadable", abs, rel };
+    }
+    if (st.isSymbolicLink()) return { ok: false, reason: "symlink", abs, rel };
+    const isLeaf = i === segments.length - 1;
+    if (!isLeaf && !st.isDirectory()) return { ok: false, reason: "non_regular", abs, rel };
+    if (isLeaf && !st.isFile()) return { ok: false, reason: "non_regular", abs, rel };
+    if (isLeaf) leafStat = st;
+  }
+  const realRoot = safeRealpath(root) ?? root;
+  const realTarget = safeRealpath(abs);
+  if (!realTarget || !isWithinRealRoot(realTarget, realRoot)) {
+    return { ok: false, reason: "symlink", abs, rel };
+  }
+  return { ok: true, abs, rel, stat: leafStat };
+}
+
+function readFdBoundedBytes(fd: number, maxBytes: number): { ok: true; bytes: Buffer } | { ok: false; reason: "too_large" | "unreadable" } {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const limit = maxBytes + 1;
+  while (total < limit) {
+    const chunkSize = Math.min(READ_CHUNK_BYTES, limit - total);
+    const buf = Buffer.allocUnsafe(chunkSize);
+    let bytesRead: number;
+    try {
+      bytesRead = readSync(fd, buf, 0, chunkSize, null);
+    } catch {
+      return { ok: false, reason: "unreadable" };
+    }
+    if (bytesRead <= 0) break;
+    total += bytesRead;
+    if (total > maxBytes) {
+      return { ok: false, reason: "too_large" };
+    }
+    chunks.push(bytesRead === chunkSize ? buf : buf.subarray(0, bytesRead));
+  }
+  return { ok: true, bytes: Buffer.concat(chunks, total) };
+}
+
+/** Reads a workspace regular file safely using internal-segment lstat checks, O_NOFOLLOW | O_NONBLOCK open, fstat verification, and bounded chunk reads. */
+export function readBoundedRegularWorkspaceFile(
+  cwd: string,
+  relOrAbs: string,
+  maxBytes: number,
+  options?: { requireSingleLink?: boolean },
+): ControlledWorkspaceFileResult {
+  const safeMax = Number.isFinite(maxBytes) && maxBytes >= 0 ? Math.floor(maxBytes) : 0;
+  const check = inspectWorkspaceLexicalPath(cwd, relOrAbs);
+  if (!check.ok || !check.abs || !check.rel || !check.stat) return check;
+  if (options?.requireSingleLink && process.platform !== "win32" && check.stat.nlink > 1) {
+    return { ok: false, reason: "hardlink", abs: check.abs, rel: check.rel };
+  }
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(check.abs, openFlags);
+  } catch (err) {
+    if (isErrnoCode(err, "ELOOP")) return { ok: false, reason: "symlink", abs: check.abs, rel: check.rel };
+    if (isEnoent(err)) return { ok: false, reason: "missing", abs: check.abs, rel: check.rel };
+    return { ok: false, reason: "unreadable", abs: check.abs, rel: check.rel };
+  }
+  try {
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile()) {
+      return { ok: false, reason: "non_regular", abs: check.abs, rel: check.rel };
+    }
+    if (process.platform !== "win32" && (fdStat.dev !== check.stat.dev || fdStat.ino !== check.stat.ino)) {
+      return { ok: false, reason: "raced", abs: check.abs, rel: check.rel };
+    }
+    if (options?.requireSingleLink && process.platform !== "win32" && fdStat.nlink > 1) {
+      return { ok: false, reason: "hardlink", abs: check.abs, rel: check.rel };
+    }
+    const readRes = readFdBoundedBytes(fd, safeMax);
+    if (!readRes.ok) {
+      return { ok: false, reason: readRes.reason, abs: check.abs, rel: check.rel };
+    }
+    return { ok: true, abs: check.abs, rel: check.rel, bytes: readRes.bytes, stat: fdStat };
+  } catch {
+    return { ok: false, reason: "unreadable", abs: check.abs, rel: check.rel };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function resolveUnderWorkspace(cwd: string, relOrAbs: string): { abs: string; rel: string } | null {
@@ -361,7 +625,7 @@ async function readSortedEntriesAsync(dir: string) {
 
 async function statRegularFileAsync(absPath: string): Promise<{ size: number; mtimeMs: number } | null> {
   try {
-    const st = await stat(absPath);
+    const st = await lstat(absPath);
     return st.isFile() ? { size: st.size, mtimeMs: Math.trunc(st.mtimeMs) } : null;
   } catch {
     return null;
@@ -434,16 +698,19 @@ export async function snapshotWorkspaceFilesAsync(
   };
 }
 
-function parseGitPorcelain(stdout: string): Array<{ status: string; path: string }> {
+function parseGitPorcelainZ(stdout: string): Array<{ status: string; path: string }> {
   const out: Array<{ status: string; path: string }> = [];
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    if (rawLine.length < 4) continue;
-    const status = rawLine.slice(0, 2);
-    let candidate = rawLine.slice(3).trim();
-    const arrowIdx = candidate.indexOf(" -> ");
-    if (arrowIdx >= 0) candidate = candidate.slice(arrowIdx + 4).trim();
-    candidate = candidate.replace(/^"(.*)"$/, "$1");
-    if (candidate) out.push({ status, path: toPosix(candidate) });
+  const parts = stdout.split("\0");
+  for (let i = 0; i < parts.length; i += 1) {
+    const entry = parts[i] ?? "";
+    if (entry.length < 4 || entry[2] !== " ") continue;
+    const status = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (status[0] === "R" || status[1] === "R" || status[0] === "C" || status[1] === "C") {
+      // git status --porcelain -z emits destination first, then source as the next NUL token.
+      i += 1;
+    }
+    if (filePath) out.push({ status, path: toPosix(filePath) });
   }
   return out;
 }
@@ -512,16 +779,20 @@ async function discoverNestedGitReposAsync(cwd: string): Promise<string[]> {
   return repos.sort((a, b) => a.localeCompare(b));
 }
 
-async function listGitChangedEntries(repoCwd: string): Promise<Array<{ status: string; path: string }>> {
+async function listGitChangedEntries(
+  repoCwd: string,
+  gitTrustMode: GitTrustMode = "trusted_repo",
+): Promise<Array<{ status: string; path: string }>> {
+  if (gitTrustMode === "untrusted_snapshot_only") return [];
   const gitBin = resolveGitExecutable();
   if (!gitBin || !existsSync(path.join(repoCwd, ".git"))) return [];
   try {
     const { stdout } = await execFileAsync(
       gitBin,
-      ["-C", repoCwd, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
-      { timeout: 2_500 },
+      ["-C", repoCwd, ...GIT_SAFE_CONFIG_ARGS, "status", "--porcelain", "-uall", "-z"],
+      { timeout: 2_500, env: buildMinimalGitEnv(), maxBuffer: GIT_EXEC_MAX_BUFFER, killSignal: "SIGKILL" },
     );
-    return parseGitPorcelain(stdout);
+    return parseGitPorcelainZ(stdout);
   } catch {
     return [];
   }
@@ -529,12 +800,15 @@ async function listGitChangedEntries(repoCwd: string): Promise<Array<{ status: s
 
 function readGitHeadSync(gitBin: string, repoCwd: string): string | undefined {
   try {
-    const headOut = execFileSync(gitBin, ["-C", repoCwd, "rev-parse", "HEAD"], {
+    const headOut = execFileSync(gitBin, ["-C", repoCwd, ...GIT_SAFE_CONFIG_ARGS, "rev-parse", "HEAD"], {
       encoding: "utf8",
       timeout: 1_500,
+      env: buildMinimalGitEnv(),
+      maxBuffer: GIT_EXEC_MAX_BUFFER,
+      killSignal: "SIGKILL",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    return headOut || undefined;
+    return headOut && SAFE_GIT_REF_RE.test(headOut) ? headOut : undefined;
   } catch {
     return undefined;
   }
@@ -542,9 +816,14 @@ function readGitHeadSync(gitBin: string, repoCwd: string): string | undefined {
 
 async function readGitHeadAsync(gitBin: string, repoCwd: string): Promise<string | undefined> {
   try {
-    const { stdout } = await execFileAsync(gitBin, ["-C", repoCwd, "rev-parse", "HEAD"], { timeout: 1_500 });
+    const { stdout } = await execFileAsync(gitBin, ["-C", repoCwd, ...GIT_SAFE_CONFIG_ARGS, "rev-parse", "HEAD"], {
+      timeout: 1_500,
+      env: buildMinimalGitEnv(),
+      maxBuffer: GIT_EXEC_MAX_BUFFER,
+      killSignal: "SIGKILL",
+    });
     const headOut = stdout.trim();
-    return headOut || undefined;
+    return headOut && SAFE_GIT_REF_RE.test(headOut) ? headOut : undefined;
   } catch {
     return undefined;
   }
@@ -558,15 +837,18 @@ function readGitDirtySync(
   try {
     const statusOut = execFileSync(
       gitBin,
-      ["-C", repoCwd, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
+      ["-C", repoCwd, ...GIT_SAFE_CONFIG_ARGS, "status", "--porcelain", "-uall", "-z"],
       {
         encoding: "utf8",
         timeout: 1_500,
+        env: buildMinimalGitEnv(),
+        maxBuffer: GIT_EXEC_MAX_BUFFER,
+        killSignal: "SIGKILL",
         stdio: ["ignore", "pipe", "ignore"],
       },
     );
     const gitDirty = new Map<string, GitDirtyEntry>();
-    for (const entry of parseGitPorcelain(statusOut)) {
+    for (const entry of parseGitPorcelainZ(statusOut)) {
       const resolved = resolveUnderWorkspace(repoCwd, entry.path);
       if (!resolved) continue;
       const meta = statRegularFile(resolved.abs);
@@ -595,11 +877,11 @@ async function readGitDirtyAsync(
   try {
     const { stdout } = await execFileAsync(
       gitBin,
-      ["-C", repoCwd, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
-      { timeout: 1_500 },
+      ["-C", repoCwd, ...GIT_SAFE_CONFIG_ARGS, "status", "--porcelain", "-uall", "-z"],
+      { timeout: 1_500, env: buildMinimalGitEnv(), maxBuffer: GIT_EXEC_MAX_BUFFER, killSignal: "SIGKILL" },
     );
     const gitDirty = new Map<string, GitDirtyEntry>();
-    for (const entry of parseGitPorcelain(stdout)) {
+    for (const entry of parseGitPorcelainZ(stdout)) {
       const resolved = resolveUnderWorkspace(repoCwd, entry.path);
       if (!resolved) continue;
       const meta = await statRegularFileAsync(resolved.abs);
@@ -621,10 +903,16 @@ async function readGitDirtyAsync(
 }
 
 /** Captures both a bounded file snapshot and pre-existing git HEAD / dirty baseline before execution. */
-export function captureWorkspaceBaseline(cwd?: string): WorkspaceBaseline {
+export function captureWorkspaceBaseline(
+  cwd?: string,
+  options?: { gitTrustMode?: GitTrustMode },
+): WorkspaceBaseline {
   const files = snapshotWorkspaceFiles(cwd);
+  if (!cwd || options?.gitTrustMode === "untrusted_snapshot_only") {
+    return { files };
+  }
   const gitBin = resolveGitExecutable();
-  if (!cwd || !gitBin) {
+  if (!gitBin) {
     return { files };
   }
   const root = path.resolve(cwd);
@@ -655,15 +943,16 @@ export function captureWorkspaceBaseline(cwd?: string): WorkspaceBaseline {
 /** Non-blocking async baseline capture supporting root git repos and shallow multi-repo directories. */
 export async function captureWorkspaceBaselineAsync(
   cwd?: string,
-  options?: { maxFiles?: number; timeBudgetMs?: number },
+  options?: { maxFiles?: number; timeBudgetMs?: number; gitTrustMode?: GitTrustMode },
 ): Promise<WorkspaceBaseline> {
   const snap = await snapshotWorkspaceFilesAsync(cwd, options);
-  const gitBin = resolveGitExecutable();
   const base: WorkspaceBaseline = {
     files: snap.files,
     ...(snap.truncated ? { truncated: true, truncateReason: snap.truncateReason } : {}),
   };
-  if (!cwd || !gitBin) return base;
+  if (!cwd || options?.gitTrustMode === "untrusted_snapshot_only") return base;
+  const gitBin = resolveGitExecutable();
+  if (!gitBin) return base;
   const root = path.resolve(cwd);
   if (existsSync(path.join(root, ".git"))) {
     const [gitHead, gitDirty] = await Promise.all([readGitHeadAsync(gitBin, root), readGitDirtyAsync(gitBin, root)]);
@@ -723,9 +1012,11 @@ async function collectSnapshotGitFallback(
   before: WorkspaceSnapshot | undefined,
   after: WorkspaceSnapshot,
   changed: Set<string>,
-  deleted?: Set<string>,
+  deleted: Set<string> | undefined,
+  gitTrustMode: GitTrustMode = "trusted_repo",
 ): Promise<void> {
-  for (const entry of await listGitChangedEntries(cwd)) {
+  if (gitTrustMode === "untrusted_snapshot_only") return;
+  for (const entry of await listGitChangedEntries(cwd, gitTrustMode)) {
     const resolved = resolveUnderWorkspace(cwd, entry.path);
     if (!resolved) continue;
     const meta = statRegularFile(resolved.abs);
@@ -744,7 +1035,7 @@ async function collectSnapshotGitFallback(
 export async function diffWorkspaceSnapshots(
   before: WorkspaceSnapshot | undefined,
   cwd?: string,
-  options?: { maxFiles?: number; timeBudgetMs?: number },
+  options?: { maxFiles?: number; timeBudgetMs?: number; gitTrustMode?: GitTrustMode },
 ): Promise<string[]> {
   if (!cwd || !existsSync(cwd)) return [];
   const after = await snapshotWorkspaceFilesAsync(cwd, options);
@@ -753,8 +1044,8 @@ export async function diffWorkspaceSnapshots(
   if (before) {
     collectSnapshotDiffs(before, after.files, changed, deleted, after.truncated);
   }
-  if (!before || changed.size === 0) {
-    await collectSnapshotGitFallback(cwd, before, after.files, changed, deleted);
+  if ((!before || changed.size === 0) && options?.gitTrustMode !== "untrusted_snapshot_only") {
+    await collectSnapshotGitFallback(cwd, before, after.files, changed, deleted, options?.gitTrustMode);
   }
   return [...changed].sort((a, b) => a.localeCompare(b));
 }
@@ -781,8 +1072,9 @@ async function collectGitDirtyDiffsForRepo(params: {
   fileMap?: WorkspaceSnapshot;
   changed: Set<string>;
   deleted: Set<string>;
+  gitTrustMode: GitTrustMode;
 }): Promise<void> {
-  for (const entry of await listGitChangedEntries(params.repoCwd)) {
+  for (const entry of await listGitChangedEntries(params.repoCwd, params.gitTrustMode)) {
     const resolved = resolveUnderWorkspace(params.repoCwd, entry.path);
     if (!resolved) continue;
     const meta = await statRegularFileAsync(resolved.abs);
@@ -802,60 +1094,91 @@ async function collectGitDirtyDiffsForRepo(params: {
   }
 }
 
+async function applyGitDiffEntry(params: {
+  repoCwd: string;
+  relRoot: string;
+  status: string;
+  oldPath?: string;
+  filePath: string;
+  changed: Set<string>;
+  deleted: Set<string>;
+}): Promise<void> {
+  const { repoCwd, relRoot, status, oldPath, filePath, changed, deleted } = params;
+  if (status.startsWith("R") && oldPath) {
+    const oldResolved = resolveUnderWorkspace(repoCwd, toPosix(oldPath));
+    if (oldResolved && !(await statRegularFileAsync(oldResolved.abs))) {
+      deleted.add(prefixRepoRel(relRoot, oldResolved.rel));
+    }
+    const newResolved = resolveUnderWorkspace(repoCwd, toPosix(filePath));
+    if (newResolved && (await statRegularFileAsync(newResolved.abs))) {
+      changed.add(prefixRepoRel(relRoot, newResolved.rel));
+    }
+    return;
+  }
+  const resolved = resolveUnderWorkspace(repoCwd, toPosix(filePath));
+  if (!resolved) return;
+  const exists = Boolean(await statRegularFileAsync(resolved.abs));
+  if (status.startsWith("D")) {
+    if (!exists) deleted.add(prefixRepoRel(relRoot, resolved.rel));
+  } else if (exists) {
+    changed.add(prefixRepoRel(relRoot, resolved.rel));
+  }
+}
+
+function parseGitDiffNameStatusZ(
+  diffOut: string,
+): Array<{ status: string; oldPath?: string; filePath: string }> {
+  const parsed: Array<{ status: string; oldPath?: string; filePath: string }> = [];
+  const tokens = diffOut.split("\0");
+  for (let i = 0; i < tokens.length; i += 1) {
+    const status = tokens[i] ?? "";
+    if (!status) continue;
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const oldPath = tokens[i + 1] ?? "";
+      const newPath = tokens[i + 2] ?? "";
+      i += 2;
+      if (newPath) parsed.push({ status, oldPath, filePath: newPath });
+      continue;
+    }
+    const filePath = tokens[i + 1] ?? "";
+    i += 1;
+    if (filePath) parsed.push({ status, filePath });
+  }
+  return parsed;
+}
+
 async function collectGitCommittedDiffsForRepo(
   repoCwd: string,
   relRoot: string,
   baseHead: string,
   changed: Set<string>,
   deleted: Set<string>,
+  gitTrustMode: GitTrustMode = "trusted_repo",
 ): Promise<void> {
+  if (gitTrustMode === "untrusted_snapshot_only" || !SAFE_GIT_REF_RE.test(baseHead)) return;
   const gitBin = resolveGitExecutable();
   if (!gitBin) return;
   try {
     const currentHead = await readGitHeadAsync(gitBin, repoCwd);
-    if (!currentHead || currentHead === baseHead) return;
+    if (!currentHead || currentHead === baseHead || !SAFE_GIT_REF_RE.test(currentHead)) return;
     const { stdout: diffOut } = await execFileAsync(
       gitBin,
-      ["-C", repoCwd, "-c", "core.quotepath=false", "diff", "--name-status", baseHead, "HEAD"],
-      { timeout: 2_500 },
+      [
+        "-C",
+        repoCwd,
+        ...GIT_SAFE_CONFIG_ARGS,
+        "diff",
+        "--name-status",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        baseHead,
+        "HEAD",
+      ],
+      { timeout: 2_500, env: buildMinimalGitEnv(), maxBuffer: GIT_EXEC_MAX_BUFFER, killSignal: "SIGKILL" },
     );
-    for (const rawLine of diffOut.split(/\r?\n/)) {
-      const trimmed = rawLine.trim();
-      if (!trimmed) continue;
-      const parts = trimmed.split("\t");
-      const status = parts[0] ?? "";
-      if (status.startsWith("R") && parts.length >= 3) {
-        const oldPath = parts[1]!.replace(/^"(.*)"$/, "$1");
-        const newPath = parts[2]!.replace(/^"(.*)"$/, "$1");
-        const oldResolved = resolveUnderWorkspace(repoCwd, toPosix(oldPath));
-        if (oldResolved && !(await statRegularFileAsync(oldResolved.abs))) {
-          deleted.add(prefixRepoRel(relRoot, oldResolved.rel));
-        }
-        const newResolved = resolveUnderWorkspace(repoCwd, toPosix(newPath));
-        if (newResolved && (await statRegularFileAsync(newResolved.abs))) {
-          changed.add(prefixRepoRel(relRoot, newResolved.rel));
-        }
-        continue;
-      }
-      if (status.startsWith("C") && parts.length >= 3) {
-        const newPath = parts[2]!.replace(/^"(.*)"$/, "$1");
-        const resolved = resolveUnderWorkspace(repoCwd, toPosix(newPath));
-        if (resolved && (await statRegularFileAsync(resolved.abs))) {
-          changed.add(prefixRepoRel(relRoot, resolved.rel));
-        }
-        continue;
-      }
-      if (parts.length < 2) continue;
-      const candidate = parts[1]!.replace(/^"(.*)"$/, "$1");
-      if (!candidate) continue;
-      const resolved = resolveUnderWorkspace(repoCwd, toPosix(candidate));
-      if (!resolved) continue;
-      const exists = Boolean(await statRegularFileAsync(resolved.abs));
-      if (status.startsWith("D")) {
-        if (!exists) deleted.add(prefixRepoRel(relRoot, resolved.rel));
-      } else if (exists) {
-        changed.add(prefixRepoRel(relRoot, resolved.rel));
-      }
+    for (const entry of parseGitDiffNameStatusZ(diffOut)) {
+      await applyGitDiffEntry({ repoCwd, relRoot, ...entry, changed, deleted });
     }
   } catch {
     // Ignore git commit comparison errors.
@@ -866,20 +1189,36 @@ export async function readBoundedGitDiffStat(
   cwd: string,
   baseGitHead?: string,
   relPaths?: readonly string[],
+  options?: { gitTrustMode?: GitTrustMode },
 ): Promise<string | undefined> {
+  if (options?.gitTrustMode === "untrusted_snapshot_only") return undefined;
   const gitBin = resolveGitExecutable();
   if (!gitBin || !existsSync(path.join(path.resolve(cwd), ".git"))) return undefined;
-  const safeHead = baseGitHead && /^[0-9a-f]{7,64}$/i.test(baseGitHead) ? baseGitHead : "HEAD";
+  const safeHead = baseGitHead && SAFE_GIT_REF_RE.test(baseGitHead) ? baseGitHead : "HEAD";
   const pathSpecs = (relPaths ?? [])
     .map((p) => p.trim())
     .filter((p) => p && !p.startsWith("-") && !p.startsWith(".worktrees/") && !p.startsWith("node_modules/"))
     .slice(0, 24);
-  const args = ["-C", path.resolve(cwd), "-c", "core.quotepath=false", "diff", "--stat", safeHead];
+  const args = [
+    "-C",
+    path.resolve(cwd),
+    ...GIT_SAFE_CONFIG_ARGS,
+    "diff",
+    "--stat",
+    "--no-ext-diff",
+    "--no-textconv",
+    safeHead,
+  ];
   if (pathSpecs.length > 0) {
     args.push("--", ...pathSpecs);
   }
   try {
-    const { stdout } = await execFileAsync(gitBin, args, { timeout: 1_500 });
+    const { stdout } = await execFileAsync(gitBin, args, {
+      timeout: 1_500,
+      env: buildMinimalGitEnv(),
+      maxBuffer: GIT_EXEC_MAX_BUFFER,
+      killSignal: "SIGKILL",
+    });
     const trimmed = stdout.trim();
     return trimmed ? trimmed.slice(0, 1_200) : undefined;
   } catch {
@@ -904,6 +1243,7 @@ async function diffSingleNestedRepo(params: {
   baselineFiles: WorkspaceSnapshot | undefined;
   changed: Set<string>;
   deleted: Set<string>;
+  gitTrustMode: GitTrustMode;
 }): Promise<void> {
   const repoAbs = path.join(params.root, params.relRoot);
   if (!existsSync(path.join(repoAbs, ".git"))) return;
@@ -914,6 +1254,7 @@ async function diffSingleNestedRepo(params: {
     fileMap: params.baselineFiles,
     changed: params.changed,
     deleted: params.deleted,
+    gitTrustMode: params.gitTrustMode,
   });
   if (params.repoBaseline?.gitHead) {
     await collectGitCommittedDiffsForRepo(
@@ -922,6 +1263,7 @@ async function diffSingleNestedRepo(params: {
       params.repoBaseline.gitHead,
       params.changed,
       params.deleted,
+      params.gitTrustMode,
     );
   }
 }
@@ -931,6 +1273,7 @@ async function diffNestedRepos(params: {
   baseline: WorkspaceBaseline | undefined;
   changed: Set<string>;
   deleted: Set<string>;
+  gitTrustMode: GitTrustMode;
 }): Promise<string[]> {
   const baselineRepoMap = new Map((params.baseline?.nestedRepos ?? []).map((r) => [r.relRoot, r]));
   const discoveredRoots = await discoverNestedGitReposAsync(params.root);
@@ -948,6 +1291,7 @@ async function diffNestedRepos(params: {
           baselineFiles: params.baseline?.files,
           changed: params.changed,
           deleted: params.deleted,
+          gitTrustMode: params.gitTrustMode,
         }),
       ),
     );
@@ -958,7 +1302,7 @@ async function diffNestedRepos(params: {
 export async function diffWorkspaceBaselineDetailed(
   baseline: WorkspaceBaseline | undefined,
   cwd: string,
-  options?: { maxFiles?: number; timeBudgetMs?: number },
+  options?: { maxFiles?: number; timeBudgetMs?: number; gitTrustMode?: GitTrustMode },
 ): Promise<WorkspaceDiffDetails> {
   const root = path.resolve(cwd);
   const after = await snapshotWorkspaceFilesAsync(root, options);
@@ -966,22 +1310,27 @@ export async function diffWorkspaceBaselineDetailed(
   const deleted = new Set<string>();
   collectSnapshotDiffs(baseline?.files, after.files, changed, deleted, after.truncated);
 
-  const hasRootGit = existsSync(path.join(root, ".git"));
+  const gitTrustMode: GitTrustMode = options?.gitTrustMode ?? "trusted_repo";
+  let hasRootGit = false;
   let nestedRepoRoots: string[] = [];
-  if (hasRootGit) {
-    await collectGitDirtyDiffsForRepo({
-      repoCwd: root,
-      relRoot: "",
-      dirtyMap: baseline?.gitDirty,
-      fileMap: baseline?.files,
-      changed,
-      deleted,
-    });
-    if (baseline?.gitHead) {
-      await collectGitCommittedDiffsForRepo(root, "", baseline.gitHead, changed, deleted);
+  if (gitTrustMode !== "untrusted_snapshot_only") {
+    hasRootGit = existsSync(path.join(root, ".git"));
+    if (hasRootGit) {
+      await collectGitDirtyDiffsForRepo({
+        repoCwd: root,
+        relRoot: "",
+        dirtyMap: baseline?.gitDirty,
+        fileMap: baseline?.files,
+        changed,
+        deleted,
+        gitTrustMode,
+      });
+      if (baseline?.gitHead) {
+        await collectGitCommittedDiffsForRepo(root, "", baseline.gitHead, changed, deleted, gitTrustMode);
+      }
+    } else {
+      nestedRepoRoots = await diffNestedRepos({ root, baseline, changed, deleted, gitTrustMode });
     }
-  } else {
-    nestedRepoRoots = await diffNestedRepos({ root, baseline, changed, deleted });
   }
 
   for (const rel of changed) {
@@ -1003,7 +1352,7 @@ export async function diffWorkspaceBaselineDetailed(
 export async function diffWorkspaceBaseline(
   baseline: WorkspaceBaseline | undefined,
   cwd?: string,
-  options?: { maxFiles?: number; timeBudgetMs?: number },
+  options?: { maxFiles?: number; timeBudgetMs?: number; gitTrustMode?: GitTrustMode },
 ): Promise<string[]> {
   if (!cwd || !existsSync(cwd)) return [];
   const details = await diffWorkspaceBaselineDetailed(baseline, cwd, options);
@@ -1039,8 +1388,11 @@ function normalizeClaimedCandidate(
   if (/(?:providers\/antigravity\/|\/antigravity-acp\/brain\/|node_modules\/)/i.test(cleaned)) return null;
   if (cleaned.startsWith("/api/") || cleaned.startsWith("/v1/")) return null;
   if (cwd && path.isAbsolute(cleaned)) {
-    const resolved = resolveUnderWorkspace(cwd, cleaned);
-    return resolved && FILE_EXT_TOKEN_RE.test(resolved.rel) ? resolved.rel : null;
+    const root = path.resolve(cwd);
+    const abs = path.resolve(cleaned);
+    if (!isLexicallyUnderRoot(root, abs)) return null;
+    const relPosix = toPosix(path.relative(root, abs));
+    return FILE_EXT_TOKEN_RE.test(relPosix) && !isInArchiveMentionContext(text, matchIndex) ? relPosix : null;
   }
   if (path.isAbsolute(cleaned) || cleaned.startsWith("..")) return null;
   const relPosix = toPosix(cleaned.replace(/^\.\//, ""));
@@ -1061,38 +1413,69 @@ function trimTrailingPathPunctuation(raw: string): string {
 }
 
 export interface ExternalFileFingerprint {
+  status?: "missing" | "file" | "unreadable";
   size: number;
   mtimeMs: number;
   sha256?: string;
 }
 
-function readExternalFileFingerprint(absPath: string): ExternalFileFingerprint | null {
+function hashOpenExternalFd(fd: number, st: Stats): ExternalFileFingerprint {
+  const fdStat = fstatSync(fd);
+  if (!fdStat.isFile()) return { status: "unreadable", size: 0, mtimeMs: 0 };
+  if (process.platform !== "win32" && (fdStat.dev !== st.dev || fdStat.ino !== st.ino)) {
+    return { status: "unreadable", size: 0, mtimeMs: 0 };
+  }
+  if (fdStat.size > MAX_EXTERNAL_HASH_BYTES) {
+    return { status: "file", size: fdStat.size, mtimeMs: fdStat.mtimeMs };
+  }
+  const readRes = readFdBoundedBytes(fd, MAX_EXTERNAL_HASH_BYTES);
+  if (!readRes.ok) {
+    return readRes.reason === "too_large"
+      ? { status: "file", size: fdStat.size, mtimeMs: fdStat.mtimeMs }
+      : { status: "unreadable", size: 0, mtimeMs: 0 };
+  }
+  return {
+    status: "file",
+    size: readRes.bytes.length,
+    mtimeMs: fdStat.mtimeMs,
+    sha256: createHash("sha256").update(readRes.bytes).digest("hex"),
+  };
+}
+
+function readExternalFileFingerprint(absPath: string): ExternalFileFingerprint {
+  let st: Stats;
   try {
-    const st = statSync(absPath);
-    if (!st.isFile()) return null;
-    const sha256 =
-      st.size <= MAX_EXTERNAL_HASH_BYTES
-        ? createHash("sha256").update(readFileSync(absPath)).digest("hex")
-        : undefined;
-    return {
-      size: st.size,
-      mtimeMs: st.mtimeMs,
-      ...(sha256 ? { sha256 } : {}),
-    };
+    st = lstatSync(absPath);
+  } catch (err) {
+    return { status: isEnoent(err) ? "missing" : "unreadable", size: 0, mtimeMs: 0 };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { status: "unreadable", size: 0, mtimeMs: 0 };
+  }
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(absPath, openFlags);
+  } catch (err) {
+    return { status: isEnoent(err) ? "missing" : "unreadable", size: 0, mtimeMs: 0 };
+  }
+  try {
+    return hashOpenExternalFd(fd, st);
   } catch {
-    return null;
+    return { status: "unreadable", size: 0, mtimeMs: 0 };
+  } finally {
+    closeSync(fd);
   }
 }
 
-/** Captures file fingerprints for external absolute paths outside `cwd` before a run or cascade hop. */
+/** Captures file fingerprints (including explicit `missing` state) for authorized external absolute paths outside `cwd`. */
 export function captureExternalFileFingerprints(
   paths: readonly string[],
 ): Record<string, ExternalFileFingerprint> {
   const out: Record<string, ExternalFileFingerprint> = {};
   for (const absPath of paths) {
     if (!absPath || !path.isAbsolute(absPath) || Object.hasOwn(out, absPath)) continue;
-    const fp = readExternalFileFingerprint(absPath);
-    if (fp) out[absPath] = fp;
+    out[absPath] = readExternalFileFingerprint(absPath);
   }
   return out;
 }
@@ -1100,6 +1483,7 @@ export function captureExternalFileFingerprints(
 /** Extracts absolute file paths outside `cwd` mentioned in text or worker summary. */
 export function extractExternalClaimedFilePaths(replyText: string, cwd?: string): string[] {
   const found = new Set<string>();
+  const root = cwd ? path.resolve(cwd) : null;
   const sanitized = replyText
     .replace(FENCED_CODE_RE, " ")
     .replace(BACKTICK_SHELL_CMD_RE, " ");
@@ -1110,6 +1494,7 @@ export function extractExternalClaimedFilePaths(replyText: string, cwd?: string)
     if (cleaned.startsWith("/api/") || cleaned.startsWith("/v1/")) return;
     if (!path.isAbsolute(cleaned) || !FILE_EXT_TOKEN_RE.test(cleaned)) return;
     if (isInArchiveMentionContext(sanitized, matchIndex)) return;
+    if (root && isLexicallyUnderRoot(root, path.resolve(cleaned))) return;
     if (cwd && resolveUnderWorkspace(cwd, cleaned)) return;
     found.add(cleaned);
   };
@@ -1126,48 +1511,53 @@ function isExternalFingerprintMutated(
   current: ExternalFileFingerprint,
   prior: ExternalFileFingerprint,
 ): boolean {
+  const priorStatus = prior.status ?? "file";
+  if (priorStatus === "missing") return true;
+  if (priorStatus !== "file") return false;
   if (current.sha256 && prior.sha256) {
     return current.sha256 !== prior.sha256;
   }
-  return current.size !== prior.size || current.mtimeMs > prior.mtimeMs;
+  return current.size !== prior.size;
 }
 
-function computeExternalMtimeThreshold(minMtimeMs: number | undefined, strictMtime: boolean): number | null {
-  if (typeof minMtimeMs !== "number" || !Number.isFinite(minMtimeMs)) {
-    return null;
-  }
-  return strictMtime ? minMtimeMs : minMtimeMs - 1_000;
-}
-
-function isExternalPathModified(
+function isAuthorizedExternalPathModified(
   absPath: string,
-  threshold: number | null,
   priorFingerprints: Readonly<Record<string, ExternalFileFingerprint>> | undefined,
-  strictMtime: boolean,
 ): boolean {
+  if (!priorFingerprints || !Object.hasOwn(priorFingerprints, absPath)) return false;
   const current = readExternalFileFingerprint(absPath);
-  if (!current || current.size <= 0) return false;
-  if (priorFingerprints && Object.hasOwn(priorFingerprints, absPath)) {
-    return isExternalFingerprintMutated(current, priorFingerprints[absPath]!);
+  if (current.status !== "file" || current.size <= 0) return false;
+  return isExternalFingerprintMutated(current, priorFingerprints[absPath]!);
+}
+
+function filterAuthorizedExternalPaths(
+  authorizedExternalPaths: readonly string[] | undefined,
+  cwd: string,
+): string[] {
+  if (!authorizedExternalPaths || authorizedExternalPaths.length === 0) return [];
+  const root = path.resolve(cwd);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of authorizedExternalPaths) {
+    if (!raw || !path.isAbsolute(raw)) continue;
+    const abs = path.resolve(raw);
+    if (abs === root || isLexicallyUnderRoot(root, abs) || seen.has(abs)) continue;
+    seen.add(abs);
+    out.push(raw);
   }
-  if (threshold === null) return false;
-  return strictMtime ? current.mtimeMs > threshold : current.mtimeMs >= threshold;
+  return out;
 }
 
 function evaluateExternalModifiedFiles(
   externalPaths: readonly string[],
   options: {
-    minMtimeMs?: number;
     priorFingerprints?: Readonly<Record<string, ExternalFileFingerprint>>;
-    strictMtime?: boolean;
   },
 ): string[] {
-  const { minMtimeMs, priorFingerprints, strictMtime = false } = options;
   if (externalPaths.length === 0) return [];
-  const threshold = computeExternalMtimeThreshold(minMtimeMs, strictMtime);
   const modified: string[] = [];
   for (const absPath of externalPaths) {
-    if (isExternalPathModified(absPath, threshold, priorFingerprints, strictMtime)) {
+    if (isAuthorizedExternalPathModified(absPath, options.priorFingerprints)) {
       modified.push(absPath);
     }
   }
@@ -1204,7 +1594,7 @@ function excerptPriority(rel: string): number {
   return 3;
 }
 
-/** Reads redacted excerpts of changed code/UI files so independent L2 audit is grounded in disk state. */
+/** Reads redacted excerpts of changed code/UI files via controlled non-blocking fd checks (`nlink === 1` on POSIX). */
 export function readGroundedFileExcerpts(
   cwd: string,
   relPaths: readonly string[],
@@ -1220,10 +1610,10 @@ export function readGroundedFileExcerpts(
     if (remaining <= 200) break;
     const ext = path.extname(rel).toLowerCase();
     if (!EXCERPT_EXTS.has(ext)) continue;
-    const resolved = resolveUnderWorkspace(cwd, rel);
-    if (!resolved || !existsSync(resolved.abs)) continue;
+    const fileRes = readBoundedRegularWorkspaceFile(cwd, rel, MAX_EXCERPT_FILE_BYTES, { requireSingleLink: true });
+    if (!fileRes.ok || !fileRes.bytes || !fileRes.rel) continue;
     try {
-      const content = readFileSync(resolved.abs, "utf8");
+      const content = fileRes.bytes.toString("utf8");
       const perFileBudget = ext === ".md" ? 2_400 : 9_000;
       const maxSlice = Math.min(remaining, perFileBudget);
       const redacted = redactSensitiveText(content);
@@ -1231,7 +1621,7 @@ export function readGroundedFileExcerpts(
         redacted.length > maxSlice
           ? `${redacted.slice(0, Math.floor(maxSlice * 0.38))}\n/* ...truncated... */\n${redacted.slice(-Math.floor(maxSlice * 0.6))}`
           : redacted;
-      out.push({ path: resolved.rel, excerpt });
+      out.push({ path: fileRes.rel, excerpt });
       remaining -= Buffer.byteLength(excerpt, "utf8");
     } catch {
       // Skip binary or unreadable files.
@@ -1240,23 +1630,150 @@ export function readGroundedFileExcerpts(
   return out;
 }
 
-async function checkModuleScriptSyntax(code: string): Promise<string | null> {
-  const tempDir = path.join(tmpdir(), "pacehelm-checks");
-  mkdirSync(tempDir, { recursive: true, mode: 0o700 });
-  const tempFile = path.join(tempDir, `mod-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}.mjs`);
+async function withIsolatedCheckTempDir<T>(fn: (tempDir: string) => Promise<T>): Promise<T> {
+  const tempDir = mkdtempSync(path.join(tmpdir(), "pacehelm-check-"));
   try {
-    writeFileSync(tempFile, code, { mode: 0o600 });
-    await execFileAsync("node", ["--check", tempFile], { timeout: 5_000 });
-    return null;
-  } catch (err) {
-    return err instanceof Error ? err.message : "Module script syntax error";
+    return await fn(tempDir);
   } finally {
-    rmSync(tempFile, { force: true });
+    rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
-async function checkHtmlSyntax(absPath: string, relPath: string): Promise<string | null> {
-  const html = readFileSync(absPath, "utf8");
+function execFileWithStdin(
+  file: string,
+  args: readonly string[],
+  options: {
+    stdin: Buffer;
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    timeout: number;
+    maxBuffer: number;
+  },
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, [...args], {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finishError(new Error(`Check process timed out after ${options.timeout}ms`));
+    }, options.timeout);
+    const collect = (chunks: Buffer[]) => (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > options.maxBuffer) {
+        child.kill("SIGKILL");
+        finishError(new Error("Check process output exceeded buffer limit"));
+        return;
+      }
+      chunks.push(chunk);
+    };
+    child.stdout.on("data", collect(stdoutChunks));
+    child.stderr.on("data", collect(stderrChunks));
+    child.stdin.on("error", () => {});
+    child.on("error", (err) => finishError(err));
+    child.on("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        const msg = stderr.trim() || stdout.trim() || `Exited with code ${code ?? signal ?? "unknown"}`;
+        reject(new Error(msg));
+      }
+    });
+    child.stdin.end(options.stdin);
+  });
+}
+
+function resolveNearestWorkspacePackageType(cwd: string, relPath: string): "module" | "commonjs" | undefined {
+  let dir = path.posix.dirname(toPosix(relPath));
+  while (true) {
+    const pkgRel = dir === "." ? "package.json" : `${dir}/package.json`;
+    const fileRes = readBoundedRegularWorkspaceFile(cwd, pkgRel, MAX_PACKAGE_JSON_BYTES);
+    if (fileRes.ok && fileRes.bytes) {
+      try {
+        const parsed = JSON.parse(fileRes.bytes.toString("utf8")) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const pkgType = (parsed as { type?: unknown }).type;
+          if (pkgType === "module" || pkgType === "commonjs") return pkgType;
+          return undefined;
+        }
+      } catch {
+        // Ignore malformed package.json while walking up.
+      }
+    }
+    if (dir === "." || dir === "/" || !dir) break;
+    const parent = path.posix.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return undefined;
+}
+
+async function checkJsBytesSyntax(bytes: Buffer, tempExt: ".js" | ".mjs" | ".cjs"): Promise<string | null> {
+  return withIsolatedCheckTempDir(async (tempDir) => {
+    const tempFile = path.join(tempDir, `check${tempExt}`);
+    writeFileSync(tempFile, bytes, { mode: 0o600 });
+    try {
+      await execFileAsync(process.execPath, ["--check", tempFile], {
+        cwd: tempDir,
+        env: buildMinimalCheckEnv(),
+        timeout: 5_000,
+        maxBuffer: CHECK_EXEC_MAX_BUFFER,
+        killSignal: "SIGKILL",
+      });
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : "JS syntax error";
+    }
+  });
+}
+
+async function checkInlineHtmlScriptBlock(
+  attrs: string,
+  code: string,
+  relPath: string,
+  blockIndex: number,
+): Promise<string | null> {
+  if (/\bsrc\s*=/i.test(attrs) || !code.trim()) return null;
+  const typeMatch = /\btype\s*=\s*["']([^"']+)["']/i.exec(attrs);
+  const scriptType = (typeMatch?.[1] ?? "").trim().toLowerCase();
+  if (
+    scriptType &&
+    scriptType !== "text/javascript" &&
+    scriptType !== "application/javascript" &&
+    scriptType !== "module"
+  ) {
+    return null;
+  }
+  if (scriptType === "module") {
+    const modErr = await checkJsBytesSyntax(Buffer.from(code, "utf8"), ".mjs");
+    return modErr ? `${relPath} (module script #${blockIndex}): ${modErr.split("\n")[0]}` : null;
+  }
+  try {
+    new vm.Script(code, { filename: `${relPath}#script-${blockIndex}` });
+    return null;
+  } catch (err) {
+    return `${relPath} (script #${blockIndex}): ${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+async function checkHtmlSyntaxFromText(html: string, relPath: string): Promise<string | null> {
   if (!html.trim()) return `${relPath}: HTML file is empty`;
   const openScripts = (html.match(/<script\b[^>]*>/gi) ?? []).length;
   const closeScripts = (html.match(/<\/script>/gi) ?? []).length;
@@ -1266,82 +1783,162 @@ async function checkHtmlSyntax(absPath: string, relPath: string): Promise<string
 
   const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
   let blockIndex = 0;
+  const deadline = Date.now() + MAX_HTML_CHECK_TIME_MS;
   for (const match of html.matchAll(scriptRe)) {
+    if (Date.now() >= deadline) return `${relPath}: HTML script validation exceeded time budget`;
     blockIndex += 1;
-    const attrs = match[1] ?? "";
-    const code = match[2] ?? "";
-    if (/\bsrc\s*=/i.test(attrs) || !code.trim()) continue;
-    const typeMatch = /\btype\s*=\s*["']([^"']+)["']/i.exec(attrs);
-    const scriptType = (typeMatch?.[1] ?? "").trim().toLowerCase();
-    if (
-      scriptType &&
-      scriptType !== "text/javascript" &&
-      scriptType !== "application/javascript" &&
-      scriptType !== "module"
-    ) {
-      continue;
+    if (blockIndex > MAX_HTML_SCRIPT_BLOCKS) {
+      return `${relPath}: exceeded ${MAX_HTML_SCRIPT_BLOCKS} <script> block limit`;
     }
-    if (scriptType === "module") {
-      const modErr = await checkModuleScriptSyntax(code);
-      if (modErr) return `${relPath} (module script #${blockIndex}): ${modErr.split("\n")[0]}`;
-    } else {
-      try {
-        new vm.Script(code, { filename: `${relPath}#script-${blockIndex}` });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return `${relPath} (script #${blockIndex}): ${msg}`;
-      }
-    }
+    const err = await checkInlineHtmlScriptBlock(match[1] ?? "", match[2] ?? "", relPath, blockIndex);
+    if (err) return err;
   }
   return null;
 }
 
-async function checkFileSyntax(absPath: string, relPath: string): Promise<string | null> {
-  const ext = path.extname(relPath).toLowerCase();
+type SyntaxFileOutcome = { error?: string; unverified?: string };
+
+async function checkPythonBytesSyntax(
+  bytes: Buffer,
+  relPath: string,
+  pythonBinOverride?: string | null,
+): Promise<SyntaxFileOutcome> {
+  if (pythonBinOverride === null) {
+    return { unverified: `${relPath}: Python interpreter unavailable; syntax unverified` };
+  }
+  const resolved =
+    typeof pythonBinOverride === "string"
+      ? { bin: pythonBinOverride, prefixArgs: [] as string[] }
+      : resolvePythonExecutable();
+  if (!resolved) {
+    return { unverified: `${relPath}: Python interpreter unavailable; syntax unverified` };
+  }
+  return withIsolatedCheckTempDir(async (tempDir) => {
+    try {
+      await execFileWithStdin(
+        resolved.bin,
+        [...resolved.prefixArgs, "-I", "-B", "-S", "-c", PYTHON_COMPILE_SCRIPT, relPath],
+        {
+          stdin: bytes,
+          cwd: tempDir,
+          env: buildMinimalCheckEnv(),
+          timeout: 5_000,
+          maxBuffer: CHECK_EXEC_MAX_BUFFER,
+        },
+      );
+      return {};
+    } catch (err) {
+      if (isEnoent(err)) {
+        return { unverified: `${relPath}: Python interpreter unavailable; syntax unverified` };
+      }
+      const msg = err instanceof Error ? err.message : "Python syntax error";
+      return { error: `${relPath}: ${msg.split("\n").slice(0, 2).join(" ")}` };
+    }
+  });
+}
+
+const ESM_SYNTAX_ERROR_RE =
+  /Cannot use import statement|Unexpected token ['"]export['"]|Failed to load the ES module|await is only valid in async/i;
+
+async function checkDotJsSyntax(cwd: string, relPath: string, bytes: Buffer): Promise<string | null> {
+  const pkgType = resolveNearestWorkspacePackageType(cwd, relPath);
+  if (pkgType === "module") return checkJsBytesSyntax(bytes, ".mjs");
+  if (pkgType === "commonjs") return checkJsBytesSyntax(bytes, ".cjs");
+  const cjsErr = await checkJsBytesSyntax(bytes, ".cjs");
+  if (!cjsErr) return null;
+  if (ESM_SYNTAX_ERROR_RE.test(cjsErr)) return checkJsBytesSyntax(bytes, ".mjs");
+  return cjsErr;
+}
+
+async function checkWorkspaceFileSyntax(params: {
+  cwd: string;
+  relPath: string;
+  htmlTextCache: Map<string, string>;
+  pythonBin?: string | null;
+}): Promise<SyntaxFileOutcome> {
+  const { cwd, relPath, htmlTextCache, pythonBin } = params;
+  const fileRes = readBoundedRegularWorkspaceFile(cwd, relPath, MAX_CHECK_FILE_BYTES);
+  if (!fileRes.ok) {
+    if (fileRes.reason === "missing") return {};
+    return { error: `${relPath}: disallowed or unreadable file (${fileRes.reason})` };
+  }
+  if (!fileRes.bytes || !fileRes.rel) return {};
+  const ext = path.extname(fileRes.rel).toLowerCase();
   if (ext === ".json") {
     try {
-      JSON.parse(readFileSync(absPath, "utf8"));
-      return null;
+      JSON.parse(fileRes.bytes.toString("utf8"));
+      return {};
     } catch (err) {
-      return `${relPath}: ${err instanceof Error ? err.message : "Invalid JSON"}`;
+      return { error: `${fileRes.rel}: ${err instanceof Error ? err.message : "Invalid JSON"}` };
     }
   }
   if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
-    try {
-      await execFileAsync("node", ["--check", absPath], { timeout: 5_000 });
-      return null;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "JS syntax error";
-      return `${relPath}: ${msg.split("\n").slice(0, 2).join(" ")}`;
-    }
+    const err =
+      ext === ".js"
+        ? await checkDotJsSyntax(cwd, fileRes.rel, fileRes.bytes)
+        : await checkJsBytesSyntax(fileRes.bytes, ext);
+    return err ? { error: `${fileRes.rel}: ${err.split("\n").slice(0, 2).join(" ")}` } : {};
   }
   if (ext === ".html" || ext === ".htm") {
-    return checkHtmlSyntax(absPath, relPath);
+    const html = fileRes.bytes.toString("utf8");
+    htmlTextCache.set(fileRes.rel, html);
+    const err = await checkHtmlSyntaxFromText(html, fileRes.rel);
+    return err ? { error: err } : {};
   }
   if (ext === ".py") {
-    try {
-      await execFileAsync("python3", ["-m", "py_compile", absPath], { timeout: 5_000 });
-      return null;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
-      const msg = err instanceof Error ? err.message : "Python syntax error";
-      return `${relPath}: ${msg.split("\n").slice(0, 2).join(" ")}`;
-    }
+    return checkPythonBytesSyntax(fileRes.bytes, fileRes.rel, pythonBin);
   }
-  return null;
+  return {};
 }
 
-function findMissingHtmlAssets(cwd: string, htmlAbsPath: string, htmlRelPath: string): string[] {
-  const html = readFileSync(htmlAbsPath, "utf8");
+function classifyHtmlAssetRef(
+  root: string,
+  htmlDir: string,
+  cleanRef: string,
+): "ok" | "missing" | "escaping" {
+  const rawCandidate = cleanRef.startsWith("/") ? path.resolve(root, `.${cleanRef}`) : path.resolve(htmlDir, cleanRef);
+  if (!isLexicallyUnderRoot(root, rawCandidate)) {
+    return rawCandidate === root ? "ok" : "escaping";
+  }
+  const rel = toPosix(path.relative(root, rawCandidate));
+  const segments = rel.split("/").filter(Boolean);
+  let cursor = root;
+  for (let i = 0; i < segments.length; i += 1) {
+    cursor = path.join(cursor, segments[i]!);
+    let st: Stats;
+    try {
+      st = lstatSync(cursor);
+    } catch (err) {
+      return isEnoent(err) ? "missing" : "escaping";
+    }
+    if (st.isSymbolicLink()) return "escaping";
+    const isLeaf = i === segments.length - 1;
+    if (!isLeaf && !st.isDirectory()) return "escaping";
+    if (isLeaf && !st.isFile() && !st.isDirectory()) return "escaping";
+  }
+  const realRoot = safeRealpath(root) ?? root;
+  const realTarget = safeRealpath(rawCandidate);
+  if (!realTarget || !isWithinRealRoot(realTarget, realRoot)) return "escaping";
+  return "ok";
+}
+
+function findMissingHtmlAssets(
+  cwd: string,
+  htmlRelPath: string,
+  html: string,
+): { missing: string[]; escaping: string[] } {
   const missing: string[] = [];
+  const escaping: string[] = [];
   const attrRe = /\b(?:src|href)\s*=\s*["']([^"']+)["']/gi;
-  const htmlDir = path.dirname(htmlAbsPath);
   const root = path.resolve(cwd);
+  const htmlDir = path.dirname(path.resolve(root, htmlRelPath));
 
   for (const match of html.matchAll(attrRe)) {
     const rawRef = (match[1] ?? "").trim();
     if (
       !rawRef ||
+      rawRef === "/" ||
+      rawRef === "./" ||
       rawRef.startsWith("#") ||
       rawRef.startsWith("data:") ||
       rawRef.startsWith("mailto:") ||
@@ -1355,15 +1952,12 @@ function findMissingHtmlAssets(cwd: string, htmlAbsPath: string, htmlRelPath: st
       continue;
     }
     const cleanRef = rawRef.split(/[?#]/)[0] ?? "";
-    if (!cleanRef) continue;
-    const rawCandidate = cleanRef.startsWith("/") ? path.resolve(root, `.${cleanRef}`) : path.resolve(htmlDir, cleanRef);
-    const resolved = resolveUnderWorkspace(root, rawCandidate);
-    if (!resolved) continue;
-    if (!existsSync(resolved.abs)) {
-      missing.push(`${htmlRelPath} -> ${cleanRef}`);
-    }
+    if (!cleanRef || cleanRef === "/" || cleanRef === "./") continue;
+    const status = classifyHtmlAssetRef(root, htmlDir, cleanRef);
+    if (status === "missing") missing.push(`${htmlRelPath} -> ${cleanRef}`);
+    else if (status === "escaping") escaping.push(`${htmlRelPath} -> ${cleanRef}`);
   }
-  return missing.slice(0, 6);
+  return { missing: missing.slice(0, 6), escaping: escaping.slice(0, 6) };
 }
 
 function resolveClaimedCandidate(
@@ -1395,37 +1989,58 @@ function resolveClaimedCandidate(
   return null;
 }
 
+type ClaimedFileClass =
+  | { kind: "empty" | "missing" | "symlink" | "disallowed" | "deleted" }
+  | { kind: "existing"; rel: string };
+
+function mapLexicalClaimResult(res: ControlledWorkspaceFileResult): ClaimedFileClass | null {
+  if (res.ok && res.rel && res.stat) {
+    return res.stat.size === 0 ? { kind: "empty" } : { kind: "existing", rel: res.rel };
+  }
+  if (res.reason === "symlink") return { kind: "symlink" };
+  if (res.reason === "non_regular") return { kind: "disallowed" };
+  return null;
+}
+
+function classifySingleClaimedFile(cwd: string, rel: string, diff: WorkspaceDiffDetails): ClaimedFileClass {
+  const direct = mapLexicalClaimResult(inspectWorkspaceLexicalPath(cwd, rel));
+  if (direct) return direct;
+  const resolved = resolveClaimedCandidate(cwd, rel, diff);
+  if (!resolved) {
+    const suffix = `/${rel}`;
+    return diff.deletedFiles.some((f) => f === rel || f.endsWith(suffix))
+      ? { kind: "deleted" }
+      : { kind: "missing" };
+  }
+  return mapLexicalClaimResult(inspectWorkspaceLexicalPath(cwd, resolved.rel)) ?? { kind: "missing" };
+}
+
 function evaluateClaimedFiles(
   cwd: string,
   claimedPaths: readonly string[],
   diff: WorkspaceDiffDetails,
-): { missingClaimed: string[]; emptyClaimed: string[]; existingClaimed: string[] } {
+): {
+  missingClaimed: string[];
+  emptyClaimed: string[];
+  symlinkClaimed: string[];
+  disallowedClaimed: string[];
+  existingClaimed: string[];
+} {
   const missingClaimed: string[] = [];
   const emptyClaimed: string[] = [];
+  const symlinkClaimed: string[] = [];
+  const disallowedClaimed: string[] = [];
   const existingClaimed: string[] = [];
 
   for (const rel of claimedPaths) {
-    const resolved = resolveClaimedCandidate(cwd, rel, diff);
-    if (!resolved) {
-      const suffix = `/${rel}`;
-      if (diff.deletedFiles.some((f) => f === rel || f.endsWith(suffix))) {
-        continue;
-      }
-      missingClaimed.push(rel);
-      continue;
-    }
-    try {
-      const st = statSync(resolved.abs);
-      if (st.isFile() && st.size === 0) {
-        emptyClaimed.push(rel);
-      } else {
-        existingClaimed.push(resolved.rel);
-      }
-    } catch {
-      missingClaimed.push(rel);
-    }
+    const classified = classifySingleClaimedFile(cwd, rel, diff);
+    if (classified.kind === "existing") existingClaimed.push(classified.rel);
+    else if (classified.kind === "empty") emptyClaimed.push(rel);
+    else if (classified.kind === "symlink") symlinkClaimed.push(rel);
+    else if (classified.kind === "disallowed") disallowedClaimed.push(rel);
+    else if (classified.kind === "missing") missingClaimed.push(rel);
   }
-  return { missingClaimed, emptyClaimed, existingClaimed };
+  return { missingClaimed, emptyClaimed, symlinkClaimed, disallowedClaimed, existingClaimed };
 }
 
 function formatArtifactDetail(targetFiles: readonly string[], deletedFiles: readonly string[]): string {
@@ -1447,13 +2062,41 @@ function buildArtifactCheck(params: {
   targetFiles: readonly string[];
   deletedFiles: readonly string[];
   emptyClaimed: readonly string[];
+  symlinkClaimed: readonly string[];
+  disallowedClaimed: readonly string[];
   missingClaimed: readonly string[];
   diff: WorkspaceDiffDetails;
+  evidenceUnavailableReason?: string;
+  hopDiffTruncateReason?: string;
   requireIncrementalMutation?: boolean;
   incrementalMutationCount?: number;
 }): { check: VerificationCheckItem; failed: boolean } {
   const totalMutations = params.mutatedFiles.length + params.deletedFiles.length;
   const reportedFiles = params.requireDiff ? params.mutatedFiles : params.targetFiles;
+  if (params.symlinkClaimed.length > 0) {
+    return {
+      failed: true,
+      check: {
+        id: "artifact",
+        label: "Workspace artifacts",
+        category: "artifact",
+        status: "fail",
+        detail: `disallowed symlink artifact(s): ${params.symlinkClaimed.join(", ")}`,
+      },
+    };
+  }
+  if (params.disallowedClaimed.length > 0) {
+    return {
+      failed: true,
+      check: {
+        id: "artifact",
+        label: "Workspace artifacts",
+        category: "artifact",
+        status: "fail",
+        detail: `disallowed non-regular artifact(s): ${params.disallowedClaimed.join(", ")}`,
+      },
+    };
+  }
   if (params.emptyClaimed.length > 0) {
     return {
       failed: true,
@@ -1466,19 +2109,43 @@ function buildArtifactCheck(params: {
       },
     };
   }
+  if (params.evidenceUnavailableReason) {
+    return {
+      failed: true,
+      check: {
+        id: "artifact",
+        label: "Workspace artifacts",
+        category: "artifact",
+        status: "fail",
+        detail: params.evidenceUnavailableReason,
+      },
+    };
+  }
+  if (params.requireDiff && params.diff.truncated && !params.diff.hasRootGit) {
+    return {
+      failed: true,
+      check: {
+        id: "artifact",
+        label: "Workspace artifacts",
+        category: "artifact",
+        status: "fail",
+        detail: `${params.diff.truncateReason ?? "Workspace scan exceeded file/time budget"}; diff evidence incomplete`,
+      },
+    };
+  }
+  if (params.requireDiff && params.hopDiffTruncateReason) {
+    return {
+      failed: true,
+      check: {
+        id: "artifact",
+        label: "Workspace artifacts",
+        category: "artifact",
+        status: "fail",
+        detail: `${params.hopDiffTruncateReason}; cascade hop diff evidence incomplete`,
+      },
+    };
+  }
   if (params.requireDiff && totalMutations === 0) {
-    if (params.diff.truncated && !params.diff.hasRootGit) {
-      return {
-        failed: false,
-        check: {
-          id: "artifact",
-          label: "Workspace artifacts",
-          category: "artifact",
-          status: "skipped",
-          detail: params.diff.truncateReason ?? "Workspace scan exceeded file/time budget",
-        },
-      };
-    }
     return {
       failed: true,
       check: {
@@ -1527,18 +2194,24 @@ function buildArtifactCheck(params: {
   };
 }
 
-async function runSyntaxCheckItem(cwd: string, targetFiles: readonly string[]): Promise<{ check: VerificationCheckItem; failed: boolean }> {
+async function runSyntaxCheckItem(
+  cwd: string,
+  targetFiles: readonly string[],
+  htmlTextCache: Map<string, string>,
+  pythonBin?: string | null,
+): Promise<{ check: VerificationCheckItem; failed: boolean; unverified: string[] }> {
   const syntaxTargets = targetFiles.filter((rel) => /\.(?:html?|js|mjs|cjs|json|py)$/i.test(rel));
   const syntaxErrors: string[] = [];
+  const unverified: string[] = [];
   for (const rel of syntaxTargets) {
-    const resolved = resolveUnderWorkspace(cwd, rel);
-    if (!resolved || !existsSync(resolved.abs)) continue;
-    const err = await checkFileSyntax(resolved.abs, resolved.rel);
-    if (err) syntaxErrors.push(err);
+    const outcome = await checkWorkspaceFileSyntax({ cwd, relPath: rel, htmlTextCache, pythonBin });
+    if (outcome.error) syntaxErrors.push(outcome.error);
+    if (outcome.unverified) unverified.push(outcome.unverified);
   }
   if (syntaxErrors.length > 0) {
     return {
       failed: true,
+      unverified,
       check: {
         id: "syntax",
         label: "Syntax & script validation",
@@ -1548,8 +2221,35 @@ async function runSyntaxCheckItem(cwd: string, targetFiles: readonly string[]): 
       },
     };
   }
+  if (unverified.length > 0 && unverified.length === syntaxTargets.length) {
+    return {
+      failed: false,
+      unverified,
+      check: {
+        id: "syntax",
+        label: "Syntax & script validation",
+        category: "syntax",
+        status: "skipped",
+        detail: unverified.slice(0, 2).join("; "),
+      },
+    };
+  }
+  if (unverified.length > 0) {
+    return {
+      failed: false,
+      unverified,
+      check: {
+        id: "syntax",
+        label: "Syntax & script validation",
+        category: "syntax",
+        status: "warn",
+        detail: `Validated ${syntaxTargets.length - unverified.length} file(s); unverified: ${unverified.slice(0, 2).join("; ")}`,
+      },
+    };
+  }
   return {
     failed: false,
+    unverified,
     check: {
       id: "syntax",
       label: "Syntax & script validation",
@@ -1560,15 +2260,39 @@ async function runSyntaxCheckItem(cwd: string, targetFiles: readonly string[]): 
   };
 }
 
-function runHtmlAssetCheckItem(cwd: string, htmlTargets: readonly string[]): { check: VerificationCheckItem; failed: boolean } | null {
+function getOrReadHtmlText(cwd: string, rel: string, htmlTextCache: Map<string, string>): string | null {
+  const cached = htmlTextCache.get(rel);
+  if (cached !== undefined) return cached;
+  const res = readBoundedRegularWorkspaceFile(cwd, rel, MAX_CHECK_FILE_BYTES);
+  if (!res.ok || !res.bytes) return null;
+  const html = res.bytes.toString("utf8");
+  htmlTextCache.set(rel, html);
+  return html;
+}
+
+function runHtmlAssetCheckItem(
+  cwd: string,
+  htmlTargets: readonly string[],
+  htmlTextCache: Map<string, string>,
+): { check: VerificationCheckItem; failed: boolean } | null {
   if (htmlTargets.length === 0) return null;
   const missingAssets: string[] = [];
+  const escapingAssets: string[] = [];
   for (const rel of htmlTargets) {
-    const resolved = resolveUnderWorkspace(cwd, rel);
-    if (!resolved || !existsSync(resolved.abs)) continue;
-    missingAssets.push(...findMissingHtmlAssets(cwd, resolved.abs, resolved.rel));
+    const html = getOrReadHtmlText(cwd, rel, htmlTextCache);
+    if (html === null) continue;
+    const found = findMissingHtmlAssets(cwd, rel, html);
+    missingAssets.push(...found.missing);
+    escapingAssets.push(...found.escaping);
   }
-  if (missingAssets.length > 0) {
+  if (escapingAssets.length > 0 || missingAssets.length > 0) {
+    const parts: string[] = [];
+    if (escapingAssets.length > 0) {
+      parts.push(`Disallowed/escaping local reference(s): ${escapingAssets.slice(0, 4).join(", ")}`);
+    }
+    if (missingAssets.length > 0) {
+      parts.push(`Missing referenced file(s): ${missingAssets.slice(0, 4).join(", ")}`);
+    }
     return {
       failed: true,
       check: {
@@ -1576,7 +2300,7 @@ function runHtmlAssetCheckItem(cwd: string, htmlTargets: readonly string[]): { c
         label: "HTML local asset references",
         category: "runtime",
         status: "fail",
-        detail: `Missing referenced file(s): ${missingAssets.slice(0, 4).join(", ")}`,
+        detail: parts.join("; "),
       },
     };
   }
@@ -1597,15 +2321,15 @@ function runViewportCheckItem(params: {
   htmlTargets: readonly string[];
   tier: VerificationTier;
   corpus: string;
+  htmlTextCache: Map<string, string>;
 }): { check: VerificationCheckItem; failed: boolean } | null {
   if (params.tier !== "full_signoff" || params.htmlTargets.length === 0 || !RESPONSIVE_HINT_RE.test(params.corpus)) {
     return null;
   }
   const viewportFailures: string[] = [];
   for (const rel of params.htmlTargets) {
-    const resolved = resolveUnderWorkspace(params.cwd, rel);
-    if (!resolved || !existsSync(resolved.abs)) continue;
-    const html = readFileSync(resolved.abs, "utf8");
+    const html = getOrReadHtmlText(params.cwd, rel, params.htmlTextCache);
+    if (html === null) continue;
     const hasViewportMeta = /<meta\b[^>]*name=["']viewport["'][^>]*>/i.test(html);
     const hasResponsiveCss = /@media\b|flex-wrap\s*:|auto-fit|auto-fill|clamp\(/i.test(html);
     if (!hasViewportMeta) {
@@ -1633,9 +2357,51 @@ function runViewportCheckItem(params: {
       label: "Mobile & responsive viewport setup",
       category: "viewport",
       status: "pass",
-      detail: `Verified viewport meta & responsive rules in ${params.htmlTargets.length} HTML file(s)`,
+      detail: `Statically verified viewport meta & responsive rules in ${params.htmlTargets.length} HTML file(s)`,
     },
   };
+}
+
+function resolveMissingCwdL1(requireDiff: boolean) {
+  if (requireDiff) {
+    const reason = "Workspace path unavailable; cannot verify required diff";
+    return {
+      checks: [
+        { id: "artifact", label: "Workspace artifacts", category: "artifact" as const, status: "fail" as const, detail: reason },
+      ],
+      changedFiles: [],
+      deletedFiles: [],
+      passed: false,
+      evidenceState: "unavailable" as EvidenceState,
+      unverifiedScope: [reason],
+    };
+  }
+  return {
+    checks: [
+      {
+        id: "artifact",
+        label: "Workspace artifacts",
+        category: "artifact" as const,
+        status: "skipped" as const,
+        detail: "No workspace path provided",
+      },
+    ],
+    changedFiles: [],
+    deletedFiles: [],
+    passed: true,
+    evidenceState: "unavailable" as EvidenceState,
+  };
+}
+
+function resolveBaselineGateReason(
+  requireDiff: boolean,
+  effectiveBaseline: WorkspaceBaseline | undefined,
+  hopBaselineStatus: "ok" | "unavailable" | undefined,
+): string | undefined {
+  if (!requireDiff) return undefined;
+  if (!effectiveBaseline) return "Workspace baseline unavailable; cannot verify required diff";
+  if (hopBaselineStatus === "unavailable") return "Cascade hop baseline unavailable; cannot verify incremental edits";
+  return undefined;
 }
 
 /** Runs low-latency deterministic L1 checks (artifacts, syntax, HTML assets, responsive viewport). */
@@ -1644,8 +2410,12 @@ export async function runL1DeterministicChecks(input: {
   beforeSnapshot?: WorkspaceSnapshot;
   beforeBaseline?: WorkspaceBaseline;
   hopStartBaseline?: WorkspaceBaseline;
+  hopBaselineStatus?: "ok" | "unavailable";
   beforeExternalFingerprints?: Readonly<Record<string, ExternalFileFingerprint>>;
   hopStartExternalFingerprints?: Readonly<Record<string, ExternalFileFingerprint>>;
+  authorizedExternalPaths?: readonly string[];
+  gitTrustMode?: GitTrustMode;
+  pythonBin?: string | null;
   startedAtMs?: number;
   hopStartedAtMs?: number;
   replyText: string;
@@ -1655,16 +2425,25 @@ export async function runL1DeterministicChecks(input: {
   requireDiff?: boolean;
   executionKind?: ExecutionKind;
   scanOptions?: { maxFiles?: number; timeBudgetMs?: number };
-}): Promise<{ checks: VerificationCheckItem[]; changedFiles: string[]; deletedFiles: string[]; passed: boolean }> {
+}): Promise<{
+  checks: VerificationCheckItem[];
+  changedFiles: string[];
+  deletedFiles: string[];
+  passed: boolean;
+  evidenceState: EvidenceState;
+  unverifiedScope?: string[];
+}> {
   const {
     cwd,
     beforeSnapshot,
     beforeBaseline,
     hopStartBaseline,
+    hopBaselineStatus,
     beforeExternalFingerprints,
     hopStartExternalFingerprints,
-    startedAtMs,
-    hopStartedAtMs,
+    authorizedExternalPaths,
+    gitTrustMode,
+    pythonBin,
     replyText,
     tier,
     acceptanceCriteria,
@@ -1673,75 +2452,103 @@ export async function runL1DeterministicChecks(input: {
     executionKind = "workspace_build",
     scanOptions,
   } = input;
-  if (!cwd || !existsSync(cwd)) {
-    return {
-      checks: [
-        {
-          id: "artifact",
-          label: "Workspace artifacts",
-          category: "artifact",
-          status: "skipped",
-          detail: "No workspace path provided",
-        },
-      ],
-      changedFiles: [],
-      deletedFiles: [],
-      passed: true,
-    };
-  }
+  if (!cwd || !existsSync(cwd)) return resolveMissingCwdL1(requireDiff);
 
+  const unverifiedScope: string[] = [];
+  let evidenceState: EvidenceState = "complete";
   const effectiveBaseline: WorkspaceBaseline | undefined =
     beforeBaseline ?? (beforeSnapshot ? { files: beforeSnapshot } : undefined);
-  const diff = await diffWorkspaceBaselineDetailed(effectiveBaseline, cwd, scanOptions);
+  const evidenceUnavailableReason = resolveBaselineGateReason(requireDiff, effectiveBaseline, hopBaselineStatus);
+  if (evidenceUnavailableReason) {
+    evidenceState = "unavailable";
+    unverifiedScope.push(evidenceUnavailableReason);
+  }
+
+  const diff = await diffWorkspaceBaselineDetailed(effectiveBaseline, cwd, { ...scanOptions, gitTrustMode });
+  if (requireDiff && diff.truncated && !diff.hasRootGit) {
+    const reason = diff.truncateReason ?? "Workspace scan exceeded file/time budget";
+    if (evidenceState === "complete") evidenceState = "incomplete";
+    unverifiedScope.push(reason);
+  }
+
   const claimedPaths = extractClaimedFilePaths(replyText, cwd);
-  const { missingClaimed, emptyClaimed, existingClaimed } = evaluateClaimedFiles(cwd, claimedPaths, diff);
-  const externalClaimedPaths = extractExternalClaimedFilePaths(replyText, cwd);
-  const verifiedExternalModified = evaluateExternalModifiedFiles(externalClaimedPaths, {
-    minMtimeMs: startedAtMs,
+  const { missingClaimed, emptyClaimed, symlinkClaimed, disallowedClaimed, existingClaimed } = evaluateClaimedFiles(
+    cwd,
+    claimedPaths,
+    diff,
+  );
+  const externalPaths = filterAuthorizedExternalPaths(authorizedExternalPaths, cwd);
+  const verifiedExternalModified = evaluateExternalModifiedFiles(externalPaths, {
     priorFingerprints: beforeExternalFingerprints,
   });
 
   let incrementalMutationCount: number | undefined;
+  let hopDiffTruncateReason: string | undefined;
+  const requireIncrementalMutation = Boolean(
+    requireDiff && (hopStartBaseline || hopBaselineStatus === "unavailable"),
+  );
   if (requireDiff && hopStartBaseline) {
-    const hopDiff = await diffWorkspaceBaselineDetailed(hopStartBaseline, cwd, scanOptions);
-    const hopExternalModified = evaluateExternalModifiedFiles(externalClaimedPaths, {
-      minMtimeMs: hopStartedAtMs ?? startedAtMs,
+    const hopDiff = await diffWorkspaceBaselineDetailed(hopStartBaseline, cwd, { ...scanOptions, gitTrustMode });
+    if (hopDiff.truncated && !hopDiff.hasRootGit) {
+      hopDiffTruncateReason = hopDiff.truncateReason ?? "Cascade hop workspace scan exceeded file/time budget";
+      if (evidenceState === "complete") evidenceState = "incomplete";
+      if (!unverifiedScope.includes(hopDiffTruncateReason)) {
+        unverifiedScope.push(hopDiffTruncateReason);
+      }
+    }
+    const hopExternalModified = evaluateExternalModifiedFiles(externalPaths, {
       priorFingerprints: hopStartExternalFingerprints,
-      strictMtime: true,
     });
     incrementalMutationCount =
       hopDiff.changedFiles.length + hopDiff.deletedFiles.length + hopExternalModified.length;
   }
 
-  const mutatedFiles = [...new Set([...diff.changedFiles, ...verifiedExternalModified])].slice(0, 12);
-  let targetFiles = requireDiff
-    ? [...diff.changedFiles].slice(0, 12)
-    : [...new Set([...diff.changedFiles, ...existingClaimed])].slice(0, 12);
-  if (!requireDiff && executionKind === "workspace_build" && targetFiles.length === 0 && diff.deletedFiles.length === 0) {
-    targetFiles = [...diff.afterFiles.keys()]
+  const allMutatedFiles = [...new Set([...diff.changedFiles, ...verifiedExternalModified])];
+  let allTargetFiles = requireDiff
+    ? [...diff.changedFiles]
+    : [...new Set([...diff.changedFiles, ...existingClaimed])];
+  if (!requireDiff && executionKind === "workspace_build" && allTargetFiles.length === 0 && diff.deletedFiles.length === 0) {
+    allTargetFiles = [...diff.afterFiles.keys()]
       .filter((f) => /\.(?:html?|js|mjs|cjs|json|py|css|ts)$/i.test(f))
       .slice(0, 8);
   }
 
+  if (allTargetFiles.length > VERIFY_FILE_CAP) {
+    if (evidenceState === "complete") evidenceState = "incomplete";
+    unverifiedScope.push(`Verification file cap (${VERIFY_FILE_CAP}) exceeded; ${allTargetFiles.length - VERIFY_FILE_CAP} file(s) unchecked`);
+  }
+
+  const verifiedTargetFiles = allTargetFiles.slice(0, VERIFY_FILE_CAP);
+  const displayedFiles = (requireDiff ? allMutatedFiles : allTargetFiles).slice(0, DISPLAY_FILE_CAP);
+
   const checks: VerificationCheckItem[] = [];
   const artifact = buildArtifactCheck({
     requireDiff,
-    mutatedFiles,
-    targetFiles,
+    mutatedFiles: allMutatedFiles,
+    targetFiles: allTargetFiles,
     deletedFiles: diff.deletedFiles,
     emptyClaimed,
+    symlinkClaimed,
+    disallowedClaimed,
     missingClaimed,
     diff,
-    requireIncrementalMutation: Boolean(requireDiff && hopStartBaseline),
+    evidenceUnavailableReason,
+    hopDiffTruncateReason,
+    requireIncrementalMutation,
     incrementalMutationCount,
   });
   checks.push(artifact.check);
 
-  const syntax = await runSyntaxCheckItem(cwd, targetFiles);
+  const htmlTextCache = new Map<string, string>();
+  const syntax = await runSyntaxCheckItem(cwd, verifiedTargetFiles, htmlTextCache, pythonBin);
   checks.push(syntax.check);
+  if (syntax.unverified.length > 0) {
+    if (evidenceState === "complete") evidenceState = "incomplete";
+    unverifiedScope.push(...syntax.unverified);
+  }
 
-  const htmlTargets = targetFiles.filter((rel) => /\.html?$/i.test(rel));
-  const htmlAssets = runHtmlAssetCheckItem(cwd, htmlTargets);
+  const htmlTargets = verifiedTargetFiles.filter((rel) => /\.html?$/i.test(rel));
+  const htmlAssets = runHtmlAssetCheckItem(cwd, htmlTargets, htmlTextCache);
   if (htmlAssets) checks.push(htmlAssets.check);
 
   const viewport = runViewportCheckItem({
@@ -1749,11 +2556,57 @@ export async function runL1DeterministicChecks(input: {
     htmlTargets,
     tier,
     corpus: [...userRequirements, ...acceptanceCriteria, replyText].join("\n"),
+    htmlTextCache,
   });
   if (viewport) checks.push(viewport.check);
 
   const passed = !artifact.failed && !syntax.failed && !htmlAssets?.failed && !viewport?.failed;
-  return { checks, changedFiles: requireDiff ? mutatedFiles : targetFiles, deletedFiles: diff.deletedFiles, passed };
+  return {
+    checks,
+    changedFiles: displayedFiles,
+    deletedFiles: diff.deletedFiles,
+    passed,
+    evidenceState,
+    ...(unverifiedScope.length > 0 ? { unverifiedScope } : {}),
+  };
+}
+
+const AUDIT_VALID_CATEGORIES = new Set(["artifact", "syntax", "runtime", "requirement", "role_flow", "viewport"]);
+const AUDIT_VALID_STATUSES = new Set(["pass", "fail", "warn", "skipped"]);
+
+function parseAuditCheckItem(item: unknown, index: number): VerificationCheckItem | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  const obj = item as Record<string, unknown>;
+  const label = typeof obj.label === "string" ? obj.label.trim().slice(0, 120) : "";
+  if (!label) return null;
+  if (typeof obj.status !== "string" || !AUDIT_VALID_STATUSES.has(obj.status)) return null;
+  if (obj.category !== undefined && (typeof obj.category !== "string" || !AUDIT_VALID_CATEGORIES.has(obj.category))) {
+    return null;
+  }
+  const category =
+    typeof obj.category === "string" ? (obj.category as VerificationCheckItem["category"]) : "requirement";
+  const status = obj.status as VerificationCheckItem["status"];
+  const id =
+    typeof obj.id === "string" && obj.id.trim() ? `audit_${obj.id.trim().slice(0, 40)}` : `audit_${index + 1}`;
+  const detail = typeof obj.detail === "string" && obj.detail.trim() ? obj.detail.trim().slice(0, 220) : undefined;
+  return { id, label, category, status, ...(detail ? { detail } : {}) };
+}
+
+function parseAuditGaps(rawGaps: unknown, verdict: "pass" | "fail", summary: string, checks: VerificationCheckItem[]): string[] | null {
+  if (rawGaps !== undefined && !Array.isArray(rawGaps)) return null;
+  const items = Array.isArray(rawGaps) ? rawGaps : [];
+  if (items.some((g) => typeof g !== "string")) return null;
+  const gaps = (items as string[])
+    .filter((g) => g.trim().length > 0)
+    .map((g) => g.trim().slice(0, 220))
+    .slice(0, 8);
+  if (verdict === "fail" && gaps.length === 0) {
+    for (const c of checks) {
+      if (c.status === "fail") gaps.push(c.detail ? `${c.label}: ${c.detail}` : c.label);
+    }
+    if (gaps.length === 0) gaps.push(summary);
+  }
+  return gaps;
 }
 
 /** Parses strict JSON returned by independent L2 verifier model. */
@@ -1763,14 +2616,14 @@ export function parseIndependentAuditResponse(raw: string): {
   checks: VerificationCheckItem[];
   gaps: string[];
 } | null {
-  const trimmed = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
-  const start = trimmed.indexOf("{");
-  const end = trimmed.lastIndexOf("}");
-  if (start < 0 || end <= start) return null;
+  const trimmedOuter = raw.trim();
+  if (!trimmedOuter) return null;
+  const fenceMatch = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmedOuter);
+  const candidate = fenceMatch ? fenceMatch[1]!.trim() : trimmedOuter;
 
   let parsed: Record<string, unknown>;
   try {
-    const json = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
+    const json = JSON.parse(candidate) as unknown;
     if (!json || typeof json !== "object" || Array.isArray(json)) return null;
     parsed = json as Record<string, unknown>;
   } catch {
@@ -1778,55 +2631,20 @@ export function parseIndependentAuditResponse(raw: string): {
   }
 
   const verdict = parsed.verdict === "pass" || parsed.verdict === "fail" ? parsed.verdict : null;
-  if (!verdict) return null;
+  if (!verdict || typeof parsed.summary !== "string" || !parsed.summary.trim()) return null;
+  const summary = parsed.summary.trim().slice(0, 300);
 
-  const summary =
-    typeof parsed.summary === "string" && parsed.summary.trim()
-      ? parsed.summary.trim().slice(0, 300)
-      : verdict === "pass"
-        ? "Independent audit passed."
-        : "Independent audit found missing requirements.";
-
-  const validCats = new Set(["artifact", "syntax", "runtime", "requirement", "role_flow", "viewport"]);
-  const validStatuses = new Set(["pass", "fail", "warn", "skipped"]);
-  const rawChecks = Array.isArray(parsed.checks) ? parsed.checks : [];
+  if (parsed.checks !== undefined && !Array.isArray(parsed.checks)) return null;
   const checks: VerificationCheckItem[] = [];
-  for (let i = 0; i < rawChecks.length && checks.length < 10; i += 1) {
-    const item = rawChecks[i];
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const obj = item as Record<string, unknown>;
-    const label = typeof obj.label === "string" ? obj.label.trim().slice(0, 120) : "";
-    if (!label) continue;
-    const category =
-      typeof obj.category === "string" && validCats.has(obj.category)
-        ? (obj.category as VerificationCheckItem["category"])
-        : "requirement";
-    const status =
-      typeof obj.status === "string" && validStatuses.has(obj.status)
-        ? (obj.status as VerificationCheckItem["status"])
-        : verdict === "pass"
-          ? "pass"
-          : "fail";
-    const id =
-      typeof obj.id === "string" && obj.id.trim() ? `audit_${obj.id.trim().slice(0, 40)}` : `audit_${i + 1}`;
-    const detail = typeof obj.detail === "string" && obj.detail.trim() ? obj.detail.trim().slice(0, 220) : undefined;
-    checks.push({ id, label, category, status, ...(detail ? { detail } : {}) });
+  for (let i = 0; i < (Array.isArray(parsed.checks) ? parsed.checks.length : 0); i += 1) {
+    const parsedCheck = parseAuditCheckItem((parsed.checks as unknown[])[i], i);
+    if (!parsedCheck) return null;
+    if (verdict === "pass" && parsedCheck.status === "fail") return null;
+    if (checks.length < 10) checks.push(parsedCheck);
   }
 
-  const rawGaps = Array.isArray(parsed.gaps) ? parsed.gaps : [];
-  const gaps = rawGaps
-    .filter((g): g is string => typeof g === "string" && g.trim().length > 0)
-    .map((g) => g.trim().slice(0, 220))
-    .slice(0, 8);
-
-  if (verdict === "fail" && gaps.length === 0) {
-    for (const c of checks) {
-      if (c.status === "fail") gaps.push(c.detail ? `${c.label}: ${c.detail}` : c.label);
-    }
-    if (gaps.length === 0) gaps.push(summary);
-  }
-
-  return { verdict, summary, checks, gaps };
+  const gaps = parseAuditGaps(parsed.gaps, verdict, summary, checks);
+  return gaps ? { verdict, summary, checks, gaps } : null;
 }
 
 function classifyAuditError(err: unknown): VerificationDegradedReason {
@@ -1848,8 +2666,12 @@ export async function runVerificationPipeline(input: {
   beforeSnapshot?: WorkspaceSnapshot;
   beforeBaseline?: WorkspaceBaseline;
   hopStartBaseline?: WorkspaceBaseline;
+  hopBaselineStatus?: "ok" | "unavailable";
   beforeExternalFingerprints?: Readonly<Record<string, ExternalFileFingerprint>>;
   hopStartExternalFingerprints?: Readonly<Record<string, ExternalFileFingerprint>>;
+  authorizedExternalPaths?: readonly string[];
+  gitTrustMode?: GitTrustMode;
+  pythonBin?: string | null;
   startedAtMs?: number;
   hopStartedAtMs?: number;
   replyText: string;
@@ -1874,8 +2696,12 @@ export async function runVerificationPipeline(input: {
     beforeSnapshot: input.beforeSnapshot,
     beforeBaseline: input.beforeBaseline,
     hopStartBaseline: input.hopStartBaseline,
+    hopBaselineStatus: input.hopBaselineStatus,
     beforeExternalFingerprints: input.beforeExternalFingerprints,
     hopStartExternalFingerprints: input.hopStartExternalFingerprints,
+    authorizedExternalPaths: input.authorizedExternalPaths,
+    gitTrustMode: input.gitTrustMode,
+    pythonBin: input.pythonBin,
     startedAtMs: input.startedAtMs,
     hopStartedAtMs: input.hopStartedAtMs,
     replyText: input.replyText,

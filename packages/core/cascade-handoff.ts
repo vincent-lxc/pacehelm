@@ -20,6 +20,7 @@ import {
   diffWorkspaceBaselineDetailed,
   readBoundedGitDiffStat,
   readGroundedFileExcerpts,
+  type GitTrustMode,
   type WorkspaceBaseline,
 } from "./verification-engine.ts";
 
@@ -61,6 +62,7 @@ export interface BuildCascadeHandoffInput {
   acceptanceCriteria: readonly string[];
   maxExcerptFiles?: number;
   forbiddenIdPrefixes?: readonly string[];
+  gitTrustMode?: GitTrustMode;
 }
 
 const DEFAULT_MAX_HANDOFF_BYTES = 12_288;
@@ -174,7 +176,7 @@ export async function buildCascadeHandoffPacket(
   let deletedFiles: string[] = [];
   let hasRootGit = false;
   if (cwd) {
-    const diff = await diffWorkspaceBaselineDetailed(input.baseline, cwd);
+    const diff = await diffWorkspaceBaselineDetailed(input.baseline, cwd, { gitTrustMode: input.gitTrustMode });
     changedFiles = diff.changedFiles.slice(0, MAX_HANDOFF_CHANGED_FILES);
     deletedFiles = diff.deletedFiles.slice(0, MAX_HANDOFF_CHANGED_FILES);
     hasRootGit = diff.hasRootGit;
@@ -205,7 +207,9 @@ export async function buildCascadeHandoffPacket(
     .slice(0, 8);
 
   const diffStatRaw =
-    cwd && hasRootGit ? await readBoundedGitDiffStat(cwd, input.baseline?.gitHead, changedFiles) : undefined;
+    cwd && hasRootGit
+      ? await readBoundedGitDiffStat(cwd, input.baseline?.gitHead, changedFiles, { gitTrustMode: input.gitTrustMode })
+      : undefined;
   const diffStatSummary = diffStatRaw ? sanitizeExcerptText(diffStatRaw, 1_200, prefixes) : undefined;
 
   const prioritizedPaths = prioritizeFilesForFailures(changedFiles, failedChecks, residualGaps, maxExcerptFiles);
