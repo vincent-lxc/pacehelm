@@ -1,7 +1,15 @@
 import { z } from "zod";
 import { redactSensitiveText, stripEmails, type ExecutionKind } from "./contracts.ts";
 export { stripEmails } from "./contracts.ts";
-import type { ModelTier, RoutingStrategy, TaskDifficulty } from "./policy-schema.ts";
+import {
+  CAPABILITY_DOMAINS,
+  type CapabilityDomain,
+  type ModelTier,
+  type OrchestrationBoundary,
+  type RoutingStrategy,
+  type TaskDifficulty,
+} from "./policy-schema.ts";
+export { CAPABILITY_DOMAINS, type CapabilityDomain, type OrchestrationBoundary };
 import {
   assessQuotaPacing,
   evaluateQuotaWindow,
@@ -135,7 +143,13 @@ export type ExclusivityExclusionReason =
   | "same_exclusivity_group_as_source"
   | "source_instance_excluded"
   | "not_pinned_instance_in_group"
-  | "secondary_instance_in_exclusivity_group";
+  | "secondary_instance_in_exclusivity_group"
+  | "pinned_source_exclusivity_conflict";
+
+export interface AuthoritativeInstanceMetadata {
+  billingKind?: RouteBillingKind;
+  exclusivityGroup?: string;
+}
 
 /** Policy controls preventing sibling-instance rotation inside a shared exclusivity group. */
 export interface ExclusivityFilterContext {
@@ -144,7 +158,38 @@ export interface ExclusivityFilterContext {
   pinnedInstanceByGroup?: Readonly<Record<string, string>>;
   enforceSingleInstancePerGroup?: boolean;
   allowSameGroupSwitch?: boolean;
+  /** Strictly orthogonal to `allowSameGroupSwitch`; never relaxes exclusivity group anchors. */
+  allowCrossFamily?: boolean;
+  orchestrationBoundary?: OrchestrationBoundary;
+  routingReason?: string;
+  authoritativeMetadataByInstanceId?: Readonly<Record<string, AuthoritativeInstanceMetadata>>;
 }
+
+export interface VerifyFinalRouteSelectionInput {
+  selectedInstanceId: string;
+  selectedExclusivityGroup?: string;
+  authoritativeProducerInstanceId?: string;
+  producerExclusivityGroup?: string;
+  pinnedInstanceByGroup?: Readonly<Record<string, string>>;
+  authoritativeMetadataByInstanceId?: Readonly<Record<string, AuthoritativeInstanceMetadata>>;
+  orchestrationBoundary?: OrchestrationBoundary;
+  routingReason?: string;
+  allowSameGroupRotation?: boolean;
+  allowCrossFamily?: boolean;
+}
+
+export type VerifyFinalRouteSelectionResult =
+  | { ok: true; effectiveGroup?: string }
+  | {
+      ok: false;
+      reason:
+        | "pinned_source_exclusivity_conflict"
+        | "same_exclusivity_group_as_source"
+        | "not_pinned_instance_in_group";
+      exclusivityGroup: string;
+      expectedInstanceId?: string;
+      selectedInstanceId: string;
+    };
 
 export interface ExclusivityExclusion {
   routeKey: string;
@@ -232,10 +277,12 @@ export interface RouteScoringResult {
 
 /**
  * Pure logical-model attributes for Stage 1 model ranking.
- * Intentionally excludes all channel, instance, exclusivity, concurrency, billing, and quota fields.
+ * Intentionally excludes all channel, instance, routeKey, exclusivity, concurrency, billing, reset, and quota fields.
  */
 export interface LogicalModelCandidate {
   canonicalModelId: string;
+  modelFamily?: string;
+  capabilityAffinities?: Partial<Record<CapabilityDomain, number>>;
   tier?: ModelTier;
   contextWindow?: number;
   supportsVision?: boolean;
@@ -261,6 +308,14 @@ export interface LogicalModelRankingInput {
   strategy?: RoutingStrategy;
   difficulty?: TaskDifficulty;
   executionKind?: ExecutionKind;
+  taskDomain?: CapabilityDomain;
+  /** Overrides default affinity weight (0.15 for balanced/quality, 0.05 for speed). */
+  affinityWeight?: number;
+  /** Adds a capped cross-family bonus (up to +0.08) for candidates from a distinct model family. */
+  preferDistinctFamilyFrom?: string;
+  distinctFamilyBonus?: number;
+  /** Strictly excludes candidates from this family (or missing modelFamily metadata). */
+  excludeFamily?: string;
   contextTokens?: number;
   maxContextUtilization?: number;
   /** Optional positive integer limit on returned ranked logical models. */
@@ -275,6 +330,8 @@ export interface LogicalModelScoreBreakdown {
     tierFit: number;
     speedFit: number;
     costFit: number;
+    affinityFit?: number;
+    distinctFamilyBonus?: number;
   };
 }
 
@@ -286,7 +343,10 @@ export interface RankedLogicalModel {
   reason: string;
 }
 
-export type LogicalModelExclusionReason = "unavailable" | "context_window_exceeded";
+export type LogicalModelExclusionReason =
+  | "unavailable"
+  | "context_window_exceeded"
+  | "excluded_family";
 
 export interface LogicalModelExclusion {
   canonicalModelId: string;
@@ -559,21 +619,125 @@ export function fuseRouteStats(
   };
 }
 
+const MAX_DISTINCT_FAMILY_BONUS = 0.08;
+const MAX_AFFINITY_WEIGHT = 0.5;
+const NEUTRAL_CAPABILITY_AFFINITY = 0.5;
+
+function normalizeModelFamily(raw: string | undefined): string | undefined {
+  const norm = raw?.trim().toLowerCase();
+  return norm || undefined;
+}
+
+/**
+ * Resolves whether same-exclusivity-group switching is permitted.
+ * `allowCrossFamily` is strictly orthogonal and never enables same-group rotation.
+ * `cascade_hop` and `critique_pass` boundaries unconditionally disable `signed_out` exemptions.
+ */
+export function resolveAllowSameGroupSwitch(input: {
+  allowSameGroupRotation?: boolean;
+  allowCrossFamily?: boolean;
+  routingReason?: string;
+  orchestrationBoundary?: OrchestrationBoundary;
+}): boolean {
+  if (
+    input.orchestrationBoundary === "cascade_hop" ||
+    input.orchestrationBoundary === "critique_pass"
+  ) {
+    return false;
+  }
+  return input.allowSameGroupRotation === true || input.routingReason === "signed_out";
+}
+
+function isCascadeOrCritiqueBoundary(boundary: OrchestrationBoundary | undefined): boolean {
+  return boundary === "cascade_hop" || boundary === "critique_pass";
+}
+
+function resolveAuthoritativeEntry(
+  instanceId: string,
+  context?: ExclusivityFilterContext,
+): AuthoritativeInstanceMetadata | undefined {
+  const map = context?.authoritativeMetadataByInstanceId;
+  if (!map || !instanceId) return undefined;
+  return Object.hasOwn(map, instanceId) ? map[instanceId] : undefined;
+}
+
+function resolvePinnedInstanceForGroup(
+  pinnedMap: Readonly<Record<string, string>> | undefined,
+  group: string,
+): string | undefined {
+  if (!pinnedMap || !group || !Object.hasOwn(pinnedMap, group)) return undefined;
+  const raw = pinnedMap[group];
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  return trimmed || undefined;
+}
+
+function readCapabilityAffinity(
+  affinities: Partial<Record<CapabilityDomain, number>> | undefined,
+  domain: CapabilityDomain,
+): number | undefined {
+  if (!affinities || !Object.hasOwn(affinities, domain)) return undefined;
+  const val = affinities[domain];
+  return typeof val === "number" && Number.isFinite(val) ? val : undefined;
+}
+
+function resolveEffectiveExclusivityGroup(
+  candidate: { instanceId: string; exclusivityGroup?: string },
+  context?: ExclusivityFilterContext,
+): string {
+  const authMap = context?.authoritativeMetadataByInstanceId;
+  if (authMap) {
+    const auth = resolveAuthoritativeEntry(candidate.instanceId, context);
+    if (auth) {
+      return auth.exclusivityGroup?.trim() ?? "";
+    }
+    return candidate.exclusivityGroup?.trim() ?? "";
+  }
+  return candidate.exclusivityGroup?.trim() ?? "";
+}
+
+function resolveEffectiveBillingKind(
+  candidate: RouteCandidate,
+  context?: ExclusivityFilterContext,
+): RouteBillingKind {
+  const auth = resolveAuthoritativeEntry(candidate.instanceId, context);
+  if (auth?.billingKind) return auth.billingKind;
+  return candidate.billingKind;
+}
+
 function resolveSourceGroup(
   candidates: readonly { instanceId: string; exclusivityGroup?: string }[],
   context?: ExclusivityFilterContext,
 ): string {
+  const sourceInstanceId = context?.source?.instanceId?.trim() ?? "";
+  if (sourceInstanceId && context?.authoritativeMetadataByInstanceId) {
+    const auth = resolveAuthoritativeEntry(sourceInstanceId, context);
+    if (auth) {
+      return auth.exclusivityGroup?.trim() ?? "";
+    }
+  }
   const explicitGroup = context?.source?.exclusivityGroup?.trim();
   if (explicitGroup) return explicitGroup;
-  const sourceInstanceId = context?.source?.instanceId?.trim();
   if (!sourceInstanceId) return "";
   for (const candidate of candidates) {
-    const candidateGroup = candidate.exclusivityGroup?.trim();
+    const candidateGroup = resolveEffectiveExclusivityGroup(candidate, context);
     if (candidate.instanceId === sourceInstanceId && candidateGroup) {
       return candidateGroup;
     }
   }
   return "";
+}
+
+function detectPinnedSourceConflictGroup(
+  sourceGroup: string,
+  context: ExclusivityFilterContext | undefined,
+): string | null {
+  if (!sourceGroup) return null;
+  const sourceInstanceId = context?.source?.instanceId?.trim() ?? "";
+  const pinned = resolvePinnedInstanceForGroup(context?.pinnedInstanceByGroup, sourceGroup) ?? "";
+  if (sourceInstanceId && pinned && pinned !== sourceInstanceId) {
+    return sourceGroup;
+  }
+  return null;
 }
 
 function resolveAnchorForGroup(
@@ -582,7 +746,7 @@ function resolveAnchorForGroup(
   context: ExclusivityFilterContext | undefined,
   sourceGroup: string,
 ): string | undefined {
-  const pinned = context?.pinnedInstanceByGroup?.[group]?.trim();
+  const pinned = resolvePinnedInstanceForGroup(context?.pinnedInstanceByGroup, group);
   if (pinned) return pinned;
   const sourceInstanceId = context?.source?.instanceId?.trim();
   if (sourceGroup === group && sourceInstanceId) return sourceInstanceId;
@@ -594,12 +758,17 @@ function buildInitialGroupAnchors(
   candidates: readonly { instanceId: string; exclusivityGroup?: string }[],
   context: ExclusivityFilterContext | undefined,
   sourceGroup: string,
+  conflictGroup: string | null,
 ): Record<string, string> {
-  const relaxSourceGroup = context?.allowSameGroupSwitch === true && Boolean(sourceGroup);
-  const anchors: Record<string, string> = {};
+  // allowCrossFamily MUST never relax source exclusivity group anchoring.
+  const relaxSourceGroup =
+    !isCascadeOrCritiqueBoundary(context?.orchestrationBoundary) &&
+    context?.allowSameGroupSwitch === true &&
+    Boolean(sourceGroup);
+  const anchors: Record<string, string> = Object.create(null) as Record<string, string>;
   for (const candidate of candidates) {
-    const group = candidate.exclusivityGroup?.trim() ?? "";
-    if (!group || anchors[group]) continue;
+    const group = resolveEffectiveExclusivityGroup(candidate, context);
+    if (!group || Object.hasOwn(anchors, group) || group === conflictGroup) continue;
     if (relaxSourceGroup && group === sourceGroup) continue;
     const anchor = resolveAnchorForGroup(group, candidate.instanceId, context, sourceGroup);
     if (anchor) {
@@ -615,17 +784,21 @@ function evaluateSingleGroupRule(
   context: ExclusivityFilterContext | undefined,
   sourceGroup: string,
   anchors: Readonly<Record<string, string>>,
+  conflictGroup: string | null,
 ): ExclusivityExclusionReason | null {
+  if (conflictGroup && candidateGroup === conflictGroup) {
+    return "pinned_source_exclusivity_conflict";
+  }
   const sourceInstanceId = context?.source?.instanceId?.trim() ?? "";
   if (sourceGroup && sourceGroup === candidateGroup && sourceInstanceId && candidateInstanceId !== sourceInstanceId) {
     return "same_exclusivity_group_as_source";
   }
-  const pinned = context?.pinnedInstanceByGroup?.[candidateGroup]?.trim();
+  const pinned = resolvePinnedInstanceForGroup(context?.pinnedInstanceByGroup, candidateGroup);
   if (pinned) {
     return candidateInstanceId !== pinned ? "not_pinned_instance_in_group" : null;
   }
   if (context?.enforceSingleInstancePerGroup !== false) {
-    const anchor = anchors[candidateGroup];
+    const anchor = Object.hasOwn(anchors, candidateGroup) ? anchors[candidateGroup] : undefined;
     if (anchor && candidateInstanceId !== anchor) {
       return "secondary_instance_in_exclusivity_group";
     }
@@ -640,14 +813,18 @@ function filterExclusivityWithAnchors<
   context: ExclusivityFilterContext | undefined,
   sourceGroup: string,
   anchors: Readonly<Record<string, string>>,
+  conflictGroup: string | null,
 ): ExclusivityFilterResult<T> {
   const eligible: T[] = [];
   const excluded: ExclusivityExclusion[] = [];
   const sourceInstanceId = context?.source?.instanceId?.trim() ?? "";
-  const relaxSourceGroup = context?.allowSameGroupSwitch === true && Boolean(sourceGroup);
+  const relaxSourceGroup =
+    !isCascadeOrCritiqueBoundary(context?.orchestrationBoundary) &&
+    context?.allowSameGroupSwitch === true &&
+    Boolean(sourceGroup);
 
   for (const candidate of candidates) {
-    const candidateGroup = candidate.exclusivityGroup?.trim() ?? "";
+    const candidateGroup = resolveEffectiveExclusivityGroup(candidate, context);
     if (context?.excludeSourceInstance && sourceInstanceId && candidate.instanceId === sourceInstanceId) {
       excluded.push({
         routeKey: candidate.routeKey,
@@ -657,11 +834,27 @@ function filterExclusivityWithAnchors<
       });
       continue;
     }
+    if (conflictGroup && candidateGroup === conflictGroup) {
+      excluded.push({
+        routeKey: candidate.routeKey,
+        instanceId: candidate.instanceId,
+        exclusivityGroup: candidateGroup,
+        reason: "pinned_source_exclusivity_conflict",
+      });
+      continue;
+    }
     if (!candidateGroup || (relaxSourceGroup && candidateGroup === sourceGroup)) {
       eligible.push(candidate);
       continue;
     }
-    const reason = evaluateSingleGroupRule(candidate.instanceId, candidateGroup, context, sourceGroup, anchors);
+    const reason = evaluateSingleGroupRule(
+      candidate.instanceId,
+      candidateGroup,
+      context,
+      sourceGroup,
+      anchors,
+      conflictGroup,
+    );
     if (reason) {
       excluded.push({
         routeKey: candidate.routeKey,
@@ -685,8 +878,82 @@ export function filterByExclusivityGroup<
   T extends { routeKey: string; instanceId: string; exclusivityGroup?: string },
 >(candidates: readonly T[], context?: ExclusivityFilterContext): ExclusivityFilterResult<T> {
   const sourceGroup = resolveSourceGroup(candidates, context);
-  const anchors = buildInitialGroupAnchors(candidates, context, sourceGroup);
-  return filterExclusivityWithAnchors(candidates, context, sourceGroup, anchors);
+  const conflictGroup = detectPinnedSourceConflictGroup(sourceGroup, context);
+  const anchors = buildInitialGroupAnchors(candidates, context, sourceGroup, conflictGroup);
+  return filterExclusivityWithAnchors(candidates, context, sourceGroup, anchors, conflictGroup);
+}
+
+/**
+ * Post-host fail-closed verification of a final route selection against authoritative
+ * producer and pinned exclusivity anchors.
+ */
+export function verifyFinalRouteSelection(
+  input: VerifyFinalRouteSelectionInput,
+): VerifyFinalRouteSelectionResult {
+  const selectedId = input.selectedInstanceId.trim();
+  const producerId = input.authoritativeProducerInstanceId?.trim() ?? "";
+  const ctx: ExclusivityFilterContext = {
+    source: producerId
+      ? { instanceId: producerId, ...(input.producerExclusivityGroup ? { exclusivityGroup: input.producerExclusivityGroup } : {}) }
+      : undefined,
+    pinnedInstanceByGroup: input.pinnedInstanceByGroup,
+    authoritativeMetadataByInstanceId: input.authoritativeMetadataByInstanceId,
+    orchestrationBoundary: input.orchestrationBoundary,
+    allowSameGroupSwitch: resolveAllowSameGroupSwitch({
+      allowSameGroupRotation: input.allowSameGroupRotation,
+      allowCrossFamily: input.allowCrossFamily,
+      routingReason: input.routingReason,
+      orchestrationBoundary: input.orchestrationBoundary,
+    }),
+  };
+  const selectedGroup = resolveEffectiveExclusivityGroup(
+    { instanceId: selectedId, exclusivityGroup: input.selectedExclusivityGroup },
+    ctx,
+  );
+  const sourceGroup = resolveSourceGroup(
+    [{ instanceId: selectedId, exclusivityGroup: selectedGroup }],
+    ctx,
+  );
+  const conflictGroup = detectPinnedSourceConflictGroup(sourceGroup, ctx);
+  if (conflictGroup && (selectedGroup === conflictGroup || sourceGroup === conflictGroup)) {
+    return {
+      ok: false,
+      reason: "pinned_source_exclusivity_conflict",
+      exclusivityGroup: conflictGroup,
+      expectedInstanceId: producerId || undefined,
+      selectedInstanceId: selectedId,
+    };
+  }
+  if (!selectedGroup) {
+    return { ok: true };
+  }
+  const relaxSourceGroup =
+    !isCascadeOrCritiqueBoundary(input.orchestrationBoundary) &&
+    ctx.allowSameGroupSwitch === true &&
+    Boolean(sourceGroup);
+  if (relaxSourceGroup && selectedGroup === sourceGroup) {
+    return { ok: true, effectiveGroup: selectedGroup };
+  }
+  if (sourceGroup && selectedGroup === sourceGroup && producerId && selectedId !== producerId) {
+    return {
+      ok: false,
+      reason: "same_exclusivity_group_as_source",
+      exclusivityGroup: selectedGroup,
+      expectedInstanceId: producerId,
+      selectedInstanceId: selectedId,
+    };
+  }
+  const pinned = resolvePinnedInstanceForGroup(input.pinnedInstanceByGroup, selectedGroup);
+  if (pinned && selectedId !== pinned) {
+    return {
+      ok: false,
+      reason: "not_pinned_instance_in_group",
+      exclusivityGroup: selectedGroup,
+      expectedInstanceId: pinned,
+      selectedInstanceId: selectedId,
+    };
+  }
+  return { ok: true, effectiveGroup: selectedGroup };
 }
 
 function evaluateCandidateQuota(
@@ -971,9 +1238,18 @@ export function scoreRouteCandidates(input: RouteScoringInput): RouteScoringResu
 
   // Anchor exclusivity groups across the full pool before pre-filtering so an exhausted,
   // unavailable, or over-context primary instance never triggers silent sibling rotation.
-  const fullMeta = input.candidates.map((entry) => entry.candidate);
+  const fullMeta = input.candidates.map((entry) => {
+    const effGroup = resolveEffectiveExclusivityGroup(entry.candidate, input.exclusivity);
+    const effBilling = resolveEffectiveBillingKind(entry.candidate, input.exclusivity);
+    return {
+      ...entry.candidate,
+      billingKind: effBilling,
+      ...(effGroup ? { exclusivityGroup: effGroup } : { exclusivityGroup: undefined }),
+    };
+  });
   const sourceGroup = resolveSourceGroup(fullMeta, input.exclusivity);
-  const groupAnchors = buildInitialGroupAnchors(fullMeta, input.exclusivity, sourceGroup);
+  const conflictGroup = detectPinnedSourceConflictGroup(sourceGroup, input.exclusivity);
+  const groupAnchors = buildInitialGroupAnchors(fullMeta, input.exclusivity, sourceGroup, conflictGroup);
 
   const excluded: RouteExclusion[] = [];
   const surviving: Array<{
@@ -981,13 +1257,16 @@ export function scoreRouteCandidates(input: RouteScoringInput): RouteScoringResu
     instanceId: string;
     exclusivityGroup?: string;
     entry: RouteScoringCandidateInput;
+    effectiveCandidate: RouteCandidate;
     quotaAssessment: QuotaPacingAssessment;
   }> = [];
 
-  for (const entry of input.candidates) {
-    const quotaAssessment = evaluateCandidateQuota(entry.candidate, nowMs, isCritical);
+  for (let i = 0; i < input.candidates.length; i += 1) {
+    const entry = input.candidates[i]!;
+    const effectiveCandidate = fullMeta[i]!;
+    const quotaAssessment = evaluateCandidateQuota(effectiveCandidate, nowMs, isCritical);
     const hardExclusion = checkHardEligibility(
-      entry.candidate,
+      effectiveCandidate,
       quotaAssessment,
       input.contextTokens,
       maxContextUtilization,
@@ -997,16 +1276,23 @@ export function scoreRouteCandidates(input: RouteScoringInput): RouteScoringResu
       excluded.push(hardExclusion);
     } else {
       surviving.push({
-        routeKey: entry.candidate.routeKey,
-        instanceId: entry.candidate.instanceId,
-        exclusivityGroup: entry.candidate.exclusivityGroup,
+        routeKey: effectiveCandidate.routeKey,
+        instanceId: effectiveCandidate.instanceId,
+        exclusivityGroup: effectiveCandidate.exclusivityGroup,
         entry,
+        effectiveCandidate,
         quotaAssessment,
       });
     }
   }
 
-  const groupFiltered = filterExclusivityWithAnchors(surviving, input.exclusivity, sourceGroup, groupAnchors);
+  const groupFiltered = filterExclusivityWithAnchors(
+    surviving,
+    input.exclusivity,
+    sourceGroup,
+    groupAnchors,
+    conflictGroup,
+  );
   for (const excl of groupFiltered.excluded) {
     excluded.push({
       routeKey: excl.routeKey,
@@ -1018,10 +1304,10 @@ export function scoreRouteCandidates(input: RouteScoringInput): RouteScoringResu
 
   const finalEligible = applyReserveProtection(groupFiltered.eligible, excluded);
 
-  const scored: ScoredRouteCandidate[] = finalEligible.map(({ entry, quotaAssessment }) => {
+  const scored: ScoredRouteCandidate[] = finalEligible.map(({ entry, effectiveCandidate, quotaAssessment }) => {
     const stats = entry.fusedStats ?? fuseRouteStats(entry.prior, entry.observed, input.fuseOptions);
     const score = computeScoreBreakdown({
-      candidate: entry.candidate,
+      candidate: effectiveCandidate,
       quotaFit: quotaAssessment.fit,
       stats,
       strategy,
@@ -1029,7 +1315,7 @@ export function scoreRouteCandidates(input: RouteScoringInput): RouteScoringResu
       executionKind: input.executionKind,
     });
     return {
-      candidate: entry.candidate,
+      candidate: effectiveCandidate,
       stats,
       score,
       rank: 0,
@@ -1226,6 +1512,24 @@ function pickMinNonNeg(values: readonly (number | undefined)[]): number | undefi
   return best;
 }
 
+function mergeOptionalCapabilityAffinities(
+  entries: readonly LogicalModelRankingCandidateInput[],
+): Partial<Record<CapabilityDomain, number>> | undefined {
+  const merged: Partial<Record<CapabilityDomain, number>> = {};
+  let foundAny = false;
+  for (const domain of CAPABILITY_DOMAINS) {
+    for (const entry of entries) {
+      const val = readCapabilityAffinity(entry.model.capabilityAffinities, domain);
+      if (val !== undefined) {
+        merged[domain] = round4(clamp01(val));
+        foundAny = true;
+        break;
+      }
+    }
+  }
+  return foundAny ? merged : undefined;
+}
+
 function mergeLogicalModelGroup(
   canonicalModelId: string,
   entries: readonly LogicalModelRankingCandidateInput[],
@@ -1234,6 +1538,11 @@ function mergeLogicalModelGroup(
   const available = availableEntries.length > 0;
   const activePool = available ? availableEntries : entries;
 
+  const modelFamily =
+    activePool.map((e) => normalizeModelFamily(e.model.modelFamily)).find((f): f is string => Boolean(f)) ??
+    entries.map((e) => normalizeModelFamily(e.model.modelFamily)).find((f): f is string => Boolean(f));
+  const capabilityAffinities =
+    mergeOptionalCapabilityAffinities(activePool) ?? mergeOptionalCapabilityAffinities(entries);
   const tier = activePool.find((e) => e.model.tier !== undefined)?.model.tier ?? entries.find((e) => e.model.tier !== undefined)?.model.tier;
   const contextWindow = pickMaxPositive(activePool.map((e) => e.model.contextWindow));
   const supportsVision = mergeOptionalBoolean(activePool.map((e) => e.model.supportsVision));
@@ -1245,6 +1554,8 @@ function mergeLogicalModelGroup(
 
   const model: LogicalModelCandidate = {
     canonicalModelId,
+    ...(modelFamily !== undefined ? { modelFamily } : {}),
+    ...(capabilityAffinities !== undefined ? { capabilityAffinities } : {}),
     ...(tier !== undefined ? { tier } : {}),
     ...(contextWindow !== undefined ? { contextWindow } : {}),
     ...(supportsVision !== undefined ? { supportsVision } : {}),
@@ -1318,11 +1629,29 @@ function isLogicalContextExceeded(
   );
 }
 
+function resolveEffectiveAffinityWeight(
+  surviving: readonly LogicalModelRankingCandidateInput[],
+  strategy: RoutingStrategy,
+  taskDomain: CapabilityDomain | undefined,
+  rawAffinityWeight: number | undefined,
+): number {
+  if (!taskDomain) return 0;
+  const hasAnyPrior = surviving.some(
+    (entry) => readCapabilityAffinity(entry.model.capabilityAffinities, taskDomain) !== undefined,
+  );
+  if (!hasAnyPrior) return 0;
+  const defaultWeight = strategy === "speed" ? 0.05 : 0.15;
+  if (typeof rawAffinityWeight === "number" && Number.isFinite(rawAffinityWeight) && rawAffinityWeight >= 0) {
+    return Math.min(MAX_AFFINITY_WEIGHT, rawAffinityWeight);
+  }
+  return defaultWeight;
+}
+
 /**
  * Stage 1 pure logical-model ranker for two-stage orthogonal routing.
  * Deduplicates by `canonicalModelId`, strips channel-only telemetry (`infraFailureRate`, `cacheHitRatio`),
- * applies availability and context-window filtering, and returns Top-N logical models without
- * inspecting any channel, quota, billing, concurrency, or reset metadata.
+ * applies availability, context-window, and optional distinct-family filtering, and optionally
+ * blends neutral-default capability affinities without inspecting any channel/quota/billing/exclusivity fields.
  */
 export function rankLogicalModels(input: LogicalModelRankingInput): LogicalModelRankingResult {
   const strategy: RoutingStrategy = input.strategy ?? "balanced";
@@ -1333,10 +1662,16 @@ export function rankLogicalModels(input: LogicalModelRankingInput): LogicalModel
     input.maxContextUtilization > 0
       ? Math.min(1, input.maxContextUtilization)
       : 0.85;
+  const excludedFamily = normalizeModelFamily(input.excludeFamily);
+  const preferDistinctFrom = normalizeModelFamily(input.preferDistinctFamilyFrom);
+  const configuredBonus =
+    typeof input.distinctFamilyBonus === "number" && Number.isFinite(input.distinctFamilyBonus) && input.distinctFamilyBonus >= 0
+      ? Math.min(MAX_DISTINCT_FAMILY_BONUS, input.distinctFamilyBonus)
+      : MAX_DISTINCT_FAMILY_BONUS;
 
   const deduped = deduplicateLogicalModels(input.models);
   const excluded: LogicalModelExclusion[] = [];
-  const scored: RankedLogicalModel[] = [];
+  const surviving: LogicalModelRankingCandidateInput[] = [];
 
   for (const entry of deduped) {
     const { model } = entry;
@@ -1348,7 +1683,26 @@ export function rankLogicalModels(input: LogicalModelRankingInput): LogicalModel
       excluded.push({ canonicalModelId: model.canonicalModelId, reason: "context_window_exceeded" });
       continue;
     }
+    if (excludedFamily) {
+      const candidateFamily = normalizeModelFamily(model.modelFamily);
+      if (!candidateFamily || candidateFamily === excludedFamily) {
+        excluded.push({ canonicalModelId: model.canonicalModelId, reason: "excluded_family" });
+        continue;
+      }
+    }
+    surviving.push(entry);
+  }
 
+  const effectiveAffinityWeight = resolveEffectiveAffinityWeight(
+    surviving,
+    strategy,
+    input.taskDomain,
+    input.affinityWeight,
+  );
+  const scored: RankedLogicalModel[] = [];
+
+  for (const entry of surviving) {
+    const { model } = entry;
     const rawStats =
       entry.fusedStats !== undefined
         ? stripChannelMetricsFromFusedStats(entry.fusedStats)
@@ -1368,13 +1722,33 @@ export function rankLogicalModels(input: LogicalModelRankingInput): LogicalModel
       difficulty,
       executionKind: input.executionKind,
     });
+    let modelLayerScore = modelRaw.modelLayerScore;
+    let affinityFit: number | undefined;
+    if (effectiveAffinityWeight > 0 && input.taskDomain) {
+      const rawAff = readCapabilityAffinity(model.capabilityAffinities, input.taskDomain);
+      affinityFit = rawAff !== undefined ? clamp01(rawAff) : NEUTRAL_CAPABILITY_AFFINITY;
+      modelLayerScore =
+        (1 - effectiveAffinityWeight) * modelLayerScore + effectiveAffinityWeight * affinityFit;
+    }
+    let distinctFamilyBonusApplied: number | undefined;
+    if (preferDistinctFrom && configuredBonus > 0) {
+      const candidateFamily = normalizeModelFamily(model.modelFamily);
+      if (candidateFamily && candidateFamily !== preferDistinctFrom) {
+        distinctFamilyBonusApplied = configuredBonus;
+        modelLayerScore = clamp01(modelLayerScore + configuredBonus);
+      }
+    }
     const score: LogicalModelScoreBreakdown = {
-      modelLayerScore: round4(modelRaw.modelLayerScore),
+      modelLayerScore: round4(modelLayerScore),
       components: {
         qualityFit: round4(modelRaw.qualityFit),
         tierFit: round4(modelRaw.tierFit),
         speedFit: round4(modelRaw.speedFit),
         costFit: round4(modelRaw.costFit),
+        ...(affinityFit !== undefined ? { affinityFit: round4(affinityFit) } : {}),
+        ...(distinctFamilyBonusApplied !== undefined
+          ? { distinctFamilyBonus: round4(distinctFamilyBonusApplied) }
+          : {}),
       },
     };
 

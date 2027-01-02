@@ -24,7 +24,9 @@ import { promisify } from "node:util";
 import vm from "node:vm";
 import {
   redactSensitiveText,
+  type EvidenceState,
   type ExecutionKind,
+  type GitTrustMode,
   type VerificationCheckItem,
   type VerificationDegradedReason,
   type VerificationReport,
@@ -32,13 +34,11 @@ import {
 } from "../shared/contracts.ts";
 import { buildVerificationAuditPrompt, type WorkspaceProjectState } from "./readonly-policy.ts";
 
-export type { WorkspaceProjectState };
+export type { EvidenceState, GitTrustMode, WorkspaceProjectState };
 
 const execFileAsync = promisify(execFile);
 
 export type WorkspaceSnapshot = Map<string, { size: number; mtimeMs: number }>;
-export type GitTrustMode = "trusted_repo" | "untrusted_snapshot_only";
-export type EvidenceState = "complete" | "incomplete" | "unavailable";
 
 export interface ControlledWorkspaceFileResult {
   ok: boolean;
@@ -2655,6 +2655,47 @@ function classifyAuditError(err: unknown): VerificationDegradedReason {
   return "auditor_error";
 }
 
+function canonicalizeDigestValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => canonicalizeDigestValue(item));
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>).sort((a, b) => {
+    if (a < b) return -1;
+    return a > b ? 1 : 0;
+  })) {
+    sorted[key] = canonicalizeDigestValue((value as Record<string, unknown>)[key]);
+  }
+  return sorted;
+}
+
+/** Computes a deterministic SHA-256 digest binding verification evidence to a Critique verdict. */
+export function computeVerificationEvidenceDigest(input: {
+  tier: VerificationTier;
+  round: number;
+  verdict: VerificationReport["verdict"];
+  evidenceState: EvidenceState;
+  unverifiedScope?: readonly string[];
+  changedFiles: readonly string[];
+  deletedFiles: readonly string[];
+  checks: readonly VerificationCheckItem[];
+  summary: string;
+  gaps: readonly string[];
+}): string {
+  const payload = canonicalizeDigestValue({
+    tier: input.tier,
+    round: input.round,
+    verdict: input.verdict,
+    evidenceState: input.evidenceState,
+    unverifiedScope: input.unverifiedScope ?? [],
+    changedFiles: input.changedFiles,
+    deletedFiles: input.deletedFiles,
+    checks: input.checks,
+    summary: input.summary,
+    gaps: input.gaps,
+  });
+  return createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
+}
+
 /** Executes tiered verification: L1 deterministic checks always, plus L2 read-only audit on full_signoff. */
 export async function runVerificationPipeline(input: {
   botId: string;
@@ -2713,17 +2754,36 @@ export async function runVerificationPipeline(input: {
     scanOptions: input.scanOptions,
   });
 
+  const evidenceFields = {
+    evidenceState: l1.evidenceState,
+    ...(l1.unverifiedScope && l1.unverifiedScope.length > 0 ? { unverifiedScope: l1.unverifiedScope } : {}),
+  };
+
   if (!l1.passed) {
     const gaps = l1.checks
       .filter((c) => c.status === "fail")
       .map((c) => (c.detail ? `${c.label}: ${c.detail}` : c.label));
+    const summary = gaps[0] ?? "Deterministic verification failed.";
     return {
       tier: input.tier,
       verdict: "fail",
+      ...evidenceFields,
+      evidenceDigest: computeVerificationEvidenceDigest({
+        tier: input.tier,
+        round: input.round,
+        verdict: "fail",
+        evidenceState: l1.evidenceState,
+        unverifiedScope: l1.unverifiedScope,
+        changedFiles: l1.changedFiles,
+        deletedFiles: l1.deletedFiles,
+        checks: l1.checks,
+        summary,
+        gaps,
+      }),
       round: input.round,
       maxAutoFixRounds: input.maxAutoFixRounds,
       auditorProvider: "deterministic",
-      summary: gaps[0] ?? "Deterministic verification failed.",
+      summary,
       checks: l1.checks,
       gaps,
       evaluatedAt,
@@ -2731,13 +2791,27 @@ export async function runVerificationPipeline(input: {
   }
 
   if (input.tier !== "full_signoff") {
+    const summary = "Deterministic checkpoint checks passed.";
     return {
       tier: input.tier,
       verdict: "pass",
+      ...evidenceFields,
+      evidenceDigest: computeVerificationEvidenceDigest({
+        tier: input.tier,
+        round: input.round,
+        verdict: "pass",
+        evidenceState: l1.evidenceState,
+        unverifiedScope: l1.unverifiedScope,
+        changedFiles: l1.changedFiles,
+        deletedFiles: l1.deletedFiles,
+        checks: l1.checks,
+        summary,
+        gaps: [],
+      }),
       round: input.round,
       maxAutoFixRounds: input.maxAutoFixRounds,
       auditorProvider: "deterministic",
-      summary: "Deterministic checkpoint checks passed.",
+      summary,
       checks: l1.checks,
       gaps: [],
       evaluatedAt,
@@ -2786,6 +2860,19 @@ export async function runVerificationPipeline(input: {
             return {
               tier: input.tier,
               verdict: parsed.verdict,
+              ...evidenceFields,
+              evidenceDigest: computeVerificationEvidenceDigest({
+                tier: input.tier,
+                round: input.round,
+                verdict: parsed.verdict,
+                evidenceState: l1.evidenceState,
+                unverifiedScope: l1.unverifiedScope,
+                changedFiles: l1.changedFiles,
+                deletedFiles: l1.deletedFiles,
+                checks: mergedChecks,
+                summary: parsed.summary,
+                gaps: parsed.gaps,
+              }),
               round: input.round,
               maxAutoFixRounds: input.maxAutoFixRounds,
               auditorProvider: auditResult.provider,
@@ -2807,24 +2894,39 @@ export async function runVerificationPipeline(input: {
     }
   }
 
+  const degradedSummary = `Deterministic L1 checks passed; independent L2 audit degraded (${degradedReason}).`;
+  const degradedChecks: VerificationCheckItem[] = [
+    ...l1.checks,
+    {
+      id: "independent_audit",
+      label: "Independent requirement audit",
+      category: "requirement",
+      status: "warn",
+      detail: `Audit degraded (${degradedReason}) — manual review required`,
+    },
+  ];
   return {
     tier: input.tier,
     verdict: "degraded",
     degradedReason,
+    ...evidenceFields,
+    evidenceDigest: computeVerificationEvidenceDigest({
+      tier: input.tier,
+      round: input.round,
+      verdict: "degraded",
+      evidenceState: l1.evidenceState,
+      unverifiedScope: l1.unverifiedScope,
+      changedFiles: l1.changedFiles,
+      deletedFiles: l1.deletedFiles,
+      checks: degradedChecks,
+      summary: degradedSummary,
+      gaps: [],
+    }),
     round: input.round,
     maxAutoFixRounds: input.maxAutoFixRounds,
     auditorProvider: "deterministic_fallback",
-    summary: `Deterministic L1 checks passed; independent L2 audit degraded (${degradedReason}).`,
-    checks: [
-      ...l1.checks,
-      {
-        id: "independent_audit",
-        label: "Independent requirement audit",
-        category: "requirement",
-        status: "warn",
-        detail: `Audit degraded (${degradedReason}) — manual review required`,
-      },
-    ],
+    summary: degradedSummary,
+    checks: degradedChecks,
     gaps: [],
     evaluatedAt,
   };

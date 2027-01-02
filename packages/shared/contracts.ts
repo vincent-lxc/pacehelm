@@ -4,8 +4,11 @@ import type { InstanceLocalUsageSnapshot } from "./local-usage.ts";
 import type { ManagedRoutingStateView } from "./managed-routing.ts";
 import type {
   AutoRouteDecision,
+  CapabilityDomain,
   ExecutionKind,
   ModelTier,
+  OrchestrationBoundary,
+  OrchestrationMode,
   RoutingStrategy,
   TaskDifficulty,
   TaskDifficultyProbs,
@@ -15,9 +18,17 @@ import type {
 
 export {
   AutoRouteDecisionSchema,
+  CAPABILITY_DOMAINS,
   CASCADE_SOURCE_TIERS,
   CascadePolicySchema,
+  CritiquePolicySchema,
+  CrossFamilyAffinityPolicySchema,
   DEFAULT_CASCADE_POLICY,
+  DEFAULT_CRITIQUE_POLICY,
+  DEFAULT_CROSS_FAMILY_AFFINITY_POLICY,
+  DEFAULT_ORCHESTRATION_POLICY,
+  DEFAULT_ROLLBACK_POLICY,
+  DEFAULT_TASK_BUDGET_POLICY,
   DifficultyEffortRuleSchema,
   EFFORT_LEVELS,
   EXECUTION_KINDS,
@@ -27,18 +38,27 @@ export {
   HarnessTelemetryEventSchema,
   MODEL_TIERS,
   ModelTierProfileSchema,
+  ORCHESTRATION_BOUNDARIES,
+  ORCHESTRATION_MODES,
+  OrchestrationPolicySchema,
   ROUTING_STRATEGIES,
+  RollbackPolicySchema,
   TASK_DIFFICULTIES,
   THINKING_BALANCES,
+  TaskBudgetPolicySchema,
   TurnExecutionPolicySchema,
   VERIFICATION_TIERS,
   VerificationPolicySchema,
   resolveCascadePolicy,
+  resolveOrchestrationPolicy,
 } from "./policy-schema.ts";
 export type {
   AutoRouteDecision,
+  CapabilityDomain,
   CascadePolicy,
   CascadeSourceTier,
+  CritiquePolicy,
+  CrossFamilyAffinityPolicy,
   DifficultyEffortRule,
   EngineGuardrail,
   ExecutionKind,
@@ -48,7 +68,13 @@ export type {
   HarnessTelemetryEvent,
   ModelTier,
   ModelTierProfile,
+  OrchestrationBoundary,
+  OrchestrationMode,
+  OrchestrationPolicy,
+  ResolvedOrchestrationPolicy,
+  RollbackPolicy,
   RoutingStrategy,
+  TaskBudgetPolicy,
   TaskDifficulty,
   TaskDifficultyProbs,
   ThinkingBalance,
@@ -211,18 +237,213 @@ export interface VerificationCheckItem {
   detail?: string;
 }
 
+export type GitTrustMode = "trusted_repo" | "untrusted_snapshot_only";
+export type EvidenceState = "complete" | "incomplete" | "unavailable";
+
+export interface CacheStatsInput {
+  input?: number;
+  cachedInput?: number;
+  output?: number;
+}
+
+export interface CacheHitRatioAssessment {
+  cacheHitRatio: number | undefined;
+  cachePrefixGuardDisabled: boolean;
+  diagnostic?:
+    | "cache_stats_missing"
+    | "cache_input_invalid"
+    | "cache_cached_input_invalid"
+    | "cache_cached_exceeds_input";
+}
+
+/**
+ * Computes inclusive cache hit ratio (`cachedInput / input`).
+ * Returns `undefined` and flags `cachePrefixGuardDisabled: true` on any missing,
+ * non-finite, negative, zero-denominator, or `cachedInput > input` anomaly.
+ */
+export function assessCacheHitRatio(cacheStats?: CacheStatsInput | null): CacheHitRatioAssessment {
+  if (!cacheStats || typeof cacheStats !== "object") {
+    return { cacheHitRatio: undefined, cachePrefixGuardDisabled: true, diagnostic: "cache_stats_missing" };
+  }
+  const { input, cachedInput } = cacheStats;
+  if (typeof input !== "number" || !Number.isFinite(input) || input <= 0) {
+    return { cacheHitRatio: undefined, cachePrefixGuardDisabled: true, diagnostic: "cache_input_invalid" };
+  }
+  if (typeof cachedInput !== "number" || !Number.isFinite(cachedInput) || cachedInput < 0) {
+    return { cacheHitRatio: undefined, cachePrefixGuardDisabled: true, diagnostic: "cache_cached_input_invalid" };
+  }
+  if (cachedInput > input) {
+    return { cacheHitRatio: undefined, cachePrefixGuardDisabled: true, diagnostic: "cache_cached_exceeds_input" };
+  }
+  return {
+    cacheHitRatio: cachedInput / input,
+    cachePrefixGuardDisabled: false,
+  };
+}
+
+/** Returns `cachedInput / input` when valid, or `undefined` without clamping or zero-filling. */
+export function computeCacheHitRatio(cacheStats?: CacheStatsInput | null): number | undefined {
+  return assessCacheHitRatio(cacheStats).cacheHitRatio;
+}
+
+export const CRITIQUE_VERDICT_DECISIONS = ["approve", "revise", "reject_draft"] as const;
+export type CritiqueVerdictDecision = (typeof CRITIQUE_VERDICT_DECISIONS)[number];
+export type CritiqueBindingField = "attemptId" | "evidenceDigest" | "verificationGeneration";
+
+export interface CritiqueVerdict {
+  verdict: CritiqueVerdictDecision;
+  requiresRollback?: boolean;
+  attemptId: string;
+  evidenceDigest: string;
+  verificationGeneration: number;
+  criticProvider: string;
+  criticModel?: string;
+  criticFamily?: string;
+  summary: string;
+  findings: string[];
+  diagnosticCode?: string;
+  bindingMismatchFields?: readonly CritiqueBindingField[];
+  evaluatedAt: number;
+}
+
+export interface ReadOnlyCritiqueInput {
+  botId: string;
+  threadId: string;
+  prompt: string;
+  timeoutMs: number;
+  attemptId: string;
+  evidenceDigest: string;
+  verificationGeneration: number;
+  producerFamily?: string;
+  producerModel?: string;
+  recursionDepth: 0;
+  readOnlyNoTools: true;
+  maxTokens?: number;
+}
+
+export interface ReadOnlyCritiqueResult {
+  text: string;
+  provider: string;
+  model?: string;
+  modelFamily?: string;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+    costUsd?: number;
+  };
+}
+
+export type TaskBudgetExceededReason =
+  | "max_total_model_calls"
+  | "max_total_tokens"
+  | "max_critique_tokens"
+  | "max_total_cost_usd"
+  | "task_deadline_exceeded";
+
+export interface TaskBudgetLedger {
+  totalModelCalls: number;
+  totalTokens: number;
+  critiqueTokens: number;
+  totalCostUsd: number;
+  deadlineAtMs?: number;
+  exceededReason?: TaskBudgetExceededReason;
+}
+
+export type WorkspaceRollbackStatus =
+  | "disabled"
+  | "noop"
+  | "restored"
+  | "quarantined"
+  | "partial_unrestorable"
+  | "failed";
+
+export interface WorkspaceRollbackReceipt {
+  attemptId: string;
+  status: WorkspaceRollbackStatus;
+  reason?: string;
+  restoredFiles?: string[];
+  quarantinedFiles?: string[];
+  quarantinePath?: string;
+  unrestorableFiles?: string[];
+  at: number;
+}
+
+export interface WorkspaceIsolationHooks {
+  prepareAttempt?(input: {
+    botId: string;
+    mainThreadId: string;
+    attemptId: string;
+    workspaceDir: string;
+    gitTrustMode?: GitTrustMode;
+  }): Promise<{ isolatedCwd: string; strategy: "worktree" | "staging" | "in_place" | "none" } | null>;
+  rollbackAttempt?(input: {
+    botId: string;
+    mainThreadId: string;
+    attemptId: string;
+    reason: string;
+  }): Promise<WorkspaceRollbackReceipt>;
+  commitAttempt?(input: {
+    botId: string;
+    mainThreadId: string;
+    attemptId: string;
+  }): Promise<{ ok: boolean; reason?: string }>;
+  reconcileOrphanWorkspaces?(): Promise<{ frozenAttemptIds: string[]; recoveredAttemptIds: string[] }>;
+}
+
+export type AcceptanceMode = "standard" | "manual_exception_required";
+
+export interface ManualExceptionAuditRecord {
+  acceptedAt: number;
+  confirmedBy: string;
+  reason?: string;
+  previousVerdict?: VerificationVerdict;
+  previousEvidenceState?: EvidenceState;
+}
+
+export interface AcceptIsolatedOptions {
+  acceptDegradedException?: boolean;
+  confirmedBy?: string;
+  reason?: string;
+  exceptionConfirmationEnabled?: boolean;
+}
+
+export type AcceptIsolatedErrorCode =
+  | "degraded_or_incomplete_evidence"
+  | "critique_approval_required"
+  | "manual_exception_ui_not_enabled"
+  | "manual_exception_confirmation_required"
+  | "trusted_actor_required"
+  | "workspace_frozen";
+
+export type AcceptIsolatedResult =
+  | { ok: true; snapshot: ThreadLifecycleSnapshot }
+  | { ok: false; status: 409; code: AcceptIsolatedErrorCode; error: string; snapshot: ThreadLifecycleSnapshot };
+
 export type VerificationVerdict = "pass" | "fail" | "degraded";
 
 export type VerificationDegradedReason =
   | "auditor_unavailable"
   | "auditor_timeout"
   | "auditor_error"
-  | "auditor_malformed";
+  | "auditor_malformed"
+  | "critique_unavailable"
+  | "critique_timeout"
+  | "critique_error"
+  | "critique_malformed"
+  | "critique_stale_binding"
+  | "critique_no_distinct_family"
+  | "critique_same_family_returned"
+  | "evidence_incomplete";
 
 export interface VerificationReport {
   tier: VerificationTier;
   verdict: VerificationVerdict;
   degradedReason?: VerificationDegradedReason;
+  evidenceState?: EvidenceState;
+  workspaceEvidenceRequired?: boolean;
+  unverifiedScope?: string[];
+  evidenceDigest?: string;
   round: number;
   maxAutoFixRounds: number;
   auditorProvider: string;
@@ -281,6 +502,17 @@ export interface IsolatedTaskCardState {
   taskDifficulty?: TaskDifficulty;
   taskDifficultyP?: number;
   taskDifficultyProbs?: TaskDifficultyProbs;
+  attemptId?: string;
+  verificationGeneration?: number;
+  orchestrationMode?: OrchestrationMode;
+  orchestrationBoundary?: OrchestrationBoundary;
+  critiqueRounds?: number;
+  critiqueVerdict?: CritiqueVerdict | null;
+  taskBudgetLedger?: TaskBudgetLedger;
+  rollbackReceipt?: WorkspaceRollbackReceipt | null;
+  acceptanceMode?: AcceptanceMode;
+  manualExceptionAudit?: ManualExceptionAuditRecord;
+  workspaceFrozen?: boolean;
   updatedAt: number;
 }
 
@@ -348,7 +580,9 @@ export interface HarnessCatalogModel {
   id: string;
   label?: string;
   provider?: string;
+  modelFamily?: string;
   tier?: ModelTier;
+  capabilityAffinities?: Partial<Record<CapabilityDomain, number>>;
   custom?: boolean;
   contextWindow?: number;
   effortLevels?: readonly string[];
@@ -442,6 +676,9 @@ export interface HarnessHostAdapter {
   forbiddenEvalIdPrefixes?: readonly string[];
   hasWorkspaceDiff(botId: string, threadId: string): boolean;
   getWorkspaceDir?(botId: string, threadId: string): string | undefined;
+  gitTrustMode?: GitTrustMode;
+  getAuthorizedExternalPaths?(botId: string, threadId: string): readonly string[] | undefined;
+  workspaceIsolation?: WorkspaceIsolationHooks;
   isThreadBusy?(botId: string, threadId: string): boolean;
   isWorkerAlive?(botId: string, workerThreadId: string): boolean;
   hasWorkerTask?(botId: string, workerThreadId: string): boolean;
@@ -451,6 +688,8 @@ export interface HarnessHostAdapter {
     prompt: string;
     timeoutMs: number;
   }): Promise<{ text: string; provider: string; model?: string } | null>;
+  runReadOnlyCritique?(input: ReadOnlyCritiqueInput): Promise<ReadOnlyCritiqueResult | null>;
+  resolveTrustedActorId?(auth: unknown): string | undefined;
   filterCascadeCandidates?(input: {
     botId: string;
     threadId: string;

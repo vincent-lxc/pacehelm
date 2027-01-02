@@ -1,4 +1,12 @@
-import type { ExecutionKind, HarnessCatalogModel, LifecyclePhase } from "./contracts.ts";
+import {
+  assessCacheHitRatio,
+  resolveOrchestrationPolicy,
+  type CacheStatsInput,
+  type ExecutionKind,
+  type HarnessCatalogModel,
+  type LifecyclePhase,
+  type OrchestrationBoundary,
+} from "./contracts.ts";
 import { DEFAULT_HARNESS_POLICY } from "./default-policy.ts";
 import type {
   AutoRouteDecision,
@@ -367,9 +375,11 @@ function filterCrossBoundaryCandidates(params: {
 }): HarnessCatalogModel[] {
   const { catalogModels, currentModel, currentOpt, currentVendor, policy, contextTokens } = params;
   const hasPriority = /\+priority$/i.test(currentModel);
+  const crossFamily = resolveOrchestrationPolicy(policy).crossFamilyAffinity;
+  const allowCrossFamily = crossFamily.enabled === true && crossFamily.allowCrossFamily === true;
   return catalogModels.filter((opt) => {
     if (opt.custom) return false;
-    if (!matchesProviderBoundary(opt, currentOpt, currentVendor)) return false;
+    if (!allowCrossFamily && !matchesProviderBoundary(opt, currentOpt, currentVendor)) return false;
     const optPriority = /\+priority$/i.test(opt.id);
     const optNorm = normalizeModelId(opt.id);
     const priorityOk = hasPriority
@@ -379,6 +389,38 @@ function filterCrossBoundaryCandidates(params: {
     const optWindow = opt.contextWindow ?? findPolicyProfile(policy, opt.id)?.contextWindow;
     return fitsContextWindow(optWindow, contextTokens);
   });
+}
+
+export interface CachePrefixGuardEvaluation {
+  enabled: boolean;
+  cacheHitRatio: number | undefined;
+  diagnostic?: string;
+}
+
+/** Evaluates cachePrefixGuard with strict inclusive `cachedInput / input` semantics. */
+export function evaluateCachePrefixGuard(
+  policy: HarnessPolicyBundle | undefined,
+  cacheStats: CacheStatsInput | null | undefined,
+): CachePrefixGuardEvaluation {
+  const assessment = assessCacheHitRatio(cacheStats);
+  if (!resolveOrchestrationPolicy(policy).cachePrefixGuard) {
+    return {
+      enabled: false,
+      cacheHitRatio: assessment.cacheHitRatio,
+      diagnostic: "policy_disabled",
+    };
+  }
+  if (assessment.cachePrefixGuardDisabled) {
+    return {
+      enabled: false,
+      cacheHitRatio: undefined,
+      diagnostic: assessment.diagnostic,
+    };
+  }
+  return {
+    enabled: true,
+    cacheHitRatio: assessment.cacheHitRatio,
+  };
 }
 
 function selectCrossBoundaryModel(input: {
@@ -506,7 +548,7 @@ export function extractTaskDifficultyProbs(raw: unknown): TaskDifficultyProbs | 
   const out: TaskDifficultyProbs = {};
   let count = 0;
   for (const key of DIFFICULTY_KEYS) {
-    const val = record[key];
+    const val = Object.hasOwn(record, key) ? record[key] : undefined;
     if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
       out[key] = val;
       count += 1;
@@ -520,7 +562,7 @@ function normalizeDifficultyDistribution(
   selectedDifficulty: TaskDifficulty,
 ): Record<TaskDifficulty, number> | null {
   if (!probs) return null;
-  const selectedVal = probs[selectedDifficulty];
+  const selectedVal = Object.hasOwn(probs, selectedDifficulty) ? probs[selectedDifficulty] : undefined;
   if (typeof selectedVal !== "number" || !Number.isFinite(selectedVal) || selectedVal < 0) {
     return null;
   }
@@ -533,7 +575,7 @@ function normalizeDifficultyDistribution(
   let validKeys = 0;
   let sum = 0;
   for (const key of DIFFICULTY_KEYS) {
-    const val = probs[key];
+    const val = Object.hasOwn(probs, key) ? probs[key] : undefined;
     if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
       out[key] = val;
       validKeys += 1;
@@ -554,8 +596,8 @@ function thresholdForTier(
   fallbackMin: number,
   tierMinConfidence?: Partial<Record<TaskDifficulty, number>>,
 ): number {
-  const raw = tierMinConfidence?.[tier] ?? fallbackMin;
-  return clampUnit(raw);
+  const raw = tierMinConfidence && Object.hasOwn(tierMinConfidence, tier) ? tierMinConfidence[tier] : undefined;
+  return clampUnit(raw ?? fallbackMin);
 }
 
 function degradeDifficultyOneStep(difficulty: TaskDifficulty): TaskDifficulty {
@@ -862,6 +904,7 @@ export interface CascadeEscalationPolicyResult {
   toModel: string;
   toTier: "flagship";
   reason: string;
+  orchestrationBoundary: OrchestrationBoundary;
   policy: TurnExecutionPolicy;
 }
 
@@ -1105,6 +1148,7 @@ export function selectCascadeEscalationPolicy(
     toModel: selected.model,
     toTier: "flagship",
     reason,
+    orchestrationBoundary: "cascade_hop",
     policy: turnPolicy,
   };
 }
