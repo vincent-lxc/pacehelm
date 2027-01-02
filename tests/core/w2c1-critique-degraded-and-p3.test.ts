@@ -173,6 +173,233 @@ function makePassingReport(overrides?: Partial<VerificationReport>): Verificatio
   };
 }
 
+const noop = () => {};
+const asyncNoop = async () => {};
+const returnNull = () => null;
+const asyncReturnNull = async () => null;
+const asyncReturnTrue = async () => true;
+
+type EngineDeps = ConstructorParameters<typeof SessionLifecycleEngine>[0];
+type LifecycleDeps = Parameters<typeof createSessionLifecycle>[0];
+type PreTurnDecision = Awaited<ReturnType<SessionLifecycleJudgeClient["decidePreTurn"]>>;
+type CatalogModels = NonNullable<ReturnType<NonNullable<EngineDeps["getThreadRuntime"]>>>["catalogModels"];
+type CritiquePolicyOverrides = Parameters<typeof makeCritiquePolicy>[0];
+
+const DEFAULT_DUAL_FAMILY_CATALOG: CatalogModels = [
+  { id: "model-alpha", provider: "provider-a", modelFamily: "family-alpha", tier: "balanced" },
+  { id: "model-beta", provider: "provider-b", modelFamily: "family-beta", tier: "flagship" },
+];
+
+const SAME_FAMILY_CASCADE_CATALOG: CatalogModels = [
+  { id: "model-alpha", provider: "provider-a", modelFamily: "family-alpha", tier: "balanced" },
+  { id: "model-alpha-pro", provider: "provider-a", modelFamily: "family-alpha", tier: "flagship" },
+];
+
+function makeThreadRuntime(catalogModels?: CatalogModels) {
+  return {
+    driverKind: "driver-a",
+    model: "model-alpha",
+    place: "local",
+    contextPct: 10,
+    ...(catalogModels ? { catalogModels } : {}),
+  };
+}
+
+function makePassAuditResponse(summary = "L2 ok") {
+  return {
+    provider: "provider-a",
+    model: "model-alpha",
+    text: JSON.stringify({ verdict: "pass", summary, checks: [], gaps: [] }),
+  };
+}
+
+function makeMockedJudge(
+  policyOverrides?: CritiquePolicyOverrides,
+  preTurnDecision?: Partial<PreTurnDecision>,
+): SessionLifecycleJudgeClient {
+  const judge = new SessionLifecycleJudgeClient({
+    gatewayBaseUrl: returnNull,
+    gatewayToken: returnNull,
+    defaultPolicy: makeCritiquePolicy(policyOverrides),
+  });
+  if (preTurnDecision) {
+    vi.spyOn(judge, "decidePreTurn").mockResolvedValue({
+      layer: "layer1a_edge",
+      provider: "test",
+      latencyMs: 1,
+      intentClarity: "clear_actionable",
+      clarityP: 0.95,
+      topicShiftP: 0,
+      planConfirmedP: 1,
+      needsIsolatedExecP: 0.99,
+      taskDifficulty: "complex",
+      taskDifficultyP: 0.9,
+      executionKind: "workspace_build",
+      verificationTier: "full_signoff",
+      circuitBroken: false,
+      ...preTurnDecision,
+    });
+  }
+  return judge;
+}
+
+function makeEngineHarness(options?: {
+  policyOverrides?: CritiquePolicyOverrides;
+  preTurnDecision?: Partial<PreTurnDecision>;
+  catalogModels?: CatalogModels;
+  fixedWorkerId?: string;
+  workerPrefix?: string;
+  spawnedIds?: string[];
+  engineOverrides?: Partial<Omit<EngineDeps, "store" | "judge">>;
+}) {
+  const store = new SessionLifecycleStore(tempDirs.makeTempDir());
+  const judge = makeMockedJudge(options?.policyOverrides, options?.preTurnDecision);
+  const spawnedIds = options?.spawnedIds ?? [];
+  let workerSeq = 0;
+
+  let spawnEphemeralWorker: EngineDeps["spawnEphemeralWorker"] = asyncReturnNull;
+  if (options?.engineOverrides?.spawnEphemeralWorker) {
+    spawnEphemeralWorker = options.engineOverrides.spawnEphemeralWorker;
+  } else if (options?.fixedWorkerId || options?.workerPrefix) {
+    spawnEphemeralWorker = async ({ onWorkerCreated }) => {
+      workerSeq += 1;
+      const workerThreadId = options.fixedWorkerId ?? `${options.workerPrefix}-${workerSeq}`;
+      spawnedIds.push(workerThreadId);
+      onWorkerCreated?.(workerThreadId);
+      return { workerThreadId };
+    };
+  }
+
+  const engine = new SessionLifecycleEngine({
+    store,
+    judge,
+    getRecentExchanges: () => [],
+    getContextUsagePct: () => ({ pct: 10 }),
+    ...(options?.catalogModels ? { getThreadRuntime: () => makeThreadRuntime(options.catalogModels) } : {}),
+    hasWorkspaceDiff: () => false,
+    startFresh: returnNull,
+    sendToWorker: asyncReturnTrue,
+    deleteWorkerTask: noop,
+    appendMainNotice: noop,
+    scheduleWarmCompact: noop,
+    interruptWorker: asyncNoop,
+    replayWithPriorContext: asyncNoop,
+    broadcastState: noop,
+    ...options?.engineOverrides,
+    spawnEphemeralWorker,
+  });
+
+  return { store, judge, engine, spawnedIds };
+}
+
+function makeLifecycleHarness(overrides?: Partial<LifecycleDeps>) {
+  return createSessionLifecycle({
+    dataDir: tempDirs.makeTempDir(),
+    appVersion: () => "0.5.5",
+    controlPlaneUrl: returnNull,
+    gatewayBaseUrl: returnNull,
+    userToken: returnNull,
+    defaultPolicy: makeCritiquePolicy(),
+    getRecentExchanges: () => [],
+    getThreadMeta: () => makeThreadRuntime(),
+    hasWorkspaceDiff: () => false,
+    startFresh: () => ({ id: "fresh-1" }),
+    spawnEphemeralWorker: asyncReturnNull,
+    sendToWorker: asyncReturnTrue,
+    deleteWorkerTask: noop,
+    appendMainNotice: noop,
+    scheduleWarmCompact: noop,
+    interruptWorker: asyncNoop,
+    replayWithPriorContext: asyncNoop,
+    broadcastLifecycle: noop,
+    botIdForMainThread: () => "bot-a",
+    readBody: async (req) => JSON.parse(String((req as unknown as { rawBody?: string }).rawBody ?? "{}")),
+    mayChat: () => true,
+    isOwnerOrAdmin: () => true,
+    ...overrides,
+  });
+}
+
+function makeMinimalHostAdapter(
+  overrides: Pick<HarnessHostAdapter, "getWorkspaceDir"> & Partial<HarnessHostAdapter>,
+): HarnessHostAdapter {
+  return {
+    getAuthContext: () => ({ gatewayBaseUrl: null, controlPlaneUrl: null, userToken: null, appVersion: "0.5.5" }),
+    getThreadContext: () => makeThreadRuntime(),
+    getRecentExchanges: () => [],
+    hasWorkspaceDiff: () => false,
+    startFresh: returnNull,
+    spawnIsolatedWorker: asyncReturnNull,
+    sendToWorker: asyncReturnTrue,
+    deleteWorkerTask: noop,
+    interruptWorker: asyncNoop,
+    scheduleWarmCompact: noop,
+    appendMainNotice: noop,
+    broadcastLifecycle: noop,
+    ...overrides,
+  };
+}
+
+async function invokeLifecyclePost<T = Record<string, unknown>>(
+  lc: ReturnType<typeof createSessionLifecycle>,
+  path: string,
+  body: unknown,
+  auth: unknown = { userId: "u1" },
+  query = "",
+): Promise<{ status: number; body: T }> {
+  let status = 200;
+  let resBody: unknown;
+  await lc.handleRoute({
+    req: { rawBody: JSON.stringify(body) } as never,
+    res: {} as never,
+    path,
+    url: new URL(`http://localhost${path}${query}`),
+    method: "POST",
+    auth,
+    json: (_r, s, b) => {
+      status = s;
+      resBody = b;
+      return true;
+    },
+    pass: Symbol("pass"),
+  });
+  return { status, body: resBody as T };
+}
+
+function makeSensitiveCritiqueAndRollback(options: {
+  critiqueSummary: string;
+  finding: string;
+  rollbackStatus: "disabled" | "quarantined";
+  rollbackReason: string;
+  quarantinePath: string;
+  restoredFiles: string[];
+  quarantinedFiles?: string[];
+}): Pick<IsolatedTaskCardState, "critiqueVerdict" | "rollbackReceipt"> {
+  return {
+    critiqueVerdict: {
+      verdict: "reject_draft",
+      requiresRollback: true,
+      attemptId: "att-1",
+      evidenceDigest: "dig-1",
+      verificationGeneration: 1,
+      criticProvider: "provider-b",
+      summary: options.critiqueSummary,
+      findings: [options.finding],
+      diagnosticCode: MALFORMED_CONFLICTING_CRITIQUE_VERDICT,
+      evaluatedAt: 100,
+    },
+    rollbackReceipt: {
+      attemptId: "att-1",
+      status: options.rollbackStatus,
+      reason: options.rollbackReason,
+      quarantinePath: options.quarantinePath,
+      restoredFiles: options.restoredFiles,
+      ...(options.quarantinedFiles ? { quarantinedFiles: options.quarantinedFiles } : {}),
+      at: 100,
+    },
+  };
+}
+
 describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () => {
   it.each([
     {
@@ -322,7 +549,6 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
   });
 
   it("MB-06: Critique overlays L2, enforces recursionDepth=0, readOnlyNoTools, collision-safe fencing, and cumulative budget limits", async () => {
-    const dataDir = tempDirs.makeTempDir();
     const ws = tempDirs.makeTempDir();
     const deliverable = join(ws, "app.js");
     writeFileSync(deliverable, "export const ok = true;\n");
@@ -342,63 +568,35 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
     expect(prompt).toContain("recursion depth 0");
     expect(prompt).toContain("`````json");
 
-    const store = new SessionLifecycleStore(dataDir);
     const critiqueCalls: ReadOnlyCritiqueInput[] = [];
     const deletedWorkers: string[] = [];
-
-    const engine = new SessionLifecycleEngine({
-      store,
-      judge: new SessionLifecycleJudgeClient({
-        gatewayBaseUrl: () => null,
-        gatewayToken: () => null,
-        defaultPolicy: makeCritiquePolicy({ maxCritiqueTokens: 500, rollbackEnabled: false }),
-      }),
-      getRecentExchanges: () => [],
-      getContextUsagePct: () => ({ pct: 10 }),
-      getThreadRuntime: () => ({
-        driverKind: "driver-a",
-        model: "model-alpha",
-        place: "local",
-        contextPct: 10,
-        catalogModels: [
-          { id: "model-alpha", provider: "provider-a", modelFamily: "family-alpha", tier: "balanced" },
-          { id: "model-beta", provider: "provider-b", modelFamily: "family-beta", tier: "flagship" },
-        ],
-      }),
-      hasWorkspaceDiff: () => true,
-      getWorkspaceDir: () => ws,
-      runIndependentAudit: async () => ({
-        provider: "provider-a",
-        model: "model-alpha",
-        text: JSON.stringify({ verdict: "pass", summary: "L2 ok", checks: [], gaps: [] }),
-      }),
-      runReadOnlyCritique: async (input): Promise<ReadOnlyCritiqueResult> => {
-        critiqueCalls.push(input);
-        return {
-          provider: "provider-b",
-          model: "model-beta",
-          modelFamily: "family-beta",
-          usage: { inputTokens: 400, outputTokens: 250, totalTokens: 650, costUsd: 0.01 },
-          text: JSON.stringify({
-            verdict: "approve",
-            requiresRollback: false,
-            attemptId: input.attemptId,
-            evidenceDigest: input.evidenceDigest,
-            verificationGeneration: input.verificationGeneration,
-            summary: "Approved",
-            findings: [],
-          }),
-        };
+    const { store, engine } = makeEngineHarness({
+      policyOverrides: { maxCritiqueTokens: 500, rollbackEnabled: false },
+      catalogModels: DEFAULT_DUAL_FAMILY_CATALOG,
+      engineOverrides: {
+        hasWorkspaceDiff: () => true,
+        getWorkspaceDir: () => ws,
+        runIndependentAudit: async () => makePassAuditResponse("L2 ok"),
+        runReadOnlyCritique: async (input): Promise<ReadOnlyCritiqueResult> => {
+          critiqueCalls.push(input);
+          return {
+            provider: "provider-b",
+            model: "model-beta",
+            modelFamily: "family-beta",
+            usage: { inputTokens: 400, outputTokens: 250, totalTokens: 650, costUsd: 0.01 },
+            text: JSON.stringify({
+              verdict: "approve",
+              requiresRollback: false,
+              attemptId: input.attemptId,
+              evidenceDigest: input.evidenceDigest,
+              verificationGeneration: input.verificationGeneration,
+              summary: "Approved",
+              findings: [],
+            }),
+          };
+        },
+        deleteWorkerTask: (_b, wid) => deletedWorkers.push(wid),
       },
-      startFresh: () => null,
-      spawnEphemeralWorker: async () => null,
-      sendToWorker: async () => true,
-      deleteWorkerTask: (_b, wid) => deletedWorkers.push(wid),
-      appendMainNotice: () => {},
-      scheduleWarmCompact: () => {},
-      interruptWorker: async () => {},
-      replayWithPriorContext: async () => {},
-      broadcastState: () => {},
     });
 
     // MB-08: ensure Critique rejects NEVER delete files when rollback.enabled=false
@@ -454,58 +652,24 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
 
     const deletedWorkers: string[] = [];
     const startedFresh: string[] = [];
-    const lc = createSessionLifecycle({
+    const lc = makeLifecycleHarness({
       dataDir,
-      appVersion: () => "0.5.5",
-      controlPlaneUrl: () => null,
-      gatewayBaseUrl: () => null,
-      userToken: () => null,
       defaultPolicy: makeCritiquePolicy({ rollbackEnabled: false }),
       getRecentExchanges: () => [
         { role: "user", text: "Build deliverable" },
         { role: "assistant", text: "Working" },
       ],
-      getThreadMeta: () => ({ driverKind: "driver-a", model: "model-alpha", place: "local", contextPct: 10 }),
-      hasWorkspaceDiff: () => false,
       getWorkspaceDir: () => ws,
       startFresh: (_b, tid) => {
         startedFresh.push(tid);
         return { id: "fresh-1" };
       },
-      spawnEphemeralWorker: async () => null,
-      sendToWorker: async () => true,
       deleteWorkerTask: (_b, wid) => deletedWorkers.push(wid),
-      appendMainNotice: () => {},
-      scheduleWarmCompact: () => {},
-      interruptWorker: async () => {},
-      replayWithPriorContext: async () => {},
-      broadcastLifecycle: () => {},
-      botIdForMainThread: () => "bot-a",
       resolveTrustedActorId: (auth) => (auth as { userId?: string } | null)?.userId,
-      readBody: async (req) => JSON.parse(String((req as unknown as { rawBody?: string }).rawBody ?? "{}")),
-      mayChat: () => true,
-      isOwnerOrAdmin: () => true,
     });
 
-    const invokeAccept = async (body: unknown, auth: unknown = { userId: "server-actor-1" }) => {
-      let status = 200;
-      let resBody: unknown;
-      await lc.handleRoute({
-        req: { rawBody: JSON.stringify(body) } as never,
-        res: {} as never,
-        path: "/api/ext/session-lifecycle/accept-isolated",
-        url: new URL("http://localhost/api/ext/session-lifecycle/accept-isolated?threadId=th-deg"),
-        method: "POST",
-        auth,
-        json: (_r, s, b) => {
-          status = s;
-          resBody = b;
-          return true;
-        },
-        pass: Symbol("pass"),
-      });
-      return { status, body: resBody as Record<string, unknown> };
-    };
+    const invokeAccept = (body: unknown, auth: unknown = { userId: "server-actor-1" }) =>
+      invokeLifecyclePost(lc, "/api/ext/session-lifecycle/accept-isolated", body, auth, "?threadId=th-deg");
 
     // Stale acceptanceMode="standard" MUST NOT fool live check when report is degraded.
     const degradedCard: IsolatedTaskCardState = {
@@ -632,43 +796,35 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
         recentSteps: ["Opened /Users/alice/private/config.json"],
         summary: "Error at /var/log/app.log",
         blockerSummary: "Failed near /tmp/worktree-123/file.ts",
-        critiqueVerdict: {
-          verdict: "reject_draft",
-          requiresRollback: true,
-          attemptId: "att-1",
-          evidenceDigest: "dig-1",
-          verificationGeneration: 1,
-          criticProvider: "provider-b",
-          summary: "FULL SECRET CRITIQUE PROSE with /home/alice/secret.ts and sk-12345678901234567890",
-          findings: ["Line 42 contains raw source excerpt: const secret = 'abc'"],
-          diagnosticCode: MALFORMED_CONFLICTING_CRITIQUE_VERDICT,
-          evaluatedAt: 100,
-        },
-        rollbackReceipt: {
-          attemptId: "att-1",
-          status: "disabled",
-          reason: "rollback_disabled at /data/quarantine/att-1",
+        ...makeSensitiveCritiqueAndRollback({
+          critiqueSummary: "FULL SECRET CRITIQUE PROSE with /home/alice/secret.ts and sk-12345678901234567890",
+          finding: "Line 42 contains raw source excerpt: const secret = 'abc'",
+          rollbackStatus: "disabled",
+          rollbackReason: "rollback_disabled at /data/quarantine/att-1",
           quarantinePath: "/data/quarantine/att-1",
           restoredFiles: ["/home/alice/file.ts"],
           quarantinedFiles: ["/home/alice/new.ts"],
-          at: 100,
-        },
+        }),
         updatedAt: 100,
       },
     };
     const projected = projectLifecycleSnapshotForBroadcast(rawSnapshot);
     const json = JSON.stringify(projected);
 
-    expect(json).not.toContain("FULL SECRET CRITIQUE PROSE");
-    expect(json).not.toContain("const raw='leak'");
-    expect(json).not.toContain("const secret = 'abc'");
-    expect(json).not.toContain("/home/alice");
-    expect(json).not.toContain("/Users/alice");
-    expect(json).not.toContain("/var/log");
-    expect(json).not.toContain("/tmp/worktree-123");
-    expect(json).not.toContain("/data/quarantine");
-    expect(json).not.toContain("C:\\\\Users\\\\Bob");
-    expect(json).not.toContain("sk-12345678901234567890");
+    for (const forbidden of [
+      "FULL SECRET CRITIQUE PROSE",
+      "const raw='leak'",
+      "const secret = 'abc'",
+      "/home/alice",
+      "/Users/alice",
+      "/var/log",
+      "/tmp/worktree-123",
+      "/data/quarantine",
+      "C:\\\\Users\\\\Bob",
+      "sk-12345678901234567890",
+    ]) {
+      expect(json).not.toContain(forbidden);
+    }
     expect(projected.isolatedTask?.critiqueVerdict?.findings).toEqual([]);
     expect(projected.isolatedTask?.rollbackReceipt?.quarantinePath).toBeUndefined();
     expect(projected.isolatedTask?.rollbackReceipt?.restoredFiles).toBeUndefined();
@@ -680,30 +836,18 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
     writeFileSync(extPath, "initial\n");
 
     const getAuthPaths = vi.fn(() => [extPath]);
-    const adapter: HarnessHostAdapter = {
-      getAuthContext: () => ({ gatewayBaseUrl: null, controlPlaneUrl: null, userToken: null, appVersion: "0.5.5" }),
-      getThreadContext: () => ({ driverKind: "driver-a", model: "model-alpha", place: "local", contextPct: 10 }),
-      getRecentExchanges: () => [],
-      hasWorkspaceDiff: () => false,
+    const adapter = makeMinimalHostAdapter({
       getWorkspaceDir: () => ws,
       gitTrustMode: "untrusted_snapshot_only",
       getAuthorizedExternalPaths: getAuthPaths,
-      startFresh: () => null,
-      spawnIsolatedWorker: async () => null,
-      sendToWorker: async () => true,
-      deleteWorkerTask: () => {},
-      interruptWorker: async () => {},
-      scheduleWarmCompact: () => {},
-      appendMainNotice: () => {},
-      broadcastLifecycle: () => {},
-    };
+    });
     const host = createPaceHelmHost({
       dataDir: tempDirs.makeTempDir(),
       adapter,
       botIdForMainThread: () => "bot-a",
       runTurn: async () => ({ id: "m1", at: 1, role: "assistant", kind: "text", text: "ok" }),
       readBody: async () => ({}),
-      json: () => {},
+      json: noop,
       pass: Symbol("pass"),
       mayChat: () => true,
       isOwnerOrAdmin: () => true,
@@ -853,27 +997,7 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
       expect(outcome.targetPhase).toBe("awaiting_fix");
       expect(outcome.verdict?.diagnosticCode).toBe(MALFORMED_CONFLICTING_CRITIQUE_VERDICT);
 
-      const store = new SessionLifecycleStore(tempDirs.makeTempDir());
-      const engine = new SessionLifecycleEngine({
-        store,
-        judge: new SessionLifecycleJudgeClient({
-          gatewayBaseUrl: () => null,
-          gatewayToken: () => null,
-          defaultPolicy: makeCritiquePolicy(),
-        }),
-        getRecentExchanges: () => [],
-        getContextUsagePct: () => ({ pct: 10 }),
-        hasWorkspaceDiff: () => false,
-        startFresh: () => null,
-        spawnEphemeralWorker: async () => null,
-        sendToWorker: async () => true,
-        deleteWorkerTask: () => {},
-        appendMainNotice: () => {},
-        scheduleWarmCompact: () => {},
-        interruptWorker: async () => {},
-        replayWithPriorContext: async () => {},
-        broadcastState: () => {},
-      });
+      const { store, engine } = makeEngineHarness();
       store.patchThread("th-p12", {
         phase: "awaiting_acceptance",
         isolatedTask: {
@@ -974,30 +1098,7 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
   });
 
   it("P1-4: projects and redacts snapshots across skip-clarify, stop-isolated, abandon-isolated, verify-isolated, and undo-fresh", async () => {
-    const lc = createSessionLifecycle({
-      dataDir: tempDirs.makeTempDir(),
-      appVersion: () => "0.5.5",
-      controlPlaneUrl: () => null,
-      gatewayBaseUrl: () => null,
-      userToken: () => null,
-      defaultPolicy: makeCritiquePolicy(),
-      getRecentExchanges: () => [],
-      getThreadMeta: () => ({ driverKind: "driver-a", model: "model-alpha", place: "local", contextPct: 10 }),
-      hasWorkspaceDiff: () => false,
-      startFresh: () => ({ id: "fresh-1" }),
-      spawnEphemeralWorker: async () => null,
-      sendToWorker: async () => true,
-      deleteWorkerTask: () => {},
-      appendMainNotice: () => {},
-      scheduleWarmCompact: () => {},
-      interruptWorker: async () => {},
-      replayWithPriorContext: async () => {},
-      broadcastLifecycle: () => {},
-      botIdForMainThread: () => "bot-a",
-      readBody: async (req) => JSON.parse(String((req as unknown as { rawBody?: string }).rawBody ?? "{}")),
-      mayChat: () => true,
-      isOwnerOrAdmin: () => true,
-    });
+    const lc = makeLifecycleHarness();
 
     const seedSensitiveThread = (threadId: string, extra?: Partial<ThreadLifecycleSnapshot>) => {
       lc.store.patchThread(threadId, {
@@ -1008,51 +1109,22 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
           brief: "Inspect /workspace/repo/secret.ts with sk-12345678901234567890",
           status: "running",
           recentSteps: ["Read file:///Users/alice/secret.ts"],
-          critiqueVerdict: {
-            verdict: "reject_draft",
-            requiresRollback: true,
-            attemptId: "att-1",
-            evidenceDigest: "dig-1",
-            verificationGeneration: 1,
-            criticProvider: "provider-b",
-            summary: "SECRET CRITIQUE PROSE leaked /app/src/auth.ts",
-            findings: ["SENSITIVE_FINDING_EXCERPT"],
-            diagnosticCode: MALFORMED_CONFLICTING_CRITIQUE_VERDICT,
-            evaluatedAt: 100,
-          },
-          rollbackReceipt: {
-            attemptId: "att-1",
-            status: "quarantined",
-            reason: "quarantined at /Volumes/Disk/key.pem",
+          ...makeSensitiveCritiqueAndRollback({
+            critiqueSummary: "SECRET CRITIQUE PROSE leaked /app/src/auth.ts",
+            finding: "SENSITIVE_FINDING_EXCERPT",
+            rollbackStatus: "quarantined",
+            rollbackReason: "quarantined at /Volumes/Disk/key.pem",
             quarantinePath: "/data/quarantine/secret-dir",
             restoredFiles: ["/usr/local/etc/token"],
-            at: 100,
-          },
+          }),
           updatedAt: 100,
         },
         ...extra,
       });
     };
 
-    const callAction = async (path: string, threadId: string) => {
-      let status = 0;
-      let resBody: unknown;
-      await lc.handleRoute({
-        req: { rawBody: JSON.stringify({ botId: "bot-a", threadId }) } as never,
-        res: {} as never,
-        path,
-        url: new URL(`http://localhost${path}`),
-        method: "POST",
-        auth: { userId: "u1" },
-        json: (_r, s, b) => {
-          status = s;
-          resBody = b;
-          return true;
-        },
-        pass: Symbol("pass"),
-      });
-      return { status, body: resBody as { snapshot: ThreadLifecycleSnapshot } };
-    };
+    const callAction = (path: string, threadId: string) =>
+      invokeLifecyclePost<{ snapshot: ThreadLifecycleSnapshot }>(lc, path, { botId: "bot-a", threadId });
 
     const cases = [
       { path: "/api/ext/session-lifecycle/skip-clarify", tid: "th-act-skip" },
@@ -1072,15 +1144,19 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
       }
       const res = await callAction(c.path, c.tid);
       const serialized = JSON.stringify(res.body);
-      expect(serialized, c.path).not.toContain("SECRET CRITIQUE PROSE");
-      expect(serialized, c.path).not.toContain("SENSITIVE_FINDING_EXCERPT");
-      expect(serialized, c.path).not.toContain("/data/quarantine/secret-dir");
-      expect(serialized, c.path).not.toContain("/workspace/repo/secret.ts");
-      expect(serialized, c.path).not.toContain("/app/src/auth.ts");
-      expect(serialized, c.path).not.toContain("/Volumes/Disk/key.pem");
-      expect(serialized, c.path).not.toContain("/usr/local/etc/token");
-      expect(serialized, c.path).not.toContain("file:///Users/alice/secret.ts");
-      expect(serialized, c.path).not.toContain("sk-12345678901234567890");
+      for (const forbidden of [
+        "SECRET CRITIQUE PROSE",
+        "SENSITIVE_FINDING_EXCERPT",
+        "/data/quarantine/secret-dir",
+        "/workspace/repo/secret.ts",
+        "/app/src/auth.ts",
+        "/Volumes/Disk/key.pem",
+        "/usr/local/etc/token",
+        "file:///Users/alice/secret.ts",
+        "sk-12345678901234567890",
+      ]) {
+        expect(serialized, c.path).not.toContain(forbidden);
+      }
       expect(res.body.snapshot.isolatedTask?.critiqueVerdict?.findings).toEqual([]);
       expect(res.body.snapshot.isolatedTask?.rollbackReceipt?.quarantinePath).toBeUndefined();
       expect(res.body.snapshot.isolatedTask?.rollbackReceipt?.restoredFiles).toBeUndefined();
@@ -1088,61 +1164,21 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
   });
 
   it("P2-3: allows workspace-less full_signoff standard acceptance while failing closed on required/legacy/incomplete evidence", async () => {
-    const store = new SessionLifecycleStore(tempDirs.makeTempDir());
-    const judge = new SessionLifecycleJudgeClient({
-      gatewayBaseUrl: () => null,
-      gatewayToken: () => null,
-      defaultPolicy: makeCritiquePolicy({ mode: "single", critiqueEnabled: false }),
-    });
-    vi.spyOn(judge, "decidePreTurn").mockResolvedValue({
-      layer: "layer1a_edge",
-      provider: "test",
-      latencyMs: 1,
-      intentClarity: "clear_actionable",
-      clarityP: 0.95,
-      topicShiftP: 0,
-      planConfirmedP: 1,
-      needsIsolatedExecP: 0.99,
-      taskDifficulty: "complex",
-      taskDifficultyP: 0.9,
-      executionKind: "research_or_audit",
-      verificationTier: "full_signoff",
-      verificationTierP: 0.95,
-      circuitBroken: false,
-    });
-    let workerSeq = 0;
-    const engine = new SessionLifecycleEngine({
-      store,
-      judge,
-      getRecentExchanges: () => [{ role: "user", text: "Audit architecture" }],
-      getContextUsagePct: () => ({ pct: 10 }),
-      getThreadRuntime: () => ({
-        driverKind: "driver-a",
-        model: "model-alpha",
-        place: "local",
-        contextPct: 10,
-      }),
-      hasWorkspaceDiff: () => false,
-      getWorkspaceDir: undefined,
-      runIndependentAudit: async () => ({
-        provider: "provider-a",
-        model: "model-alpha",
-        text: JSON.stringify({ verdict: "pass", summary: "Audit ok", checks: [], gaps: [] }),
-      }),
-      startFresh: () => null,
-      spawnEphemeralWorker: async ({ onWorkerCreated }) => {
-        workerSeq += 1;
-        const workerThreadId = `w-nowork-${workerSeq}`;
-        onWorkerCreated?.(workerThreadId);
-        return { workerThreadId };
+    const { store, engine } = makeEngineHarness({
+      policyOverrides: { mode: "single", critiqueEnabled: false },
+      preTurnDecision: {
+        taskDifficulty: "complex",
+        executionKind: "research_or_audit",
+        verificationTier: "full_signoff",
+        verificationTierP: 0.95,
       },
-      sendToWorker: async () => true,
-      deleteWorkerTask: () => {},
-      appendMainNotice: () => {},
-      scheduleWarmCompact: () => {},
-      interruptWorker: async () => {},
-      replayWithPriorContext: async () => {},
-      broadcastState: () => {},
+      workerPrefix: "w-nowork",
+      engineOverrides: {
+        getRecentExchanges: () => [{ role: "user", text: "Audit architecture" }],
+        getThreadRuntime: () => makeThreadRuntime(),
+        getWorkspaceDir: undefined,
+        runIndependentAudit: async () => makePassAuditResponse("Audit ok"),
+      },
     });
 
     store.patchThread("th-nowork", { phase: "clarifying", clarifyingRounds: 1 });
@@ -1200,52 +1236,20 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
 
     // With non-existent cwd provided: unavailable must still stay degraded and fail-closed.
     const missingWs = join(tempDirs.makeTempDir(), "missing");
-    const storeWs = new SessionLifecycleStore(tempDirs.makeTempDir());
-    const judgeWs = new SessionLifecycleJudgeClient({
-      gatewayBaseUrl: () => null,
-      gatewayToken: () => null,
-      defaultPolicy: makeCritiquePolicy({ mode: "single", critiqueEnabled: false }),
-    });
-    vi.spyOn(judgeWs, "decidePreTurn").mockResolvedValue({
-      layer: "layer1a_edge",
-      provider: "test",
-      latencyMs: 1,
-      intentClarity: "clear_actionable",
-      clarityP: 0.95,
-      topicShiftP: 0,
-      planConfirmedP: 1,
-      needsIsolatedExecP: 0.99,
-      taskDifficulty: "complex",
-      taskDifficultyP: 0.9,
-      executionKind: "research_or_audit",
-      verificationTier: "full_signoff",
-      verificationTierP: 0.95,
-      circuitBroken: false,
-    });
-    const engineWs = new SessionLifecycleEngine({
-      store: storeWs,
-      judge: judgeWs,
-      getRecentExchanges: () => [{ role: "user", text: "Audit repo" }],
-      getContextUsagePct: () => ({ pct: 10 }),
-      hasWorkspaceDiff: () => false,
-      getWorkspaceDir: () => missingWs,
-      runIndependentAudit: async () => ({
-        provider: "provider-a",
-        model: "model-alpha",
-        text: JSON.stringify({ verdict: "pass", summary: "Audit ok", checks: [], gaps: [] }),
-      }),
-      startFresh: () => null,
-      spawnEphemeralWorker: async ({ onWorkerCreated }) => {
-        onWorkerCreated?.("w-missing-ws");
-        return { workerThreadId: "w-missing-ws" };
+    const { store: storeWs, engine: engineWs } = makeEngineHarness({
+      policyOverrides: { mode: "single", critiqueEnabled: false },
+      preTurnDecision: {
+        taskDifficulty: "complex",
+        executionKind: "research_or_audit",
+        verificationTier: "full_signoff",
+        verificationTierP: 0.95,
       },
-      sendToWorker: async () => true,
-      deleteWorkerTask: () => {},
-      appendMainNotice: () => {},
-      scheduleWarmCompact: () => {},
-      interruptWorker: async () => {},
-      replayWithPriorContext: async () => {},
-      broadcastState: () => {},
+      fixedWorkerId: "w-missing-ws",
+      engineOverrides: {
+        getRecentExchanges: () => [{ role: "user", text: "Audit repo" }],
+        getWorkspaceDir: () => missingWs,
+        runIndependentAudit: async () => makePassAuditResponse("Audit ok"),
+      },
     });
     storeWs.patchThread("th-mws", { phase: "clarifying", clarifyingRounds: 1 });
     await engineWs.beforeUserTurn({ botId: "b1", threadId: "th-mws", text: "开始执行" });
@@ -1259,64 +1263,25 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
   it("P3-2 & dynamic regression: sets orchestrationBoundary=cascade_hop and aborts cascade before spawning when budget exhausted", async () => {
     const runCascadeScenario = async (maxTotalModelCalls: number) => {
       const ws = tempDirs.makeTempDir();
-      const store = new SessionLifecycleStore(tempDirs.makeTempDir());
-      const judge = new SessionLifecycleJudgeClient({
-        gatewayBaseUrl: () => null,
-        gatewayToken: () => null,
-        defaultPolicy: makeCritiquePolicy({
+      const { store, engine, spawnedIds } = makeEngineHarness({
+        policyOverrides: {
           mode: "cascade",
           critiqueEnabled: false,
           maxTotalModelCalls,
           cascade: { enabled: true, maxCascadeHops: 1, allowOnCheckpoint: true, allowOnFullSignoff: true },
-        }),
-      });
-      vi.spyOn(judge, "decidePreTurn").mockResolvedValue({
-        layer: "layer1a_edge",
-        provider: "test",
-        latencyMs: 1,
-        intentClarity: "clear_actionable",
-        clarityP: 0.95,
-        topicShiftP: 0,
-        planConfirmedP: 1,
-        needsIsolatedExecP: 0.99,
-        taskDifficulty: "standard",
-        taskDifficultyP: 0.9,
-        executionKind: "workspace_build",
-        verificationTier: "checkpoint",
-        circuitBroken: false,
-      });
-      const spawnedIds: string[] = [];
-      const engine = new SessionLifecycleEngine({
-        store,
-        judge,
-        getRecentExchanges: () => [{ role: "user", text: "Create app.js" }],
-        getContextUsagePct: () => ({ pct: 10 }),
-        getThreadRuntime: () => ({
-          driverKind: "driver-a",
-          model: "model-alpha",
-          place: "local",
-          contextPct: 10,
-          catalogModels: [
-            { id: "model-alpha", provider: "provider-a", modelFamily: "family-alpha", tier: "balanced" },
-            { id: "model-alpha-pro", provider: "provider-a", modelFamily: "family-alpha", tier: "flagship" },
-          ],
-        }),
-        hasWorkspaceDiff: () => false,
-        getWorkspaceDir: () => ws,
-        startFresh: () => null,
-        spawnEphemeralWorker: async ({ onWorkerCreated }) => {
-          const workerThreadId = `w-cas-${spawnedIds.length + 1}`;
-          spawnedIds.push(workerThreadId);
-          onWorkerCreated?.(workerThreadId);
-          return { workerThreadId };
         },
-        sendToWorker: async () => true,
-        deleteWorkerTask: () => {},
-        appendMainNotice: () => {},
-        scheduleWarmCompact: () => {},
-        interruptWorker: async () => {},
-        replayWithPriorContext: async () => {},
-        broadcastState: () => {},
+        preTurnDecision: {
+          taskDifficulty: "standard",
+          executionKind: "workspace_build",
+          verificationTier: "checkpoint",
+        },
+        catalogModels: SAME_FAMILY_CASCADE_CATALOG,
+        workerPrefix: "w-cas",
+        engineOverrides: {
+          getRecentExchanges: () => [{ role: "user", text: "Create app.js" }],
+          hasWorkspaceDiff: () => false,
+          getWorkspaceDir: () => ws,
+        },
       });
       store.patchThread("th-cas", { phase: "clarifying", clarifyingRounds: 1 });
       const spawnRes = await engine.beforeUserTurn({ botId: "b1", threadId: "th-cas", text: "开始执行创建 app.js" });
@@ -1353,31 +1318,6 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
       returnedFamily: string;
     }) => {
       const ws = tempDirs.makeTempDir();
-      const store = new SessionLifecycleStore(tempDirs.makeTempDir());
-      const judge = new SessionLifecycleJudgeClient({
-        gatewayBaseUrl: () => null,
-        gatewayToken: () => null,
-        defaultPolicy: makeCritiquePolicy({
-          maxCritiqueTokens: 500,
-          requireDistinctFamily: params.requireDistinctFamily,
-        }),
-      });
-      vi.spyOn(judge, "decidePreTurn").mockResolvedValue({
-        layer: "layer1a_edge",
-        provider: "test",
-        latencyMs: 1,
-        intentClarity: "clear_actionable",
-        clarityP: 0.95,
-        topicShiftP: 0,
-        planConfirmedP: 1,
-        needsIsolatedExecP: 0.99,
-        taskDifficulty: "complex",
-        taskDifficultyP: 0.9,
-        executionKind: "workspace_build",
-        verificationTier: "full_signoff",
-      verificationTierP: 0.95,
-        circuitBroken: false,
-      });
       const critiqueSpy = vi.fn(async (input: ReadOnlyCritiqueInput): Promise<ReadOnlyCritiqueResult> => ({
         provider: "provider-b",
         model: "model-beta",
@@ -1393,41 +1333,26 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
           findings: [],
         }),
       }));
-      const engine = new SessionLifecycleEngine({
-        store,
-        judge,
-        getRecentExchanges: () => [{ role: "user", text: "Create app.js" }],
-        getContextUsagePct: () => ({ pct: 10 }),
-        getThreadRuntime: () => ({
-          driverKind: "driver-a",
-          model: "model-alpha",
-          place: "local",
-          contextPct: 10,
-          catalogModels: [
-            { id: "model-alpha", provider: "provider-a", modelFamily: "family-alpha", tier: "balanced" },
-            { id: "model-beta", provider: "provider-b", modelFamily: "family-beta", tier: "flagship" },
-          ],
-        }),
-        hasWorkspaceDiff: () => true,
-        getWorkspaceDir: () => ws,
-        runIndependentAudit: async () => ({
-          provider: "provider-a",
-          model: "model-alpha",
-          text: JSON.stringify({ verdict: "pass", summary: "L2 ok", checks: [], gaps: [] }),
-        }),
-        runReadOnlyCritique: critiqueSpy,
-        startFresh: () => null,
-        spawnEphemeralWorker: async ({ onWorkerCreated }) => {
-          onWorkerCreated?.("w-p33");
-          return { workerThreadId: "w-p33" };
+      const { store, engine } = makeEngineHarness({
+        policyOverrides: {
+          maxCritiqueTokens: 500,
+          requireDistinctFamily: params.requireDistinctFamily,
         },
-        sendToWorker: async () => true,
-        deleteWorkerTask: () => {},
-        appendMainNotice: () => {},
-        scheduleWarmCompact: () => {},
-        interruptWorker: async () => {},
-        replayWithPriorContext: async () => {},
-        broadcastState: () => {},
+        preTurnDecision: {
+          taskDifficulty: "complex",
+          executionKind: "workspace_build",
+          verificationTier: "full_signoff",
+          verificationTierP: 0.95,
+        },
+        catalogModels: DEFAULT_DUAL_FAMILY_CATALOG,
+        fixedWorkerId: "w-p33",
+        engineOverrides: {
+          getRecentExchanges: () => [{ role: "user", text: "Create app.js" }],
+          hasWorkspaceDiff: () => true,
+          getWorkspaceDir: () => ws,
+          runIndependentAudit: async () => makePassAuditResponse("L2 ok"),
+          runReadOnlyCritique: critiqueSpy,
+        },
       });
       store.patchThread("th-p33", { phase: "clarifying", clarifyingRounds: 1 });
       await engine.beforeUserTurn({ botId: "b1", threadId: "th-p33", text: "开始执行" });
@@ -1476,60 +1401,23 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
     ];
     for (const sc of scenarios) {
       const ws = tempDirs.makeTempDir();
-      const store = new SessionLifecycleStore(tempDirs.makeTempDir());
-      const judge = new SessionLifecycleJudgeClient({
-        gatewayBaseUrl: () => null,
-        gatewayToken: () => null,
-        defaultPolicy: makeCritiquePolicy(),
-      });
-      vi.spyOn(judge, "decidePreTurn").mockResolvedValue({
-        layer: "layer1a_edge",
-        provider: "test",
-        latencyMs: 1,
-        intentClarity: "clear_actionable",
-        clarityP: 0.95,
-        topicShiftP: 0,
-        planConfirmedP: 1,
-        needsIsolatedExecP: 0.99,
-        taskDifficulty: "complex",
-        taskDifficultyP: 0.9,
-        executionKind: "workspace_build",
-        verificationTier: "full_signoff",
-      verificationTierP: 0.95,
-        circuitBroken: false,
-      });
       const critiqueSpy = vi.fn(async () => ({ provider: "provider-b", text: "{}" }));
-      const engine = new SessionLifecycleEngine({
-        store,
-        judge,
-        getRecentExchanges: () => [{ role: "user", text: "Create app.js" }],
-        getContextUsagePct: () => ({ pct: 10 }),
-        getThreadRuntime: () => ({
-          driverKind: "driver-a",
-          model: "model-alpha",
-          place: "local",
-          contextPct: 10,
-          catalogModels: [
-            { id: "model-alpha", provider: "provider-a", modelFamily: "family-alpha", tier: "balanced" },
-            { id: "model-beta", provider: "provider-b", modelFamily: "family-beta", tier: "flagship" },
-          ],
-        }),
-        hasWorkspaceDiff: () => sc.writeArtifact,
-        getWorkspaceDir: () => ws,
-        runIndependentAudit: async () => sc.auditResult,
-        runReadOnlyCritique: critiqueSpy,
-        startFresh: () => null,
-        spawnEphemeralWorker: async ({ onWorkerCreated }) => {
-          onWorkerCreated?.(`w-${sc.name}`);
-          return { workerThreadId: `w-${sc.name}` };
+      const { store, engine } = makeEngineHarness({
+        preTurnDecision: {
+          taskDifficulty: "complex",
+          executionKind: "workspace_build",
+          verificationTier: "full_signoff",
+          verificationTierP: 0.95,
         },
-        sendToWorker: async () => true,
-        deleteWorkerTask: () => {},
-        appendMainNotice: () => {},
-        scheduleWarmCompact: () => {},
-        interruptWorker: async () => {},
-        replayWithPriorContext: async () => {},
-        broadcastState: () => {},
+        catalogModels: DEFAULT_DUAL_FAMILY_CATALOG,
+        fixedWorkerId: `w-${sc.name}`,
+        engineOverrides: {
+          getRecentExchanges: () => [{ role: "user", text: "Create app.js" }],
+          hasWorkspaceDiff: () => sc.writeArtifact,
+          getWorkspaceDir: () => ws,
+          runIndependentAudit: async () => sc.auditResult,
+          runReadOnlyCritique: critiqueSpy,
+        },
       });
       store.patchThread(`th-${sc.name}`, { phase: "clarifying", clarifyingRounds: 1 });
       await engine.beforeUserTurn({ botId: "b1", threadId: `th-${sc.name}`, text: "开始执行" });
@@ -1565,48 +1453,21 @@ describe("PR-W2C-1 core red-team matrix (MB-06..MB-08, MB-14, P3-1, P3-2)", () =
         stdio: "ignore",
       });
 
-      const store = new SessionLifecycleStore(tempDirs.makeTempDir());
-      const judge = new SessionLifecycleJudgeClient({
-        gatewayBaseUrl: () => null,
-        gatewayToken: () => null,
-        defaultPolicy: makeCritiquePolicy({ mode: "single", critiqueEnabled: false }),
-      });
-      vi.spyOn(judge, "decidePreTurn").mockResolvedValue({
-        layer: "layer1a_edge",
-        provider: "test",
-        latencyMs: 1,
-        intentClarity: "clear_actionable",
-        clarityP: 0.95,
-        topicShiftP: 0,
-        planConfirmedP: 1,
-        needsIsolatedExecP: 0.99,
-        taskDifficulty: "standard",
-        taskDifficultyP: 0.9,
-        executionKind: "workspace_build",
-        verificationTier: "checkpoint",
-        circuitBroken: false,
-      });
       const workerId = `w-git-${gitTrustMode}`;
-      const engine = new SessionLifecycleEngine({
-        store,
-        judge,
-        getRecentExchanges: () => [{ role: "user", text: "Create app.js" }],
-        getContextUsagePct: () => ({ pct: 10 }),
-        hasWorkspaceDiff: () => true,
-        getWorkspaceDir: () => ws,
-        gitTrustMode,
-        startFresh: () => null,
-        spawnEphemeralWorker: async ({ onWorkerCreated }) => {
-          onWorkerCreated?.(workerId);
-          return { workerThreadId: workerId };
+      const { store, engine } = makeEngineHarness({
+        policyOverrides: { mode: "single", critiqueEnabled: false },
+        preTurnDecision: {
+          taskDifficulty: "standard",
+          executionKind: "workspace_build",
+          verificationTier: "checkpoint",
         },
-        sendToWorker: async () => true,
-        deleteWorkerTask: () => {},
-        appendMainNotice: () => {},
-        scheduleWarmCompact: () => {},
-        interruptWorker: async () => {},
-        replayWithPriorContext: async () => {},
-        broadcastState: () => {},
+        fixedWorkerId: workerId,
+        engineOverrides: {
+          getRecentExchanges: () => [{ role: "user", text: "Create app.js" }],
+          hasWorkspaceDiff: () => true,
+          getWorkspaceDir: () => ws,
+          gitTrustMode,
+        },
       });
 
       childProcessRecorder.clear();
