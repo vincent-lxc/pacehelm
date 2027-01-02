@@ -849,3 +849,340 @@ export function replayQuota(
     windows,
   };
 }
+
+export const DEFAULT_MAX_SATURATION_RATIO = 0.25;
+export const MAX_MCNEMAR_DISCORDANT = 1_000_000;
+
+export type ExactMcNemarDirection = "candidate" | "baseline" | "tie";
+
+export interface ExactMcNemarResult {
+  totalSamples: number;
+  b: number;
+  c: number;
+  discordant: number;
+  ties: number;
+  pValue: number | null;
+  logPValue: number | null;
+  direction: ExactMcNemarDirection;
+}
+
+export interface PairedMcNemarResult extends ExactMcNemarResult {
+  bothPass: number;
+  bothFail: number;
+  candidateAcc: number | null;
+  baselineAcc: number | null;
+  deltaAcc: number | null;
+}
+
+export interface ReferenceSaturationOptions {
+  /** Maximum allowed fraction of saturated (all-pass or all-fail) tasks across fixed references. Default `0.25`. */
+  maxSaturationRatio?: number;
+}
+
+export interface ReferenceSaturationReport {
+  totalTasks: number;
+  referenceCount: number;
+  allPassCount: number;
+  allFailCount: number;
+  saturatedCount: number;
+  discriminativeCount: number;
+  saturationRatio: number | null;
+  discriminativeRatio: number | null;
+  /** Exact discriminative-to-saturated ratio (`discriminativeCount / saturatedCount`); `null` when `totalTasks === 0` or `saturatedCount === 0`. */
+  signalToNoiseRatio: number | null;
+  maxSaturationRatio: number;
+  gatePassed: boolean;
+}
+
+export interface PairedBenchmarkGateInput {
+  candidate: readonly boolean[];
+  baseline: readonly boolean[];
+  /** Fixed, independent reference-baseline outcomes (rows = tasks, columns = references). Never derived from `candidate`. */
+  referenceOutcomes: readonly (readonly boolean[])[];
+  maxSaturationRatio?: number;
+}
+
+export interface PairedBenchmarkGateReport {
+  totalSamples: number;
+  pValue: number | null;
+  logPValue: number | null;
+  saturationRatio: number | null;
+  discriminativeRatio: number | null;
+  saturationGatePassed: boolean;
+  mcnemar: PairedMcNemarResult;
+  saturation: ReferenceSaturationReport;
+}
+
+const LANCZOS_G = 7;
+const LOG_SQRT_TWO_PI = 0.5 * Math.log(2 * Math.PI);
+const LANCZOS_COEFFICIENTS = [
+  0.99999999999980993,
+  676.5203681218851,
+  -1259.1392167224028,
+  771.32342877765313,
+  -176.61502916214059,
+  12.507343278686905,
+  -0.13857109526572012,
+  9.9843695780195716e-6,
+  1.5056327351493116e-7,
+] as const;
+
+/** Natural logarithm of the Gamma function using Lanczos approximation ($g=7$, 9 coefficients). */
+export function logGamma(z: number): number {
+  if (typeof z !== "number" || !Number.isFinite(z) || z <= 0) {
+    throw new RangeError("logGamma requires a finite positive number");
+  }
+  if (z === 1 || z === 2) return 0;
+  if (z < 0.5) {
+    return Math.log(Math.PI / Math.abs(Math.sin(Math.PI * z))) - logGamma(1 - z);
+  }
+  const shifted = z - 1;
+  let acc = LANCZOS_COEFFICIENTS[0];
+  for (let i = 1; i < LANCZOS_COEFFICIENTS.length; i += 1) {
+    acc += LANCZOS_COEFFICIENTS[i]! / (shifted + i);
+  }
+  const t = shifted + LANCZOS_G + 0.5;
+  return LOG_SQRT_TWO_PI + (shifted + 0.5) * Math.log(t) - t + Math.log(acc);
+}
+
+/** Numerically stable `log(sum(exp(values)))` avoiding overflow and underflow. */
+export function logSumExp(values: readonly number[]): number {
+  if (!Array.isArray(values)) {
+    throw new RangeError("Expected array for logSumExp");
+  }
+  if (values.length === 0) return -Infinity;
+  let maxVal = -Infinity;
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (!Object.hasOwn(values, i) || typeof v !== "number" || Number.isNaN(v)) {
+      throw new RangeError("Invalid value in logSumExp");
+    }
+    if (v === Infinity) return Infinity;
+    if (v > maxVal) maxVal = v;
+  }
+  if (maxVal === -Infinity) return -Infinity;
+  let sum = 0;
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i]!;
+    if (v === -Infinity) continue;
+    sum += Math.exp(v - maxVal);
+  }
+  return maxVal + Math.log(sum);
+}
+
+function resolveMcNemarDirection(b: number, c: number): ExactMcNemarDirection {
+  if (b > c) return "candidate";
+  if (c > b) return "baseline";
+  return "tie";
+}
+
+function validateBooleanVector(values: readonly boolean[], label: string): void {
+  if (!Array.isArray(values)) {
+    throw new RangeError(`Expected boolean array for ${label}`);
+  }
+  for (let i = 0; i < values.length; i += 1) {
+    if (!Object.hasOwn(values, i) || typeof values[i] !== "boolean") {
+      throw new RangeError(`Invalid boolean value in ${label}`);
+    }
+  }
+}
+
+/** Two-sided exact McNemar / sign test evaluated completely in log space via `logGamma` and `logSumExp`. */
+export function computeExactMcNemarFromCounts(
+  b: number,
+  c: number,
+  totalSamples?: number,
+): ExactMcNemarResult {
+  if (!Number.isSafeInteger(b) || b < 0 || !Number.isSafeInteger(c) || c < 0) {
+    throw new RangeError("McNemar discordant counts must be non-negative safe integers");
+  }
+  const m = addSafeInt(b, c, "mcnemar discordant");
+  if (m > MAX_MCNEMAR_DISCORDANT) {
+    throw new RangeError(`McNemar discordant count ${m} exceeds MAX_MCNEMAR_DISCORDANT (${MAX_MCNEMAR_DISCORDANT})`);
+  }
+  const n = totalSamples ?? m;
+  if (!Number.isSafeInteger(n) || n < m) {
+    throw new RangeError("McNemar totalSamples must be a safe integer >= b + c");
+  }
+  const ties = n - m;
+  if (n === 0) {
+    return { totalSamples: 0, b: 0, c: 0, discordant: 0, ties: 0, pValue: null, logPValue: null, direction: "tie" };
+  }
+  if (m === 0) {
+    return { totalSamples: n, b: 0, c: 0, discordant: 0, ties: n, pValue: 1, logPValue: 0, direction: "tie" };
+  }
+
+  const tailCount = Math.min(b, c);
+  const logFactM = logGamma(m + 1);
+  const logScale = (1 - m) * Math.LN2;
+  const logTerms: number[] = [];
+  for (let i = 0; i <= tailCount; i += 1) {
+    logTerms.push(logFactM - logGamma(i + 1) - logGamma(m - i + 1) + logScale);
+  }
+  const rawLogP = logSumExp(logTerms);
+  const logPValue = rawLogP >= 0 ? 0 : rawLogP;
+  const pValue = rawLogP >= 0 ? 1 : Math.min(1, Math.max(0, Math.exp(rawLogP)));
+
+  return {
+    totalSamples: n,
+    b,
+    c,
+    discordant: m,
+    ties,
+    pValue,
+    logPValue,
+    direction: resolveMcNemarDirection(b, c),
+  };
+}
+
+/** Paired exact two-sided McNemar test over aligned boolean outcome vectors for candidate vs. baseline. */
+export function computePairedMcNemarTest(
+  candidate: readonly boolean[],
+  baseline: readonly boolean[],
+): PairedMcNemarResult {
+  validateBooleanVector(candidate, "candidate");
+  validateBooleanVector(baseline, "baseline");
+  if (candidate.length !== baseline.length) {
+    throw new RangeError("Candidate and baseline outcome arrays must have equal length");
+  }
+
+  const n = candidate.length;
+  let b = 0;
+  let c = 0;
+  let bothPass = 0;
+  let bothFail = 0;
+  for (let i = 0; i < n; i += 1) {
+    const cand = candidate[i]!;
+    const base = baseline[i]!;
+    if (cand && !base) b += 1;
+    else if (!cand && base) c += 1;
+    else if (cand && base) bothPass += 1;
+    else bothFail += 1;
+  }
+
+  const exact = computeExactMcNemarFromCounts(b, c, n);
+  if (n === 0) {
+    return { ...exact, bothPass: 0, bothFail: 0, candidateAcc: null, baselineAcc: null, deltaAcc: null };
+  }
+  const candidateAcc = (bothPass + b) / n;
+  const baselineAcc = (bothPass + c) / n;
+  return {
+    ...exact,
+    bothPass,
+    bothFail,
+    candidateAcc,
+    baselineAcc,
+    deltaAcc: candidateAcc - baselineAcc,
+  };
+}
+
+/** Evaluates suite saturation and signal-to-noise ratio using fixed, independent reference baselines. */
+export function evaluateReferenceBaselineSaturation(
+  referenceOutcomes: readonly (readonly boolean[])[],
+  options?: ReferenceSaturationOptions,
+): ReferenceSaturationReport {
+  if (!Array.isArray(referenceOutcomes)) {
+    throw new RangeError("Expected array for referenceOutcomes");
+  }
+  const maxSaturationRatio = options?.maxSaturationRatio ?? DEFAULT_MAX_SATURATION_RATIO;
+  if (typeof maxSaturationRatio !== "number" || !Number.isFinite(maxSaturationRatio) || maxSaturationRatio < 0 || maxSaturationRatio > 1) {
+    throw new RangeError("maxSaturationRatio must be a finite number in [0, 1]");
+  }
+
+  const totalTasks = referenceOutcomes.length;
+  if (totalTasks === 0) {
+    return {
+      totalTasks: 0,
+      referenceCount: 0,
+      allPassCount: 0,
+      allFailCount: 0,
+      saturatedCount: 0,
+      discriminativeCount: 0,
+      saturationRatio: null,
+      discriminativeRatio: null,
+      signalToNoiseRatio: null,
+      maxSaturationRatio,
+      gatePassed: false,
+    };
+  }
+
+  let referenceCount = -1;
+  let allPassCount = 0;
+  let allFailCount = 0;
+  for (let i = 0; i < totalTasks; i += 1) {
+    if (!Object.hasOwn(referenceOutcomes, i)) {
+      throw new RangeError("Sparse row in referenceOutcomes");
+    }
+    const row = referenceOutcomes[i]!;
+    validateBooleanVector(row, `referenceOutcomes[${i}]`);
+    if (referenceCount === -1) {
+      if (row.length < 2) {
+        throw new RangeError("Each task requires at least 2 independent reference baselines");
+      }
+      referenceCount = row.length;
+    } else if (row.length !== referenceCount) {
+      throw new RangeError("All rows in referenceOutcomes must have equal length");
+    }
+
+    const allPass = row.every((passed: boolean) => passed);
+    const allFail = row.every((passed: boolean) => !passed);
+    if (allPass) {
+      allPassCount += 1;
+    } else if (allFail) {
+      allFailCount += 1;
+    }
+  }
+
+  const saturatedCount = allPassCount + allFailCount;
+  const discriminativeCount = totalTasks - saturatedCount;
+  const saturationRatio = saturatedCount / totalTasks;
+  const discriminativeRatio = discriminativeCount / totalTasks;
+  const signalToNoiseRatio = saturatedCount > 0 ? discriminativeCount / saturatedCount : null;
+
+  return {
+    totalTasks,
+    referenceCount,
+    allPassCount,
+    allFailCount,
+    saturatedCount,
+    discriminativeCount,
+    saturationRatio,
+    discriminativeRatio,
+    signalToNoiseRatio,
+    maxSaturationRatio,
+    gatePassed: saturationRatio <= maxSaturationRatio,
+  };
+}
+
+/** Runs log-domain exact McNemar significance testing alongside an independent fixed-reference saturation gate. */
+export function evaluateBenchmarkPairWithSaturationGate(
+  input: PairedBenchmarkGateInput,
+): PairedBenchmarkGateReport {
+  validateBooleanVector(input.candidate, "candidate");
+  validateBooleanVector(input.baseline, "baseline");
+  if (!Array.isArray(input.referenceOutcomes)) {
+    throw new RangeError("Expected array for referenceOutcomes");
+  }
+  if (
+    input.candidate.length !== input.baseline.length ||
+    input.candidate.length !== input.referenceOutcomes.length
+  ) {
+    throw new RangeError("candidate, baseline, and referenceOutcomes must have equal length");
+  }
+
+  const mcnemar = computePairedMcNemarTest(input.candidate, input.baseline);
+  const saturation = evaluateReferenceBaselineSaturation(input.referenceOutcomes, {
+    maxSaturationRatio: input.maxSaturationRatio,
+  });
+
+  return {
+    totalSamples: mcnemar.totalSamples,
+    pValue: mcnemar.pValue,
+    logPValue: mcnemar.logPValue,
+    saturationRatio: saturation.saturationRatio,
+    discriminativeRatio: saturation.discriminativeRatio,
+    saturationGatePassed: saturation.gatePassed,
+    mcnemar,
+    saturation,
+  };
+}

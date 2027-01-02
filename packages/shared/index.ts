@@ -1,3 +1,4 @@
+export * from "./causal-dag.ts";
 export * from "./contracts.ts";
 export * from "./default-policy.ts";
 export * from "./execution-trace.ts";

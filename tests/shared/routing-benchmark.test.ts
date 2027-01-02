@@ -1,9 +1,16 @@
 import { expect, it } from "vitest";
 import {
+  DEFAULT_MAX_SATURATION_RATIO,
   benchmarkRouting,
   computeBootstrapCi95,
   computeCi95HalfWidth,
+  computeExactMcNemarFromCounts,
+  computePairedMcNemarTest,
   estimatePassAtK,
+  evaluateBenchmarkPairWithSaturationGate,
+  evaluateReferenceBaselineSaturation,
+  logGamma,
+  logSumExp,
   replayQuota,
 } from "../../packages/shared/routing-benchmark.ts";
 
@@ -524,5 +531,225 @@ it("aggregates token cache hit rate by ratio of sums, preserves missing cache as
       { dataset: "d1", correct: [true, false], selected: 0, inputTokens: [0, Number.MAX_SAFE_INTEGER] },
       { dataset: "d1", correct: [true, false], selected: 0, inputTokens: [0, 1] },
     ]),
+  ).toThrow(RangeError);
+});
+
+it.each([
+  { b: 0, c: 0, n: 0, expectedP: null, expectedLogP: null, direction: "tie" as const },
+  { b: 0, c: 0, n: 18, expectedP: 1, expectedLogP: 0, direction: "tie" as const },
+  { b: 1, c: 0, n: 1, expectedP: 1, expectedLogP: 0, direction: "candidate" as const },
+  { b: 2, c: 0, n: 2, expectedP: 0.5, expectedLogP: Math.log(0.5), direction: "candidate" as const },
+  { b: 5, c: 0, n: 5, expectedP: 0.0625, expectedLogP: Math.log(0.0625), direction: "candidate" as const },
+  { b: 6, c: 0, n: 6, expectedP: 0.03125, expectedLogP: Math.log(0.03125), direction: "candidate" as const },
+  { b: 9, c: 1, n: 10, expectedP: 22 / 1024, expectedLogP: Math.log(22 / 1024), direction: "candidate" as const },
+  { b: 1, c: 9, n: 10, expectedP: 22 / 1024, expectedLogP: Math.log(22 / 1024), direction: "baseline" as const },
+  { b: 8, c: 2, n: 10, expectedP: 112 / 1024, expectedLogP: Math.log(112 / 1024), direction: "candidate" as const },
+  { b: 5, c: 5, n: 10, expectedP: 1, expectedLogP: 0, direction: "tie" as const },
+])("computes exact log-domain McNemar p-value for (b=$b, c=$c, n=$n)", ({
+  b,
+  c,
+  n,
+  expectedP,
+  expectedLogP,
+  direction,
+}) => {
+  const result = computeExactMcNemarFromCounts(b, c, n);
+  expect(result.discordant).toBe(b + c);
+  expect(result.ties).toBe(n - (b + c));
+  expect(result.direction).toBe(direction);
+  if (expectedP === null) {
+    expect(result.pValue).toBeNull();
+    expect(result.logPValue).toBeNull();
+  } else {
+    expect(result.pValue).toBeCloseTo(expectedP, 12);
+    expect(result.logPValue).toBeCloseTo(expectedLogP!, 12);
+  }
+});
+
+it("avoids overflow and NaN in log-domain McNemar for large m >= 1500 and m = 5000", () => {
+  expect(logGamma(1)).toBe(0);
+  expect(logGamma(2)).toBe(0);
+  expect(logGamma(6)).toBeCloseTo(Math.log(120), 12);
+  expect(logSumExp([-1000, -1000])).toBeCloseTo(-1000 + Math.LN2, 12);
+  expect(logSumExp([])).toBe(-Infinity);
+
+  const m1500 = computeExactMcNemarFromCounts(800, 700, 1800);
+  expect(Number.isFinite(m1500.pValue!)).toBe(true);
+  expect(Number.isFinite(m1500.logPValue!)).toBe(true);
+  expect(m1500.pValue!).toBeGreaterThan(0);
+  expect(m1500.pValue!).toBeLessThan(0.02);
+
+  // For m=5000, (2600, 2400): normal z = (2600-2400)/sqrt(5000) = 2.8284, two-sided p ~= 0.00468.
+  const m5000 = computeExactMcNemarFromCounts(2600, 2400, 5000);
+  expect(Number.isFinite(m5000.pValue!)).toBe(true);
+  expect(Number.isFinite(m5000.logPValue!)).toBe(true);
+  expect(m5000.pValue!).toBeCloseTo(0.00468, 3);
+
+  const extreme = computeExactMcNemarFromCounts(5000, 0, 5000);
+  expect(extreme.pValue).toBe(0);
+  expect(Number.isFinite(extreme.logPValue!)).toBe(true);
+  expect(extreme.logPValue!).toBeLessThan(-3000);
+
+  expect(() => logGamma(0)).toThrow(RangeError);
+  expect(() => logGamma(NaN)).toThrow(RangeError);
+  expect(() => logSumExp([NaN])).toThrow(RangeError);
+  expect(() => computeExactMcNemarFromCounts(-1, 2)).toThrow(RangeError);
+  expect(() => computeExactMcNemarFromCounts(5, 5, 9)).toThrow(RangeError);
+});
+
+it("computes paired McNemar stats over aligned boolean vectors", () => {
+  const empty = computePairedMcNemarTest([], []);
+  expect(empty).toMatchObject({
+    totalSamples: 0,
+    pValue: null,
+    logPValue: null,
+    candidateAcc: null,
+    baselineAcc: null,
+    deltaAcc: null,
+  });
+
+  const paired = computePairedMcNemarTest(
+    [true, true, true, true, false, false],
+    [false, false, false, true, false, false],
+  );
+  expect(paired).toMatchObject({
+    totalSamples: 6,
+    b: 3,
+    c: 0,
+    bothPass: 1,
+    bothFail: 2,
+    ties: 3,
+    direction: "candidate",
+  });
+  expect(paired.pValue).toBeCloseTo(0.25, 12);
+  expect(paired.deltaAcc).toBeCloseTo(0.5, 12);
+  expect(() => computePairedMcNemarTest([true], [true, false])).toThrow(RangeError);
+});
+
+it.each([
+  {
+    name: "empty reference suite returns null saturation and fails gate",
+    rows: [] as boolean[][],
+    expectedRatio: null,
+    expectedDiscriminative: 0,
+    expectedSnr: null,
+    expectedPass: false,
+  },
+  {
+    name: "18-task suite with 0/18 saturated passes with null SNR",
+    rows: Array.from({ length: 18 }, () => [true, false]),
+    expectedRatio: 0,
+    expectedDiscriminative: 18,
+    expectedSnr: null,
+    expectedPass: true,
+  },
+  {
+    name: "18-task suite with 4/18 saturated passes (14 discriminative)",
+    rows: [
+      ...Array.from({ length: 2 }, () => [true, true]),
+      ...Array.from({ length: 2 }, () => [false, false]),
+      ...Array.from({ length: 14 }, () => [true, false]),
+    ],
+    expectedRatio: 4 / 18,
+    expectedDiscriminative: 14,
+    expectedSnr: 14 / 4,
+    expectedPass: true,
+  },
+  {
+    name: "18-task suite with 5/18 saturated fails default 0.25 gate",
+    rows: [
+      ...Array.from({ length: 3 }, () => [true, true]),
+      ...Array.from({ length: 2 }, () => [false, false]),
+      ...Array.from({ length: 13 }, () => [true, false]),
+    ],
+    expectedRatio: 5 / 18,
+    expectedDiscriminative: 13,
+    expectedSnr: 13 / 5,
+    expectedPass: false,
+  },
+  {
+    name: "exact boundary 4/16 = 0.25 passes",
+    rows: [
+      ...Array.from({ length: 4 }, () => [true, true]),
+      ...Array.from({ length: 12 }, () => [false, true]),
+    ],
+    expectedRatio: 0.25,
+    expectedDiscriminative: 12,
+    expectedSnr: 3,
+    expectedPass: true,
+  },
+  {
+    name: "just above boundary 5/16 fails",
+    rows: [
+      ...Array.from({ length: 5 }, () => [false, false]),
+      ...Array.from({ length: 11 }, () => [false, true]),
+    ],
+    expectedRatio: 5 / 16,
+    expectedDiscriminative: 11,
+    expectedSnr: 11 / 5,
+    expectedPass: false,
+  },
+])("enforces fixed reference baseline desaturation gate: $name", ({
+  rows,
+  expectedRatio,
+  expectedDiscriminative,
+  expectedSnr,
+  expectedPass,
+}) => {
+  expect(DEFAULT_MAX_SATURATION_RATIO).toBe(0.25);
+  const report = evaluateReferenceBaselineSaturation(rows);
+  expect(report.discriminativeCount).toBe(expectedDiscriminative);
+  expect(report.gatePassed).toBe(expectedPass);
+  if (expectedRatio === null) {
+    expect(report.saturationRatio).toBeNull();
+    expect(report.discriminativeRatio).toBeNull();
+  } else {
+    expect(report.saturationRatio).toBeCloseTo(expectedRatio, 12);
+    expect(report.discriminativeRatio).toBeCloseTo(1 - expectedRatio, 12);
+  }
+  if (expectedSnr === null) {
+    expect(report.signalToNoiseRatio).toBeNull();
+  } else {
+    expect(report.signalToNoiseRatio).toBeCloseTo(expectedSnr, 12);
+  }
+});
+
+it("keeps saturation gate invariant to candidate outcomes and rejects invalid inputs", () => {
+  const referenceOutcomes = [
+    ...Array.from({ length: 2 }, () => [true, true]),
+    ...Array.from({ length: 2 }, () => [false, false]),
+    ...Array.from({ length: 14 }, () => [true, false]),
+  ];
+  const baseline = referenceOutcomes.map((row) => row[0]!);
+  const allPassCandidate = referenceOutcomes.map(() => true);
+  const allFailCandidate = referenceOutcomes.map(() => false);
+
+  const reportPass = evaluateBenchmarkPairWithSaturationGate({
+    candidate: allPassCandidate,
+    baseline,
+    referenceOutcomes,
+  });
+  const reportFail = evaluateBenchmarkPairWithSaturationGate({
+    candidate: allFailCandidate,
+    baseline,
+    referenceOutcomes,
+  });
+  expect(reportPass.saturationRatio).toBeCloseTo(4 / 18, 12);
+  expect(reportFail.saturationRatio).toBeCloseTo(4 / 18, 12);
+  expect(reportPass.saturationGatePassed).toBe(true);
+  expect(reportFail.saturationGatePassed).toBe(true);
+  expect(reportPass.pValue).not.toBe(reportFail.pValue);
+
+  expect(() => evaluateReferenceBaselineSaturation([[true]])).toThrow(RangeError);
+  expect(() => evaluateReferenceBaselineSaturation([[true, false], [true]])).toThrow(RangeError);
+  expect(() =>
+    evaluateReferenceBaselineSaturation([[true, false]], { maxSaturationRatio: 1.1 }),
+  ).toThrow(RangeError);
+  expect(() =>
+    evaluateBenchmarkPairWithSaturationGate({
+      candidate: [true],
+      baseline: [true],
+      referenceOutcomes: [],
+    }),
   ).toThrow(RangeError);
 });
