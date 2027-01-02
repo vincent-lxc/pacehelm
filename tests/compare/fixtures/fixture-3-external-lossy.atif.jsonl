@@ -1,0 +1,5 @@
+{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"trajectories","create_time":"2027-01-01T14:10:00Z"}}
+{"type":"trajectory","trajectory_id":"ext-traj-1","trajectory":{"ancestor_trajectory_ids":[],"trajectory_depth":0,"status":"completed","step_count":3,"first_step_id":1,"agent":{"name":"third-party-agent","model":{"name":"external-model-1"}}}}
+{"type":"step","trajectory_id":"ext-traj-1","step":{"step_id":1,"source":"user","content":[{"type":"text","text":"Check workspace status."}]}}
+{"type":"step","trajectory_id":"ext-traj-1","step":{"step_id":2,"source":"agent","content":[{"type":"text","text":"Running check."},{"type":"action","action_id":"act-1"}],"actions":[{"action_id":"act-1","name":"Shell","arguments":{"cmd":"git status -s"},"output":[{"type":"text","text":"clean"}]}],"stop_reason":"tools","metrics":{"input_tokens":500,"output_tokens":20,"cache_read_tokens":200}}}
+{"type":"step","trajectory_id":"ext-traj-1","step":{"step_id":3,"source":"agent","content":[{"type":"text","text":"Workspace is clean."}],"stop_reason":"completed"}}

@@ -414,8 +414,8 @@ describe("offline pacehelm regrade pricing, attach-scores, and r10 arbitration",
     const derivedDir = path.join(root, "derived");
     const writer = new CompareBundleWriter({ dir: origDir });
     for (const pairId of ["pair-1", "pair-2"]) {
-      await writer.appendTurn(makeTurnRecord({ callId: `${pairId}-raw`, pairId, lane: "raw" }));
-      await writer.appendTurn(makeTurnRecord({ callId: `${pairId}-ph`, pairId, lane: "pacehelm" }));
+      await writer.appendTurn(makeTurnRecord({ callId: `${pairId}-raw`, pairId, taskId: `task-${pairId}`, lane: "raw" }));
+      await writer.appendTurn(makeTurnRecord({ callId: `${pairId}-ph`, pairId, taskId: `task-${pairId}`, lane: "pacehelm" }));
     }
     await writer.finalize();
 

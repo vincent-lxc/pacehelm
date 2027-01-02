@@ -671,3 +671,260 @@ export class CompareBundleWriter {
     }
   }
 }
+
+export interface UnpricedCallItem {
+  callId: string;
+  lane: "raw" | "pacehelm";
+  role: BundleCallRecord["role"];
+  model: string | null;
+  reason: Exclude<BundleCallRecord["pricingStatus"], "priced" | "pending">;
+  missingRates: string[];
+}
+
+function addComponentCost(
+  tokens: number,
+  rate: number | undefined,
+  label: string,
+  missingRates: string[],
+): number {
+  if (tokens <= 0) return 0;
+  if (rate === undefined) {
+    missingRates.push(label);
+    return 0;
+  }
+  return (tokens / 1_000_000) * rate;
+}
+
+function priceCacheWriteComponent(
+  usage: NonNullable<BundleCallRecord["usage"]>,
+  rates: PricingRateEntry,
+  missingRates: string[],
+): number {
+  const breakdown = usage.cacheWriteBreakdown;
+  if (!breakdown) {
+    return addComponentCost(
+      usage.cacheWriteInputTokens ?? 0,
+      rates.cacheWriteInputPerMillionUsd,
+      "cacheWriteInputPerMillionUsd",
+      missingRates,
+    );
+  }
+  const rate5m = rates.cacheWrite5mPerMillionUsd ?? rates.cacheWriteInputPerMillionUsd;
+  return (
+    addComponentCost(
+      breakdown.ephemeral5mTokens ?? 0,
+      rate5m,
+      "cacheWrite5mPerMillionUsd",
+      missingRates,
+    ) +
+    addComponentCost(
+      breakdown.ephemeral1hTokens ?? 0,
+      rates.cacheWrite1hPerMillionUsd,
+      "cacheWrite1hPerMillionUsd",
+      missingRates,
+    )
+  );
+}
+
+function computeCompleteCallCost(
+  usage: NonNullable<BundleCallRecord["usage"]>,
+  rates: PricingRateEntry,
+): { cost: number; missingRates: string[] } {
+  const missingRates: string[] = [];
+  const cost =
+    addComponentCost(
+      usage.uncachedInputTokens ?? 0,
+      rates.uncachedInputPerMillionUsd,
+      "uncachedInputPerMillionUsd",
+      missingRates,
+    ) +
+    addComponentCost(
+      usage.cachedInputTokens ?? 0,
+      rates.cachedInputPerMillionUsd,
+      "cachedInputPerMillionUsd",
+      missingRates,
+    ) +
+    addComponentCost(
+      usage.toolUsePromptTokens ?? 0,
+      rates.toolUseInputPerMillionUsd,
+      "toolUseInputPerMillionUsd",
+      missingRates,
+    ) +
+    addComponentCost(
+      usage.canonicalOutputTokens ?? 0,
+      rates.outputPerMillionUsd,
+      "outputPerMillionUsd",
+      missingRates,
+    ) +
+    priceCacheWriteComponent(usage, rates, missingRates);
+  return { cost, missingRates };
+}
+
+function hasInvalidCacheWriteBreakdown(usage: NonNullable<BundleCallRecord["usage"]>): boolean {
+  const breakdown = usage.cacheWriteBreakdown;
+  if (!breakdown) return false;
+  const hasAnyField =
+    breakdown.ephemeral5mTokens !== undefined || breakdown.ephemeral1hTokens !== undefined;
+  if (!hasAnyField || usage.cacheWriteInputTokens === undefined) return true;
+  const e5m = breakdown.ephemeral5mTokens ?? 0;
+  const e1h = breakdown.ephemeral1hTokens ?? 0;
+  const sum = e5m + e1h;
+  return !Number.isSafeInteger(sum) || sum !== usage.cacheWriteInputTokens;
+}
+
+function hasInvalidInclusiveUsage(usage: NonNullable<BundleCallRecord["usage"]>): boolean {
+  const cacheSum = (usage.cachedInputTokens ?? 0) + (usage.cacheWriteInputTokens ?? 0);
+  if (!Number.isSafeInteger(cacheSum)) return true;
+  if (usage.totalInputTokens !== undefined && cacheSum > usage.totalInputTokens) {
+    return true;
+  }
+  if (
+    usage.canonicalOutputTokens !== undefined &&
+    (usage.reasoningOutputTokens ?? 0) > usage.canonicalOutputTokens
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Prices a single compare bundle call strictly using all-or-nothing integrity:
+ * anomalies, incomplete usage, or missing model/component rates always return costUsd=null.
+ */
+export function priceSingleCall(
+  call: BundleCallRecord,
+  lane: "raw" | "pacehelm",
+  pricingTable: PricingTable | null,
+): { costUsd: number | null; unpriced?: UnpricedCallItem } {
+  const usage = call.usage;
+  if (
+    call.usageStatus === "anomaly" ||
+    usage?.usageSemantics === "unknown" ||
+    usage?.usageAnomaly ||
+    (usage && hasInvalidCacheWriteBreakdown(usage)) ||
+    (usage && hasInvalidInclusiveUsage(usage))
+  ) {
+    return {
+      costUsd: null,
+      unpriced: {
+        callId: call.callId,
+        lane,
+        role: call.role,
+        model: call.model,
+        reason: "anomaly",
+        missingRates: [],
+      },
+    };
+  }
+  if (
+    !usage ||
+    call.usageStatus === "missing" ||
+    call.usageStatus === "partial" ||
+    usage.uncachedInputTokens === undefined ||
+    usage.canonicalOutputTokens === undefined
+  ) {
+    return {
+      costUsd: null,
+      unpriced: {
+        callId: call.callId,
+        lane,
+        role: call.role,
+        model: call.model,
+        reason: "incomplete_usage",
+        missingRates: [],
+      },
+    };
+  }
+  const rates = call.model && pricingTable ? pricingTable[call.model] : undefined;
+  if (!rates) {
+    return {
+      costUsd: null,
+      unpriced: {
+        callId: call.callId,
+        lane,
+        role: call.role,
+        model: call.model,
+        reason: "unpriced_model",
+        missingRates: ["model_entry"],
+      },
+    };
+  }
+  const { cost, missingRates } = computeCompleteCallCost(usage, rates);
+  if (missingRates.length > 0) {
+    return {
+      costUsd: null,
+      unpriced: {
+        callId: call.callId,
+        lane,
+        role: call.role,
+        model: call.model,
+        reason: "unpriced_model",
+        missingRates,
+      },
+    };
+  }
+  return { costUsd: cost };
+}
+
+function indexLaneMap(
+  laneMap: LaneMapFile,
+): Map<string, { laneX: "raw" | "pacehelm"; laneY: "raw" | "pacehelm" }> {
+  const index = new Map<string, { laneX: "raw" | "pacehelm"; laneY: "raw" | "pacehelm" }>();
+  for (const entry of laneMap.entries) {
+    const key = `${entry.pairId}\0${entry.pass}`;
+    if (index.has(key)) {
+      throw new Error(`Duplicate lane-map entry for pairId=${entry.pairId}, pass=${entry.pass}.`);
+    }
+    index.set(key, { laneX: entry.laneX, laneY: entry.laneY });
+  }
+  return index;
+}
+
+/** Validates blind scores and lane mapping integrity against a set of bundle turn records. */
+export function validateScoresAgainstTurnsAndMap(
+  scores: BundleScoresFile,
+  laneMap: LaneMapFile,
+  turns: readonly BundleTurnRecord[],
+): Map<string, { laneX: "raw" | "pacehelm"; laneY: "raw" | "pacehelm" }> {
+  const mapSha = computeLaneMappingSha256(laneMap.entries);
+  if (mapSha !== scores.laneMappingSha256) {
+    throw new Error("lane-map.json canonical SHA-256 does not match scores.laneMappingSha256.");
+  }
+  const mapIndex = indexLaneMap(laneMap);
+  const turnKeys = new Set(
+    turns
+      .filter((t) => t.pairId !== undefined)
+      .map((t) => `${t.pairId}\0${t.lane}\0${t.turnIndex}`),
+  );
+  const seenEntries = new Set<string>();
+  const pairPassLanes = new Map<string, Set<"X" | "Y">>();
+
+  for (const entry of scores.entries) {
+    const mapKey = `${entry.pairId}\0${entry.pass}`;
+    const mapping = mapIndex.get(mapKey);
+    if (!mapping) {
+      throw new Error(`Missing lane-map entry for pairId=${entry.pairId}, pass=${entry.pass}.`);
+    }
+    const realLane = entry.anonymousLane === "X" ? mapping.laneX : mapping.laneY;
+    if (!turnKeys.has(`${entry.pairId}\0${realLane}\0${entry.turnIndex}`)) {
+      throw new Error(
+        `Score references unknown turn (pairId=${entry.pairId}, lane=${realLane}, turnIndex=${entry.turnIndex}).`,
+      );
+    }
+    const entryKey = `${entry.pairId}\0${entry.turnIndex}\0${entry.pass}\0${entry.anonymousLane}`;
+    if (seenEntries.has(entryKey)) {
+      throw new Error(`Duplicate score entry for ${entryKey}.`);
+    }
+    seenEntries.add(entryKey);
+    const groupKey = `${entry.pairId}\0${entry.turnIndex}\0${entry.pass}`;
+    const laneSet = pairPassLanes.get(groupKey) ?? new Set<"X" | "Y">();
+    laneSet.add(entry.anonymousLane);
+    pairPassLanes.set(groupKey, laneSet);
+  }
+  for (const [groupKey, laneSet] of pairPassLanes.entries()) {
+    if (!laneSet.has("X") || !laneSet.has("Y")) {
+      throw new Error(`Incomplete paired anonymous lanes for ${groupKey.replaceAll("\0", ":")}.`);
+    }
+  }
+  return mapIndex;
+}
