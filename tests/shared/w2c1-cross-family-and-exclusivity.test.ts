@@ -429,4 +429,94 @@ describe("PR-W2C-1 shared red-team matrix (MB-01..MB-05)", () => {
     expect(crossAllowed?.orchestrationBoundary).toBe("cascade_hop");
     expect(crossAllowed?.policy.autoRoute?.scope).toBe("isolated_worker");
   });
+
+  it.each(["toString", "constructor", "__proto__"] as const)(
+    "P2-1: handles prototype-named exclusivityGroup=%s without crashing",
+    (groupName) => {
+      const candidates: Array<{ candidate: RouteCandidate }> = [
+        {
+          candidate: {
+            routeKey: "inst-1::model-alpha",
+            instanceId: "inst-1",
+            canonicalModelId: "model-alpha",
+            driverKind: "driver-a",
+            billingKind: "subscription",
+            exclusivityGroup: groupName,
+          },
+        },
+        {
+          candidate: {
+            routeKey: "inst-2::model-beta",
+            instanceId: "inst-2",
+            canonicalModelId: "model-beta",
+            driverKind: "driver-a",
+            billingKind: "subscription",
+            exclusivityGroup: groupName,
+          },
+        },
+      ];
+
+      // With empty pinnedInstanceByGroup: must not read Object.prototype[groupName].trim()
+      const filteredEmpty = filterByExclusivityGroup(
+        candidates.map((c) => ({
+          routeKey: c.candidate.routeKey,
+          instanceId: c.candidate.instanceId,
+          exclusivityGroup: groupName,
+        })),
+        {
+          source: { instanceId: "inst-1", exclusivityGroup: groupName },
+          pinnedInstanceByGroup: {},
+        },
+      );
+      expect(filteredEmpty.eligible.map((c) => c.instanceId)).toEqual(["inst-1"]);
+      expect(filteredEmpty.excluded.map((e) => e.reason)).toEqual(["same_exclusivity_group_as_source"]);
+
+      const scoredEmpty = scoreRouteCandidates({
+        candidates,
+        exclusivity: {
+          source: { instanceId: "inst-1", exclusivityGroup: groupName },
+          pinnedInstanceByGroup: {},
+        },
+      });
+      expect(scoredEmpty.ranked.map((r) => r.candidate.instanceId)).toEqual(["inst-1"]);
+      expect(scoredEmpty.excluded.map((e) => e.reason)).toEqual(["same_exclusivity_group_as_source"]);
+
+      const verifiedEmpty = verifyFinalRouteSelection({
+        selectedInstanceId: "inst-1",
+        selectedExclusivityGroup: groupName,
+        authoritativeProducerInstanceId: "inst-1",
+        producerExclusivityGroup: groupName,
+        pinnedInstanceByGroup: {},
+      });
+      expect(verifiedEmpty).toEqual({ ok: true, effectiveGroup: groupName });
+
+      // With explicit own entry using Object.fromEntries (works safely even for "__proto__")
+      const pinnedOwn = Object.fromEntries([[groupName, "inst-2"]]) as Record<string, string>;
+      const conflictScored = scoreRouteCandidates({
+        candidates,
+        exclusivity: {
+          source: { instanceId: "inst-1", exclusivityGroup: groupName },
+          pinnedInstanceByGroup: pinnedOwn,
+        },
+      });
+      expect(conflictScored.selected).toBeNull();
+      expect(conflictScored.excluded.map((e) => e.reason)).toEqual([
+        "pinned_source_exclusivity_conflict",
+        "pinned_source_exclusivity_conflict",
+      ]);
+
+      const verifiedConflict = verifyFinalRouteSelection({
+        selectedInstanceId: "inst-2",
+        selectedExclusivityGroup: groupName,
+        authoritativeProducerInstanceId: "inst-1",
+        producerExclusivityGroup: groupName,
+        pinnedInstanceByGroup: pinnedOwn,
+      });
+      expect(verifiedConflict).toMatchObject({
+        ok: false,
+        reason: "pinned_source_exclusivity_conflict",
+        exclusivityGroup: groupName,
+      });
+    },
+  );
 });

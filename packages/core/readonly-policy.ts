@@ -836,36 +836,69 @@ export function buildCritiqueReworkPrompt(
   return lines.join("\n");
 }
 
-/**
- * Parses strict Critique JSON.
- * Always returns parsed objects when `verdict === "reject_draft"` or `requiresRollback === true`
- * (even if summary/findings/binding fields are malformed) so Priority 1 rejection checks always run
- * before binding-triple mismatch handling.
- */
-export function parseReadOnlyCritiqueResponse(raw: string): ParsedRawCritiqueResponse | null {
-  const trimmedOuter = raw.trim();
-  if (!trimmedOuter) return null;
-  const fenceMatch = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmedOuter);
-  const candidate = fenceMatch ? fenceMatch[1]!.trim() : trimmedOuter;
+const CRITIQUE_REJECT_FALLBACK_RE = /"verdict"\s*:\s*"reject_draft"/i;
+const CRITIQUE_ROLLBACK_FALLBACK_RE = /"requiresRollback"\s*:\s*(?:true|"true")/i;
+const CRITIQUE_DECISION_FALLBACK_RE = /"verdict"\s*:\s*"(approve|revise|reject_draft)"/i;
+const CRITIQUE_ATTEMPT_ID_RE = /"attemptId"\s*:\s*"/;
+const CRITIQUE_DIGEST_RE = /"evidenceDigest"\s*:\s*"/;
+const CRITIQUE_SUMMARY_RE = /"summary"\s*:\s*"/;
+const CRITIQUE_GEN_RE = /"verificationGeneration"\s*:\s*(-?\d+(?:\.\d+)?)/;
 
-  let parsed: Record<string, unknown>;
+function parseRollbackFlag(value: unknown): boolean {
+  if (value === true) return true;
+  return typeof value === "string" && value.trim().toLowerCase() === "true";
+}
+
+function tryParseJsonRecord(candidate: string): Record<string, unknown> | null {
   try {
     const json = JSON.parse(candidate) as unknown;
     if (!json || typeof json !== "object" || Array.isArray(json)) return null;
-    parsed = json as Record<string, unknown>;
+    return json as Record<string, unknown>;
   } catch {
     return null;
   }
+}
 
-  const rawVerdict = typeof parsed.verdict === "string" ? parsed.verdict.trim() : "";
-  if (!VALID_CRITIQUE_DECISIONS.has(rawVerdict)) return null;
-  const verdict = rawVerdict as CritiqueVerdictDecision;
+function tryExtractCritiqueJsonObject(
+  trimmedOuter: string,
+): { parsed: Record<string, unknown>; strictContainer: boolean } | null {
+  const wholeFence = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmedOuter);
+  const directCandidate = wholeFence ? wholeFence[1]!.trim() : trimmedOuter;
+  const directParsed = tryParseJsonRecord(directCandidate);
+  if (directParsed) return { parsed: directParsed, strictContainer: true };
 
-  if (parsed.requiresRollback !== undefined && typeof parsed.requiresRollback !== "boolean") {
-    return null;
+  const embeddedFence = /```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```/i.exec(trimmedOuter);
+  if (embeddedFence) {
+    const fenceParsed = tryParseJsonRecord(embeddedFence[1]!.trim());
+    if (fenceParsed) return { parsed: fenceParsed, strictContainer: false };
   }
-  const requiresRollback = parsed.requiresRollback === true;
-  const isRejectOrRollback = verdict === "reject_draft" || requiresRollback;
+
+  const firstBrace = trimmedOuter.indexOf("{");
+  const lastBrace = trimmedOuter.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const slicedParsed = tryParseJsonRecord(trimmedOuter.slice(firstBrace, lastBrace + 1));
+    if (slicedParsed) return { parsed: slicedParsed, strictContainer: false };
+  }
+  return null;
+}
+
+function normalizeCritiqueFindings(rawFindings: unknown): string[] {
+  if (!Array.isArray(rawFindings)) return [];
+  return rawFindings
+    .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+    .map((f) => f.trim().slice(0, 400))
+    .slice(0, 12);
+}
+
+function buildPriority1CritiqueFromObject(
+  parsed: Record<string, unknown>,
+  rawVerdict: string,
+  requiresRollback: boolean,
+): ParsedRawCritiqueResponse {
+  let verdict: CritiqueVerdictDecision = "reject_draft";
+  if (VALID_CRITIQUE_DECISIONS.has(rawVerdict)) {
+    verdict = rawVerdict as CritiqueVerdictDecision;
+  }
 
   const attemptId = typeof parsed.attemptId === "string" ? parsed.attemptId : undefined;
   const evidenceDigest = typeof parsed.evidenceDigest === "string" ? parsed.evidenceDigest : undefined;
@@ -873,20 +906,9 @@ export function parseReadOnlyCritiqueResponse(raw: string): ParsedRawCritiqueRes
     typeof parsed.verificationGeneration === "number" && Number.isFinite(parsed.verificationGeneration)
       ? parsed.verificationGeneration
       : undefined;
-
-  if (!isRejectOrRollback) {
-    if (typeof parsed.summary !== "string" || !parsed.summary.trim()) return null;
-    if (parsed.findings !== undefined && !Array.isArray(parsed.findings)) return null;
-    if (Array.isArray(parsed.findings) && parsed.findings.some((f) => typeof f !== "string")) return null;
-  }
-
   const rawSummary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
-  const summary = (rawSummary || (isRejectOrRollback ? "Critique rejected draft." : "")).slice(0, 600);
-  const rawFindings = Array.isArray(parsed.findings) ? parsed.findings : [];
-  const findings = rawFindings
-    .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
-    .map((f) => f.trim().slice(0, 400))
-    .slice(0, 12);
+  const summary = (rawSummary || "Critique rejected draft.").slice(0, 600);
+  const findings = normalizeCritiqueFindings(parsed.findings);
 
   return {
     verdict,
@@ -897,4 +919,122 @@ export function parseReadOnlyCritiqueResponse(raw: string): ParsedRawCritiqueRes
     summary,
     findings,
   };
+}
+
+function extractJsonStringFieldFallback(raw: string, fieldRe: RegExp): string | undefined {
+  const match = fieldRe.exec(raw);
+  if (!match) return undefined;
+  const start = match.index + match[0].length;
+  let escaped = false;
+  for (let i = start; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      const literal = raw.slice(start - 1, i + 1);
+      try {
+        const decoded = JSON.parse(literal) as unknown;
+        return typeof decoded === "string" ? decoded : raw.slice(start, i);
+      } catch {
+        return raw.slice(start, i);
+      }
+    }
+  }
+  return undefined;
+}
+
+function scanPriority1CritiqueFallback(raw: string): ParsedRawCritiqueResponse | null {
+  const hasReject = CRITIQUE_REJECT_FALLBACK_RE.test(raw);
+  const hasRollback = CRITIQUE_ROLLBACK_FALLBACK_RE.test(raw);
+  if (!hasReject && !hasRollback) return null;
+
+  let verdict: CritiqueVerdictDecision = "reject_draft";
+  if (!hasReject) {
+    const decisionMatch = CRITIQUE_DECISION_FALLBACK_RE.exec(raw);
+    if (decisionMatch?.[1]) {
+      verdict = decisionMatch[1].toLowerCase() as CritiqueVerdictDecision;
+    }
+  }
+
+  const attemptId = extractJsonStringFieldFallback(raw, CRITIQUE_ATTEMPT_ID_RE);
+  const evidenceDigest = extractJsonStringFieldFallback(raw, CRITIQUE_DIGEST_RE);
+  const rawSummary = extractJsonStringFieldFallback(raw, CRITIQUE_SUMMARY_RE);
+  const genMatch = CRITIQUE_GEN_RE.exec(raw);
+  const parsedGen = genMatch?.[1] !== undefined ? Number(genMatch[1]) : undefined;
+  const verificationGeneration =
+    parsedGen !== undefined && Number.isFinite(parsedGen) ? parsedGen : undefined;
+
+  return {
+    verdict,
+    requiresRollback: hasRollback,
+    ...(attemptId !== undefined ? { attemptId } : {}),
+    ...(evidenceDigest !== undefined ? { evidenceDigest } : {}),
+    ...(verificationGeneration !== undefined ? { verificationGeneration } : {}),
+    summary: (rawSummary?.trim() || "Critique rejected draft.").slice(0, 600),
+    findings: [],
+  };
+}
+
+function parseStrictNonRejectCritiqueObject(
+  parsed: Record<string, unknown>,
+  rawVerdict: string,
+): ParsedRawCritiqueResponse | null {
+  if (!VALID_CRITIQUE_DECISIONS.has(rawVerdict)) return null;
+  if (parsed.requiresRollback !== undefined && typeof parsed.requiresRollback !== "boolean") {
+    return null;
+  }
+  if (typeof parsed.summary !== "string" || !parsed.summary.trim()) return null;
+  if (parsed.findings !== undefined && !Array.isArray(parsed.findings)) return null;
+  if (Array.isArray(parsed.findings) && parsed.findings.some((f) => typeof f !== "string")) return null;
+
+  const attemptId = typeof parsed.attemptId === "string" ? parsed.attemptId : undefined;
+  const evidenceDigest = typeof parsed.evidenceDigest === "string" ? parsed.evidenceDigest : undefined;
+  const verificationGeneration =
+    typeof parsed.verificationGeneration === "number" && Number.isFinite(parsed.verificationGeneration)
+      ? parsed.verificationGeneration
+      : undefined;
+
+  return {
+    verdict: rawVerdict as CritiqueVerdictDecision,
+    requiresRollback: false,
+    ...(attemptId !== undefined ? { attemptId } : {}),
+    ...(evidenceDigest !== undefined ? { evidenceDigest } : {}),
+    ...(verificationGeneration !== undefined ? { verificationGeneration } : {}),
+    summary: parsed.summary.trim().slice(0, 600),
+    findings: normalizeCritiqueFindings(parsed.findings),
+  };
+}
+
+/**
+ * Parses strict Critique JSON with fail-closed Priority 1 rejection/rollback recovery.
+ * Always returns a Priority 1 object when `verdict === "reject_draft"` or
+ * `requiresRollback` is `true` / `"true"` (even in truncated, malformed, or prose-wrapped
+ * output) while keeping non-reject verdicts strictly validated against direct/fenced JSON.
+ */
+export function parseReadOnlyCritiqueResponse(raw: string): ParsedRawCritiqueResponse | null {
+  const trimmedOuter = raw.trim();
+  if (!trimmedOuter) return null;
+
+  const extracted = tryExtractCritiqueJsonObject(trimmedOuter);
+  if (!extracted) {
+    return scanPriority1CritiqueFallback(trimmedOuter);
+  }
+
+  const { parsed, strictContainer } = extracted;
+  const rawVerdict = typeof parsed.verdict === "string" ? parsed.verdict.trim() : "";
+  const requiresRollback = parseRollbackFlag(parsed.requiresRollback);
+  if (rawVerdict.toLowerCase() === "reject_draft" || requiresRollback) {
+    return buildPriority1CritiqueFromObject(parsed, rawVerdict, requiresRollback);
+  }
+
+  if (!strictContainer) {
+    return scanPriority1CritiqueFallback(trimmedOuter);
+  }
+  return parseStrictNonRejectCritiqueObject(parsed, rawVerdict);
 }

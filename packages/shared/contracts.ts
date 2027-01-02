@@ -433,6 +433,7 @@ export type VerificationDegradedReason =
   | "critique_malformed"
   | "critique_stale_binding"
   | "critique_no_distinct_family"
+  | "critique_same_family_returned"
   | "evidence_incomplete";
 
 export interface VerificationReport {
@@ -440,6 +441,7 @@ export interface VerificationReport {
   verdict: VerificationVerdict;
   degradedReason?: VerificationDegradedReason;
   evidenceState?: EvidenceState;
+  workspaceEvidenceRequired?: boolean;
   unverifiedScope?: string[];
   evidenceDigest?: string;
   round: number;

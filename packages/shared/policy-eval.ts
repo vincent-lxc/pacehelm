@@ -548,7 +548,7 @@ export function extractTaskDifficultyProbs(raw: unknown): TaskDifficultyProbs | 
   const out: TaskDifficultyProbs = {};
   let count = 0;
   for (const key of DIFFICULTY_KEYS) {
-    const val = record[key];
+    const val = Object.hasOwn(record, key) ? record[key] : undefined;
     if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
       out[key] = val;
       count += 1;
@@ -562,7 +562,7 @@ function normalizeDifficultyDistribution(
   selectedDifficulty: TaskDifficulty,
 ): Record<TaskDifficulty, number> | null {
   if (!probs) return null;
-  const selectedVal = probs[selectedDifficulty];
+  const selectedVal = Object.hasOwn(probs, selectedDifficulty) ? probs[selectedDifficulty] : undefined;
   if (typeof selectedVal !== "number" || !Number.isFinite(selectedVal) || selectedVal < 0) {
     return null;
   }
@@ -575,7 +575,7 @@ function normalizeDifficultyDistribution(
   let validKeys = 0;
   let sum = 0;
   for (const key of DIFFICULTY_KEYS) {
-    const val = probs[key];
+    const val = Object.hasOwn(probs, key) ? probs[key] : undefined;
     if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
       out[key] = val;
       validKeys += 1;
@@ -596,8 +596,8 @@ function thresholdForTier(
   fallbackMin: number,
   tierMinConfidence?: Partial<Record<TaskDifficulty, number>>,
 ): number {
-  const raw = tierMinConfidence?.[tier] ?? fallbackMin;
-  return clampUnit(raw);
+  const raw = tierMinConfidence && Object.hasOwn(tierMinConfidence, tier) ? tierMinConfidence[tier] : undefined;
+  return clampUnit(raw ?? fallbackMin);
 }
 
 function degradeDifficultyOneStep(difficulty: TaskDifficulty): TaskDifficulty {

@@ -661,6 +661,25 @@ function resolveAuthoritativeEntry(
   return Object.hasOwn(map, instanceId) ? map[instanceId] : undefined;
 }
 
+function resolvePinnedInstanceForGroup(
+  pinnedMap: Readonly<Record<string, string>> | undefined,
+  group: string,
+): string | undefined {
+  if (!pinnedMap || !group || !Object.hasOwn(pinnedMap, group)) return undefined;
+  const raw = pinnedMap[group];
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  return trimmed || undefined;
+}
+
+function readCapabilityAffinity(
+  affinities: Partial<Record<CapabilityDomain, number>> | undefined,
+  domain: CapabilityDomain,
+): number | undefined {
+  if (!affinities || !Object.hasOwn(affinities, domain)) return undefined;
+  const val = affinities[domain];
+  return typeof val === "number" && Number.isFinite(val) ? val : undefined;
+}
+
 function resolveEffectiveExclusivityGroup(
   candidate: { instanceId: string; exclusivityGroup?: string },
   context?: ExclusivityFilterContext,
@@ -714,7 +733,7 @@ function detectPinnedSourceConflictGroup(
 ): string | null {
   if (!sourceGroup) return null;
   const sourceInstanceId = context?.source?.instanceId?.trim() ?? "";
-  const pinned = context?.pinnedInstanceByGroup?.[sourceGroup]?.trim() ?? "";
+  const pinned = resolvePinnedInstanceForGroup(context?.pinnedInstanceByGroup, sourceGroup) ?? "";
   if (sourceInstanceId && pinned && pinned !== sourceInstanceId) {
     return sourceGroup;
   }
@@ -727,7 +746,7 @@ function resolveAnchorForGroup(
   context: ExclusivityFilterContext | undefined,
   sourceGroup: string,
 ): string | undefined {
-  const pinned = context?.pinnedInstanceByGroup?.[group]?.trim();
+  const pinned = resolvePinnedInstanceForGroup(context?.pinnedInstanceByGroup, group);
   if (pinned) return pinned;
   const sourceInstanceId = context?.source?.instanceId?.trim();
   if (sourceGroup === group && sourceInstanceId) return sourceInstanceId;
@@ -746,10 +765,10 @@ function buildInitialGroupAnchors(
     !isCascadeOrCritiqueBoundary(context?.orchestrationBoundary) &&
     context?.allowSameGroupSwitch === true &&
     Boolean(sourceGroup);
-  const anchors: Record<string, string> = {};
+  const anchors: Record<string, string> = Object.create(null) as Record<string, string>;
   for (const candidate of candidates) {
     const group = resolveEffectiveExclusivityGroup(candidate, context);
-    if (!group || anchors[group] || group === conflictGroup) continue;
+    if (!group || Object.hasOwn(anchors, group) || group === conflictGroup) continue;
     if (relaxSourceGroup && group === sourceGroup) continue;
     const anchor = resolveAnchorForGroup(group, candidate.instanceId, context, sourceGroup);
     if (anchor) {
@@ -774,12 +793,12 @@ function evaluateSingleGroupRule(
   if (sourceGroup && sourceGroup === candidateGroup && sourceInstanceId && candidateInstanceId !== sourceInstanceId) {
     return "same_exclusivity_group_as_source";
   }
-  const pinned = context?.pinnedInstanceByGroup?.[candidateGroup]?.trim();
+  const pinned = resolvePinnedInstanceForGroup(context?.pinnedInstanceByGroup, candidateGroup);
   if (pinned) {
     return candidateInstanceId !== pinned ? "not_pinned_instance_in_group" : null;
   }
   if (context?.enforceSingleInstancePerGroup !== false) {
-    const anchor = anchors[candidateGroup];
+    const anchor = Object.hasOwn(anchors, candidateGroup) ? anchors[candidateGroup] : undefined;
     if (anchor && candidateInstanceId !== anchor) {
       return "secondary_instance_in_exclusivity_group";
     }
@@ -924,7 +943,7 @@ export function verifyFinalRouteSelection(
       selectedInstanceId: selectedId,
     };
   }
-  const pinned = input.pinnedInstanceByGroup?.[selectedGroup]?.trim();
+  const pinned = resolvePinnedInstanceForGroup(input.pinnedInstanceByGroup, selectedGroup);
   if (pinned && selectedId !== pinned) {
     return {
       ok: false,
@@ -1500,8 +1519,8 @@ function mergeOptionalCapabilityAffinities(
   let foundAny = false;
   for (const domain of CAPABILITY_DOMAINS) {
     for (const entry of entries) {
-      const val = entry.model.capabilityAffinities?.[domain];
-      if (typeof val === "number" && Number.isFinite(val)) {
+      const val = readCapabilityAffinity(entry.model.capabilityAffinities, domain);
+      if (val !== undefined) {
         merged[domain] = round4(clamp01(val));
         foundAny = true;
         break;
@@ -1617,10 +1636,9 @@ function resolveEffectiveAffinityWeight(
   rawAffinityWeight: number | undefined,
 ): number {
   if (!taskDomain) return 0;
-  const hasAnyPrior = surviving.some((entry) => {
-    const val = entry.model.capabilityAffinities?.[taskDomain];
-    return typeof val === "number" && Number.isFinite(val);
-  });
+  const hasAnyPrior = surviving.some(
+    (entry) => readCapabilityAffinity(entry.model.capabilityAffinities, taskDomain) !== undefined,
+  );
   if (!hasAnyPrior) return 0;
   const defaultWeight = strategy === "speed" ? 0.05 : 0.15;
   if (typeof rawAffinityWeight === "number" && Number.isFinite(rawAffinityWeight) && rawAffinityWeight >= 0) {
@@ -1707,11 +1725,8 @@ export function rankLogicalModels(input: LogicalModelRankingInput): LogicalModel
     let modelLayerScore = modelRaw.modelLayerScore;
     let affinityFit: number | undefined;
     if (effectiveAffinityWeight > 0 && input.taskDomain) {
-      const rawAff = model.capabilityAffinities?.[input.taskDomain];
-      affinityFit =
-        typeof rawAff === "number" && Number.isFinite(rawAff)
-          ? clamp01(rawAff)
-          : NEUTRAL_CAPABILITY_AFFINITY;
+      const rawAff = readCapabilityAffinity(model.capabilityAffinities, input.taskDomain);
+      affinityFit = rawAff !== undefined ? clamp01(rawAff) : NEUTRAL_CAPABILITY_AFFINITY;
       modelLayerScore =
         (1 - effectiveAffinityWeight) * modelLayerScore + effectiveAffinityWeight * affinityFit;
     }

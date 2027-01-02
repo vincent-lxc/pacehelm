@@ -131,6 +131,7 @@ export interface AssertWithinBudgetInput {
     critiqueTokens?: number;
     costUsd?: number;
   };
+  requireCritiqueHeadroom?: boolean;
 }
 
 export interface AssertWithinBudgetResult {
@@ -162,7 +163,10 @@ export function assertWithinBudget(input: AssertWithinBudgetInput): AssertWithin
     exceededReason = "task_deadline_exceeded";
   } else if (next.totalModelCalls > policy.maxTotalModelCalls) {
     exceededReason = "max_total_model_calls";
-  } else if (next.critiqueTokens > policy.maxCritiqueTokens) {
+  } else if (
+    next.critiqueTokens > policy.maxCritiqueTokens ||
+    (input.requireCritiqueHeadroom === true && next.critiqueTokens >= policy.maxCritiqueTokens)
+  ) {
     exceededReason = "max_critique_tokens";
   } else if (next.totalTokens > policy.maxTotalTokens) {
     exceededReason = "max_total_tokens";
@@ -365,15 +369,25 @@ export function evaluateCardAcceptanceEligibility(card: IsolatedTaskCardState): 
     };
   }
   const report = card.verificationReport;
-  if (!report || report.verdict !== "pass") {
+  if (report?.verdict !== "pass") {
     return {
       eligible: false,
       code: "degraded_or_incomplete_evidence",
       reason: "Verification report is missing, failed, or degraded.",
     };
   }
+  if (report.unverifiedScope?.length) {
+    return {
+      eligible: false,
+      code: "degraded_or_incomplete_evidence",
+      reason: "Verification report contains unverified scope.",
+    };
+  }
   const effectiveEvidence: EvidenceState | undefined = report.evidenceState;
-  if (effectiveEvidence !== "complete") {
+  const evidenceAcceptable =
+    effectiveEvidence === "complete" ||
+    (effectiveEvidence === "unavailable" && report.workspaceEvidenceRequired === false);
+  if (!evidenceAcceptable) {
     return {
       eligible: false,
       code: "degraded_or_incomplete_evidence",
@@ -382,7 +396,6 @@ export function evaluateCardAcceptanceEligibility(card: IsolatedTaskCardState): 
   }
   if (card.orchestrationMode === "critique") {
     const validBoundApprove =
-      Boolean(cv) &&
       cv?.verdict === "approve" &&
       cv.requiresRollback !== true &&
       cv.diagnosticCode !== MALFORMED_CONFLICTING_CRITIQUE_VERDICT &&
@@ -1811,14 +1824,20 @@ export class SessionLifecycleEngine {
       return currentSnap;
     }
 
-    if (report.verdict === "fail") {
+    const workspaceEvidenceRequired = requireDiff || Boolean(cwd);
+    const annotatedReport: VerificationReport = {
+      ...report,
+      workspaceEvidenceRequired,
+    };
+
+    if (annotatedReport.verdict === "fail") {
       return this.handleVerificationFailure({
         botId,
         mainThreadId,
         workerThreadId,
         currentSnap,
         currentCard,
-        report,
+        report: annotatedReport,
         tier,
         nextRound,
         maxAutoFixRounds,
@@ -1842,29 +1861,30 @@ export class SessionLifecycleEngine {
     };
 
     const hasIncompleteEvidence =
-      report.evidenceState === "incomplete" ||
-      (report.evidenceState === "unavailable" && (requireDiff || Boolean(cwd)));
+      annotatedReport.evidenceState === "incomplete" ||
+      (annotatedReport.evidenceState === "unavailable" && workspaceEvidenceRequired) ||
+      Boolean(annotatedReport.unverifiedScope?.length);
 
-    if (report.verdict === "degraded" || hasIncompleteEvidence) {
+    if (annotatedReport.verdict === "degraded" || hasIncompleteEvidence) {
       // L2 audit degraded or evidence incomplete: retain worker for explicit manual exception review without auto-completion.
       const effectiveReport: VerificationReport =
-        report.verdict === "degraded"
-          ? report
+        annotatedReport.verdict === "degraded"
+          ? annotatedReport
           : {
-              ...report,
+              ...annotatedReport,
               verdict: "degraded",
-              degradedReason: report.degradedReason ?? "evidence_incomplete",
+              degradedReason: annotatedReport.degradedReason ?? "evidence_incomplete",
               evidenceDigest: computeVerificationEvidenceDigest({
-                tier: report.tier,
-                round: report.round,
+                tier: annotatedReport.tier,
+                round: annotatedReport.round,
                 verdict: "degraded",
-                evidenceState: report.evidenceState ?? "incomplete",
-                unverifiedScope: report.unverifiedScope,
+                evidenceState: annotatedReport.evidenceState ?? "incomplete",
+                unverifiedScope: annotatedReport.unverifiedScope,
                 changedFiles: [],
                 deletedFiles: [],
-                checks: report.checks,
-                summary: report.summary,
-                gaps: report.gaps,
+                checks: annotatedReport.checks,
+                summary: annotatedReport.summary,
+                gaps: annotatedReport.gaps,
               }),
             };
       const degradedSummary = (summaryText.trim() || currentCard.summary || "Isolated execution completed.").slice(0, 3_500);
@@ -1927,7 +1947,7 @@ export class SessionLifecycleEngine {
         },
         summary,
         workerThreadId,
-        report,
+        report: annotatedReport,
         now: doneNow,
         baseTurns: currentSnap.turnsSinceFreshOrCompact,
         postNotice: postNoticeOnPass,
@@ -1955,7 +1975,7 @@ export class SessionLifecycleEngine {
           verificationGeneration: gen,
           taskBudgetLedger: ensureLedger(currentCard, doneNow),
         },
-        report,
+        report: annotatedReport,
         summary,
         userRequirements,
         acceptanceCriteria,
@@ -1982,7 +2002,7 @@ export class SessionLifecycleEngine {
       verificationGeneration: gen,
       status: "awaiting_acceptance",
       verificationTier: "full_signoff",
-      verificationReport: report,
+      verificationReport: annotatedReport,
       acceptanceMode: "standard",
       summary: summary.slice(0, 400),
       updatedAt: doneNow,
@@ -1990,8 +2010,8 @@ export class SessionLifecycleEngine {
     const awaitDecision: SessionLifecycleDecision = {
       at: doneNow,
       layer: "layer0",
-      provider: report.auditorProvider,
-      ...(report.auditorModel ? { model: report.auditorModel } : {}),
+      provider: annotatedReport.auditorProvider,
+      ...(annotatedReport.auditorModel ? { model: annotatedReport.auditorModel } : {}),
       latencyMs: 0,
       intentClarity: "clear_actionable",
       clarityP: 1,
@@ -2208,6 +2228,7 @@ export class SessionLifecycleEngine {
       policy: effectiveBudgetPolicy,
       nowMs: doneNow,
       delta: { modelCalls: 1 },
+      requireCritiqueHeadroom: true,
     });
     if (!preBudget.ok) {
       return this.settleCritiqueAwaitingFix({
@@ -2338,6 +2359,18 @@ export class SessionLifecycleEngine {
         costUsd: sanitizeNonNegFinite(critiqueResult?.usage?.costUsd),
       },
     });
+
+    const normalizedProducerFamily = producerFamily?.trim().toLowerCase();
+    const normalizedCriticFamily = critiqueResult?.modelFamily?.trim().toLowerCase();
+    if (
+      !failureReason &&
+      orch.critique.requireDistinctFamily &&
+      normalizedProducerFamily &&
+      normalizedCriticFamily &&
+      normalizedCriticFamily === normalizedProducerFamily
+    ) {
+      failureReason = "critique_same_family_returned";
+    }
 
     const parsedRaw = critiqueResult?.text ? parseReadOnlyCritiqueResponse(critiqueResult.text) : null;
     const outcome = evaluateCritiqueVerdict({
@@ -2721,6 +2754,7 @@ export class SessionLifecycleEngine {
       ...(effectiveDifficulty ? { taskDifficulty: effectiveDifficulty } : {}),
       ...(effectiveDifficultyP !== undefined ? { taskDifficultyP: effectiveDifficultyP } : {}),
       cascadeHops: nextHop,
+      orchestrationBoundary: "cascade_hop",
       cascadedFromModel: escalation.fromModel,
       cascadedFromTier: escalation.fromTier,
       cascadeReason: escalation.reason,

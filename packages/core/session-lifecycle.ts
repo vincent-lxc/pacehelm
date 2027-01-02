@@ -215,15 +215,18 @@ export const AcceptIsolatedBodySchema = z.strictObject({
 });
 export type AcceptIsolatedBody = z.infer<typeof AcceptIsolatedBodySchema>;
 
+const BROADCAST_FILE_URI_RE = /\bfile:\/\/[^\s"'`),;\]]+/gi;
 const BROADCAST_POSIX_ABS_PATH_RE =
-  /(?:^|[\s"'`(=[])(\/(?:Users|home|data|root|var|tmp|etc|opt|private|mnt|srv|work)\/[^\s"'`),;\]]+)/g;
+  /(^|[\s"'`(=[{,:;])(\/[^\s"'`),;\]/\\:*?<>|]+\/[^\s"'`),;\]]+)/g;
 const BROADCAST_WIN_ABS_PATH_RE = /\b[A-Za-z]:[\\/][^\s"'`),;\]]+/g;
 
 function redactBroadcastText(raw: string, maxChars: number): string {
   const withoutCodeBlocks = raw.replace(/```[\s\S]*?```/g, "[CODE_REDACTED]");
   const withoutSecrets = redactSensitiveText(withoutCodeBlocks);
-  const withoutPosix = withoutSecrets.replace(BROADCAST_POSIX_ABS_PATH_RE, (match, p: string) =>
-    match.slice(0, match.length - p.length) + "[PATH_REDACTED]",
+  const withoutFileUris = withoutSecrets.replace(BROADCAST_FILE_URI_RE, "[PATH_REDACTED]");
+  const withoutPosix = withoutFileUris.replace(
+    BROADCAST_POSIX_ABS_PATH_RE,
+    (_match, prefix: string) => `${prefix}[PATH_REDACTED]`,
   );
   const withoutWin = withoutPosix.replace(BROADCAST_WIN_ABS_PATH_RE, "[PATH_REDACTED]");
   return withoutWin.replace(/\s+/g, " ").trim().slice(0, maxChars);
@@ -947,16 +950,27 @@ async function handleThreadActionRoute(
   if (!payload) return true;
   switch (path) {
     case "/api/ext/session-lifecycle/skip-clarify":
-      return ctx.json(ctx.res, 200, { snapshot: await engine.skipClarifyAndExecute(payload.botId, payload.threadId) });
+      return ctx.json(ctx.res, 200, {
+        snapshot: projectLifecycleSnapshotForBroadcast(await engine.skipClarifyAndExecute(payload.botId, payload.threadId)),
+      });
     case "/api/ext/session-lifecycle/stop-isolated":
-      return ctx.json(ctx.res, 200, { snapshot: await engine.stopIsolated(payload.botId, payload.threadId) });
+      return ctx.json(ctx.res, 200, {
+        snapshot: projectLifecycleSnapshotForBroadcast(await engine.stopIsolated(payload.botId, payload.threadId)),
+      });
     case "/api/ext/session-lifecycle/abandon-isolated":
-      return ctx.json(ctx.res, 200, { snapshot: engine.abandonIsolated(payload.botId, payload.threadId) });
+      return ctx.json(ctx.res, 200, {
+        snapshot: projectLifecycleSnapshotForBroadcast(engine.abandonIsolated(payload.botId, payload.threadId)),
+      });
     case "/api/ext/session-lifecycle/verify-isolated":
-      return ctx.json(ctx.res, 200, { snapshot: await engine.reverifyIsolated(payload.botId, payload.threadId) });
+      return ctx.json(ctx.res, 200, {
+        snapshot: projectLifecycleSnapshotForBroadcast(await engine.reverifyIsolated(payload.botId, payload.threadId)),
+      });
     case "/api/ext/session-lifecycle/undo-fresh": {
       const result = await engine.undoAutoFresh(payload.botId, payload.threadId);
-      return ctx.json(ctx.res, result.ok ? 200 : 409, result);
+      return ctx.json(ctx.res, result.ok ? 200 : 409, {
+        ...result,
+        snapshot: projectLifecycleSnapshotForBroadcast(result.snapshot),
+      });
     }
     default:
       return false;
