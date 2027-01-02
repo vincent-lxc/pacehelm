@@ -2,11 +2,17 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import {
   ROUTING_STRATEGIES,
+  redactSensitiveText,
+  type CritiqueVerdict,
   type FeatureEvalContextMode,
   type FeatureEvalTargetKind,
+  type GitTrustMode,
   type HarnessCatalogModel,
   type HarnessPolicyBundle,
   type HarnessThreadRuntimeContext,
+  type IsolatedTaskCardState,
+  type ReadOnlyCritiqueInput,
+  type ReadOnlyCritiqueResult,
   type RetryReadOnlyReplyErrorStatus,
   type RetryReadOnlyReplyInput,
   type RetryReadOnlyReplyResult,
@@ -18,6 +24,8 @@ import {
   type ThreadLifecycleSnapshot,
   type TurnExecutionPolicy,
   type WorkerResolvedRoute,
+  type WorkspaceIsolationHooks,
+  type WorkspaceRollbackReceipt,
 } from "../shared/contracts.ts";
 import {
   buildExecutionTraceSummary,
@@ -91,6 +99,9 @@ export interface SessionLifecycleHostDeps {
   getThreadRuntime?: (botId: string, threadId: string) => HarnessThreadRuntimeContext | undefined;
   hasWorkspaceDiff: (botId: string, threadId: string) => boolean;
   getWorkspaceDir?: (botId: string, threadId: string) => string | undefined;
+  gitTrustMode?: GitTrustMode;
+  getAuthorizedExternalPaths?: (botId: string, threadId: string) => readonly string[] | undefined;
+  workspaceIsolation?: WorkspaceIsolationHooks;
   isThreadBusy?: (botId: string, threadId: string) => boolean;
   isWorkerAlive?: (botId: string, workerThreadId: string) => boolean;
   hasWorkerTask?: (botId: string, workerThreadId: string) => boolean;
@@ -100,6 +111,9 @@ export interface SessionLifecycleHostDeps {
     prompt: string;
     timeoutMs: number;
   }) => Promise<{ text: string; provider: string; model?: string } | null>;
+  runReadOnlyCritique?: (input: ReadOnlyCritiqueInput) => Promise<ReadOnlyCritiqueResult | null>;
+  resolveTrustedActorId?: (auth: unknown) => string | undefined;
+  enableManualDegradedExceptionConfirmation?: boolean;
   filterCascadeCandidates?: (input: {
     botId: string;
     threadId: string;
@@ -193,6 +207,167 @@ const ThreadActionBodySchema = z.strictObject({
   threadId: z.string().trim().min(1).max(200),
 });
 
+export const AcceptIsolatedBodySchema = z.strictObject({
+  botId: z.string().trim().min(1).max(200),
+  threadId: z.string().trim().min(1).max(200),
+  acceptDegradedException: z.literal(true).optional(),
+  reason: z.string().trim().min(1).max(400).optional(),
+});
+export type AcceptIsolatedBody = z.infer<typeof AcceptIsolatedBodySchema>;
+
+const BROADCAST_POSIX_ABS_PATH_RE =
+  /(?:^|[\s"'`(=[])(\/(?:Users|home|data|root|var|tmp|etc|opt|private|mnt|srv|work)\/[^\s"'`),;\]]+)/g;
+const BROADCAST_WIN_ABS_PATH_RE = /\b[A-Za-z]:[\\/][^\s"'`),;\]]+/g;
+
+function redactBroadcastText(raw: string, maxChars: number): string {
+  const withoutCodeBlocks = raw.replace(/```[\s\S]*?```/g, "[CODE_REDACTED]");
+  const withoutSecrets = redactSensitiveText(withoutCodeBlocks);
+  const withoutPosix = withoutSecrets.replace(BROADCAST_POSIX_ABS_PATH_RE, (match, p: string) =>
+    match.slice(0, match.length - p.length) + "[PATH_REDACTED]",
+  );
+  const withoutWin = withoutPosix.replace(BROADCAST_WIN_ABS_PATH_RE, "[PATH_REDACTED]");
+  return withoutWin.replace(/\s+/g, " ").trim().slice(0, maxChars);
+}
+
+function projectCritiqueVerdictForBroadcast(verdict: CritiqueVerdict): CritiqueVerdict {
+  const statusSummary = redactBroadcastText(verdict.diagnosticCode ?? verdict.verdict, 80);
+  return {
+    verdict: verdict.verdict,
+    ...(verdict.requiresRollback !== undefined ? { requiresRollback: verdict.requiresRollback } : {}),
+    attemptId: verdict.attemptId,
+    evidenceDigest: verdict.evidenceDigest,
+    verificationGeneration: verdict.verificationGeneration,
+    criticProvider: redactBroadcastText(verdict.criticProvider, 64),
+    ...(verdict.criticModel ? { criticModel: redactBroadcastText(verdict.criticModel, 120) } : {}),
+    ...(verdict.criticFamily ? { criticFamily: redactBroadcastText(verdict.criticFamily, 64) } : {}),
+    summary: statusSummary,
+    findings: [],
+    ...(verdict.diagnosticCode ? { diagnosticCode: redactBroadcastText(verdict.diagnosticCode, 80) } : {}),
+    ...(verdict.bindingMismatchFields ? { bindingMismatchFields: [...verdict.bindingMismatchFields] } : {}),
+    evaluatedAt: verdict.evaluatedAt,
+  };
+}
+
+function projectRollbackReceiptForBroadcast(receipt: WorkspaceRollbackReceipt): WorkspaceRollbackReceipt {
+  return {
+    attemptId: receipt.attemptId,
+    status: receipt.status,
+    ...(receipt.reason ? { reason: redactBroadcastText(receipt.reason, 120) } : {}),
+    at: receipt.at,
+  };
+}
+
+/** Whitelist-projects and redacts IsolatedTaskCardState before broadcasting over lifecycle.state. */
+export function projectIsolatedCardForBroadcast(card: IsolatedTaskCardState): IsolatedTaskCardState {
+  const projected: IsolatedTaskCardState = {
+    mainThreadId: card.mainThreadId,
+    workerThreadId: card.workerThreadId,
+    brief: redactBroadcastText(card.brief, 1_000),
+    ...(card.triggerText !== undefined ? { triggerText: redactBroadcastText(card.triggerText, 400) } : {}),
+    ...(card.executionKind !== undefined ? { executionKind: card.executionKind } : {}),
+    ...(card.startedAt !== undefined ? { startedAt: card.startedAt } : {}),
+    status: card.status,
+    ...(card.checklist !== undefined
+      ? { checklist: card.checklist === null ? null : redactBroadcastText(card.checklist, 600) }
+      : {}),
+    recentSteps: card.recentSteps.slice(-8).map((s) => redactBroadcastText(s, 200)),
+    ...(card.blockerSummary !== undefined ? { blockerSummary: redactBroadcastText(card.blockerSummary, 300) } : {}),
+    ...(card.summary !== undefined ? { summary: redactBroadcastText(card.summary, 400) } : {}),
+    ...(card.verificationTier !== undefined ? { verificationTier: card.verificationTier } : {}),
+    ...(card.verificationRound !== undefined ? { verificationRound: card.verificationRound } : {}),
+    ...(card.verificationReport !== undefined
+      ? {
+          verificationReport:
+            card.verificationReport === null
+              ? null
+              : {
+                  ...card.verificationReport,
+                  summary: redactBroadcastText(card.verificationReport.summary, 300),
+                  checks: card.verificationReport.checks.map((chk) => ({
+                    id: chk.id,
+                    label: redactBroadcastText(chk.label, 120),
+                    category: chk.category,
+                    status: chk.status,
+                    ...(chk.detail !== undefined ? { detail: redactBroadcastText(chk.detail, 220) } : {}),
+                  })),
+                  gaps: card.verificationReport.gaps.map((g) => redactBroadcastText(g, 220)),
+                  ...(card.verificationReport.unverifiedScope
+                    ? {
+                        unverifiedScope: card.verificationReport.unverifiedScope.map((u) =>
+                          redactBroadcastText(u, 220),
+                        ),
+                      }
+                    : {}),
+                },
+        }
+      : {}),
+    ...(card.acceptanceCriteria !== undefined
+      ? { acceptanceCriteria: card.acceptanceCriteria.map((c) => redactBroadcastText(c, 200)) }
+      : {}),
+    ...(card.routeModel !== undefined ? { routeModel: card.routeModel } : {}),
+    ...(card.routeEffort !== undefined ? { routeEffort: card.routeEffort } : {}),
+    ...(card.routeVariant !== undefined ? { routeVariant: card.routeVariant } : {}),
+    ...(card.routeTier !== undefined ? { routeTier: card.routeTier } : {}),
+    ...(card.routeInstanceId !== undefined ? { routeInstanceId: card.routeInstanceId } : {}),
+    ...(card.cascadeHops !== undefined ? { cascadeHops: card.cascadeHops } : {}),
+    ...(card.cascadedFromModel !== undefined ? { cascadedFromModel: card.cascadedFromModel } : {}),
+    ...(card.cascadedFromTier !== undefined ? { cascadedFromTier: card.cascadedFromTier } : {}),
+    ...(card.cascadeReason !== undefined ? { cascadeReason: redactBroadcastText(card.cascadeReason, 160) } : {}),
+    ...(card.cascadeHistory !== undefined ? { cascadeHistory: card.cascadeHistory.map((h) => ({ ...h, reason: redactBroadcastText(h.reason, 120) })) } : {}),
+    ...(card.taskDifficulty !== undefined ? { taskDifficulty: card.taskDifficulty } : {}),
+    ...(card.taskDifficultyP !== undefined ? { taskDifficultyP: card.taskDifficultyP } : {}),
+    ...(card.taskDifficultyProbs !== undefined ? { taskDifficultyProbs: { ...card.taskDifficultyProbs } } : {}),
+    ...(card.attemptId !== undefined ? { attemptId: card.attemptId } : {}),
+    ...(card.verificationGeneration !== undefined ? { verificationGeneration: card.verificationGeneration } : {}),
+    ...(card.orchestrationMode !== undefined ? { orchestrationMode: card.orchestrationMode } : {}),
+    ...(card.orchestrationBoundary !== undefined ? { orchestrationBoundary: card.orchestrationBoundary } : {}),
+    ...(card.critiqueRounds !== undefined ? { critiqueRounds: card.critiqueRounds } : {}),
+    ...(card.critiqueVerdict !== undefined
+      ? {
+          critiqueVerdict:
+            card.critiqueVerdict === null ? null : projectCritiqueVerdictForBroadcast(card.critiqueVerdict),
+        }
+      : {}),
+    ...(card.taskBudgetLedger !== undefined ? { taskBudgetLedger: { ...card.taskBudgetLedger } } : {}),
+    ...(card.rollbackReceipt !== undefined
+      ? {
+          rollbackReceipt:
+            card.rollbackReceipt === null ? null : projectRollbackReceiptForBroadcast(card.rollbackReceipt),
+        }
+      : {}),
+    ...(card.acceptanceMode !== undefined ? { acceptanceMode: card.acceptanceMode } : {}),
+    ...(card.manualExceptionAudit !== undefined
+      ? {
+          manualExceptionAudit: {
+            acceptedAt: card.manualExceptionAudit.acceptedAt,
+            confirmedBy: redactBroadcastText(card.manualExceptionAudit.confirmedBy, 120),
+            ...(card.manualExceptionAudit.reason !== undefined
+              ? { reason: redactBroadcastText(card.manualExceptionAudit.reason, 200) }
+              : {}),
+            ...(card.manualExceptionAudit.previousVerdict !== undefined
+              ? { previousVerdict: card.manualExceptionAudit.previousVerdict }
+              : {}),
+            ...(card.manualExceptionAudit.previousEvidenceState !== undefined
+              ? { previousEvidenceState: card.manualExceptionAudit.previousEvidenceState }
+              : {}),
+          },
+        }
+      : {}),
+    ...(card.workspaceFrozen !== undefined ? { workspaceFrozen: card.workspaceFrozen } : {}),
+    updatedAt: card.updatedAt,
+  };
+  return projected;
+}
+
+/** Whitelist-projects a ThreadLifecycleSnapshot for external broadcast/state responses. */
+export function projectLifecycleSnapshotForBroadcast(snapshot: ThreadLifecycleSnapshot): ThreadLifecycleSnapshot {
+  if (!snapshot.isolatedTask) return snapshot;
+  return {
+    ...snapshot,
+    isolatedTask: projectIsolatedCardForBroadcast(snapshot.isolatedTask),
+  };
+}
+
 export const SESSION_LIFECYCLE_RETRY_WITH_MODEL_PATH = "/api/ext/session-lifecycle/retry-with-model" as const;
 export const SESSION_LIFECYCLE_LOCAL_USAGE_PATH = "/api/ext/session-lifecycle/local-usage" as const;
 export const FEATURE_EVAL_ASSIGNMENTS_PATH = "/api/ext/feature-eval/assignments" as const;
@@ -282,10 +457,10 @@ const THREAD_ACTION_PATHS = new Set([
   "/api/ext/session-lifecycle/skip-clarify",
   "/api/ext/session-lifecycle/stop-isolated",
   "/api/ext/session-lifecycle/abandon-isolated",
-  "/api/ext/session-lifecycle/accept-isolated",
   "/api/ext/session-lifecycle/verify-isolated",
   "/api/ext/session-lifecycle/undo-fresh",
 ]);
+const ACCEPT_ISOLATED_PATH = "/api/ext/session-lifecycle/accept-isolated" as const;
 
 function normalizeRetryErrorStatus(rawStatus: unknown): RetryReadOnlyReplyErrorStatus | null {
   if (rawStatus === 400 || rawStatus === 404 || rawStatus === 409) {
@@ -515,7 +690,9 @@ function handleStateRoute(
     return ctx.json(ctx.res, 403, { error: "Forbidden." });
   }
   const botId = threadBotId ?? queryBotId;
-  const snapshot: ThreadLifecycleSnapshot | undefined = threadId ? store.getThread(threadId) : undefined;
+  const snapshot: ThreadLifecycleSnapshot | undefined = threadId
+    ? projectLifecycleSnapshotForBroadcast(store.getThread(threadId))
+    : undefined;
   const effective = botId ? resolveEffectiveBotState(deps, store, botId, threadId) : null;
   return ctx.json(ctx.res, 200, {
     toggles: store.getToggles(),
@@ -729,6 +906,37 @@ async function parseAuthorizedThreadAction(
   return body.data;
 }
 
+async function handleAcceptIsolatedRoute(
+  deps: SessionLifecycleHostDeps,
+  engine: SessionLifecycleEngine,
+  ctx: RouteRequestWithUrlCtx,
+): Promise<boolean> {
+  const body = AcceptIsolatedBodySchema.safeParse(await deps.readBody(ctx.req, 4_096).catch(() => null));
+  if (!body.success) {
+    return ctx.json(ctx.res, 400, { error: "Invalid accept-isolated payload." });
+  }
+  if (!verifyThreadOwnershipAndAuth(deps, ctx, { botId: body.data.botId, threadId: body.data.threadId, url: ctx.url })) {
+    return true;
+  }
+  // confirmedBy is strictly server-injected from verified auth context (never accepted from client body).
+  const confirmedBy = deps.resolveTrustedActorId?.(ctx.auth);
+  const result = engine.tryAcceptIsolated(body.data.botId, body.data.threadId, {
+    acceptDegradedException: body.data.acceptDegradedException,
+    reason: body.data.reason,
+    confirmedBy,
+    exceptionConfirmationEnabled: deps.enableManualDegradedExceptionConfirmation === true,
+  });
+  const snapshot = projectLifecycleSnapshotForBroadcast(result.snapshot);
+  if (result.ok) {
+    return ctx.json(ctx.res, 200, { snapshot });
+  }
+  return ctx.json(ctx.res, result.status, {
+    error: result.error,
+    code: result.code,
+    snapshot,
+  });
+}
+
 async function handleThreadActionRoute(
   deps: SessionLifecycleHostDeps,
   engine: SessionLifecycleEngine,
@@ -744,8 +952,6 @@ async function handleThreadActionRoute(
       return ctx.json(ctx.res, 200, { snapshot: await engine.stopIsolated(payload.botId, payload.threadId) });
     case "/api/ext/session-lifecycle/abandon-isolated":
       return ctx.json(ctx.res, 200, { snapshot: engine.abandonIsolated(payload.botId, payload.threadId) });
-    case "/api/ext/session-lifecycle/accept-isolated":
-      return ctx.json(ctx.res, 200, { snapshot: engine.acceptIsolated(payload.botId, payload.threadId) });
     case "/api/ext/session-lifecycle/verify-isolated":
       return ctx.json(ctx.res, 200, { snapshot: await engine.reverifyIsolated(payload.botId, payload.threadId) });
     case "/api/ext/session-lifecycle/undo-fresh": {
@@ -878,10 +1084,13 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
     getThreadRuntime: deps.getThreadRuntime,
     hasWorkspaceDiff: deps.hasWorkspaceDiff,
     getWorkspaceDir: deps.getWorkspaceDir,
+    gitTrustMode: deps.gitTrustMode,
+    getAuthorizedExternalPaths: deps.getAuthorizedExternalPaths,
     isThreadBusy: deps.isThreadBusy,
     isWorkerAlive: deps.isWorkerAlive,
     hasWorkerTask: deps.hasWorkerTask,
     runIndependentAudit: deps.runIndependentAudit,
+    runReadOnlyCritique: deps.runReadOnlyCritique,
     filterCascadeCandidates: deps.filterCascadeCandidates,
     forbiddenEvalIdPrefixes: deps.forbiddenEvalIdPrefixes,
     startFresh: deps.startFresh,
@@ -893,7 +1102,11 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
     interruptWorker: deps.interruptWorker,
     replayWithPriorContext: deps.replayWithPriorContext,
     broadcastState: (threadId, snapshot) => {
-      deps.broadcastLifecycle({ type: "lifecycle.state", threadId, snapshot });
+      deps.broadcastLifecycle({
+        type: "lifecycle.state",
+        threadId,
+        snapshot: projectLifecycleSnapshotForBroadcast(snapshot),
+      });
     },
   });
   const evalClient = new FeatureEvalClient({
@@ -1001,6 +1214,9 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
       if (method !== "POST") return false;
       if (path === "/api/ext/session-lifecycle/toggle") {
         return handleToggleRoute(deps, store, engine, { req, res, url, auth, json });
+      }
+      if (path === ACCEPT_ISOLATED_PATH) {
+        return handleAcceptIsolatedRoute(deps, engine, { req, res, url, auth, json });
       }
       if (THREAD_ACTION_PATHS.has(path)) {
         return handleThreadActionRoute(deps, engine, path, { req, res, url, auth, json });

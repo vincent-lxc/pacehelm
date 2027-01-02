@@ -2146,6 +2146,18 @@ describe("Signal-Decision Router & PaceHelmHostAdapter", () => {
     expect(directVerify.volatileInstruction).toContain("L1 deterministic check snapshot");
 
     // Also verify text acceptance ("确认验收") closes awaiting_acceptance cleanly
+    const passingReport = {
+      tier: "full_signoff" as const,
+      verdict: "pass" as const,
+      evidenceState: "complete" as const,
+      round: 1,
+      maxAutoFixRounds: 2,
+      auditorProvider: "independent",
+      summary: "Passed",
+      checks: [],
+      gaps: [],
+      evaluatedAt: 1,
+    };
     store.patchThread("t-text-accept", {
       phase: "awaiting_acceptance",
       isolatedTask: {
@@ -2155,6 +2167,7 @@ describe("Signal-Decision Router & PaceHelmHostAdapter", () => {
         status: "awaiting_acceptance",
         recentSteps: [],
         verificationTier: "full_signoff",
+        verificationReport: passingReport,
         updatedAt: 1,
       },
     });
@@ -2214,6 +2227,7 @@ describe("Signal-Decision Router & PaceHelmHostAdapter", () => {
         status: "awaiting_acceptance",
         recentSteps: [],
         verificationTier: "full_signoff",
+        verificationReport: passingReport,
         updatedAt: 1,
       },
     });
@@ -2675,6 +2689,18 @@ describe("Signal-Decision Router & PaceHelmHostAdapter", () => {
         status: "awaiting_acceptance",
         recentSteps: [],
         verificationTier: "full_signoff",
+        verificationReport: {
+          tier: "full_signoff",
+          verdict: "pass",
+          evidenceState: "complete",
+          round: 1,
+          maxAutoFixRounds: 2,
+          auditorProvider: "independent",
+          summary: "Passed",
+          checks: [],
+          gaps: [],
+          evaluatedAt: 1,
+        },
         updatedAt: 1,
       },
     });
@@ -2845,7 +2871,7 @@ describe("Signal-Decision Router & PaceHelmHostAdapter", () => {
 
     // 4. full_signoff + complex alone stays inline after auto_fresh, while deep_reasoning isolates from 0% fresh context.
     contextPct = 6;
-    driverKind = "antigravityAgent";
+    driverKind = "agent-alpha";
     nextWireAnswer = {
       intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.03, clear_actionable: 0.94, ambiguous_needs_plan: 0.03 } },
       topicShift: { noul: 0.93 },
@@ -3730,10 +3756,22 @@ describe("Isolated worker hardening (interrupt propagation, host APIs, concurren
     expect(sendToWorker).not.toHaveBeenCalled();
     expect(telemetryCalls.some((e) => e.outcome === "verified_pass")).toBe(false);
 
-    // User acceptance still closes cleanly and records accepted telemetry.
-    const accepted = engine.acceptIsolated("b1", "m-deg");
+    // Plain acceptance refuses degraded cards; explicit manual exception with trusted actor closes cleanly.
+    const blocked = engine.acceptIsolated("b1", "m-deg");
+    expect(blocked.phase).toBe("awaiting_acceptance");
+    expect(blocked.isolatedTask?.status).toBe("awaiting_acceptance");
+    expect(blocked.isolatedTask?.acceptanceMode).toBe("manual_exception_required");
+    expect(store.getMetrics().verifyUserAcceptedCount).toBe(0);
+
+    const accepted = engine.acceptIsolated("b1", "m-deg", {
+      acceptDegradedException: true,
+      confirmedBy: "owner-1",
+      exceptionConfirmationEnabled: true,
+      reason: "Manually verified deliverable",
+    });
     expect(accepted.phase).toBe("direct");
     expect(accepted.isolatedTask?.status).toBe("completed");
+    expect(accepted.isolatedTask?.manualExceptionAudit?.confirmedBy).toBe("owner-1");
     expect(store.getMetrics().verifyUserAcceptedCount).toBe(1);
   });
 
@@ -3936,7 +3974,27 @@ describe("Isolated worker hardening (interrupt propagation, host APIs, concurren
         cleanup: () => {
           store.patchThread("t-accept", {
             phase: "awaiting_acceptance",
-            isolatedTask: { mainThreadId: "t-accept", workerThreadId: "w-accept", brief: "b", status: "awaiting_acceptance", recentSteps: [], updatedAt: Date.now() },
+            isolatedTask: {
+              mainThreadId: "t-accept",
+              workerThreadId: "w-accept",
+              brief: "b",
+              status: "awaiting_acceptance",
+              recentSteps: [],
+              verificationTier: "full_signoff",
+              verificationReport: {
+                tier: "full_signoff",
+                verdict: "pass",
+                evidenceState: "complete",
+                round: 1,
+                maxAutoFixRounds: 2,
+                auditorProvider: "independent",
+                summary: "Passed",
+                checks: [],
+                gaps: [],
+                evaluatedAt: 1,
+              },
+              updatedAt: Date.now(),
+            },
           });
           engine.acceptIsolated("b1", "t-accept");
         },

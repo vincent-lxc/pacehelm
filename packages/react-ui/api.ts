@@ -170,12 +170,18 @@ export async function abandonIsolatedTask(
 export async function acceptIsolatedTask(
   botId: string,
   threadId: string,
+  options?: { acceptDegradedException?: true; reason?: string },
 ): Promise<{ snapshot: ThreadLifecycleSnapshot }> {
   return harnessApi<{ snapshot: ThreadLifecycleSnapshot }>(
     `/api/ext/session-lifecycle/accept-isolated?threadId=${encodeURIComponent(threadId)}`,
     {
       method: "POST",
-      body: JSON.stringify({ botId, threadId }),
+      body: JSON.stringify({
+        botId,
+        threadId,
+        ...(options?.acceptDegradedException === true ? { acceptDegradedException: true } : {}),
+        ...(options?.reason ? { reason: options.reason } : {}),
+      }),
     },
   );
 }

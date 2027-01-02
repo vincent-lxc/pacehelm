@@ -4,6 +4,30 @@ import { StructuredLayer0RuleSetSchema } from "./signals.ts";
 export const VERIFICATION_TIERS = ["none", "checkpoint", "full_signoff"] as const;
 export type VerificationTier = (typeof VERIFICATION_TIERS)[number];
 
+export const CAPABILITY_DOMAINS = [
+  "general",
+  "code_edit",
+  "deep_reasoning",
+  "long_context",
+  "multimodal_vision",
+  "frontend_ui",
+  "audit_review",
+  "fast_qa",
+] as const;
+export type CapabilityDomain = (typeof CAPABILITY_DOMAINS)[number];
+
+export const ORCHESTRATION_MODES = ["single", "cascade", "critique"] as const;
+export type OrchestrationMode = (typeof ORCHESTRATION_MODES)[number];
+
+export const ORCHESTRATION_BOUNDARIES = [
+  "intra_thread",
+  "isolated_worker",
+  "fresh_turn",
+  "cascade_hop",
+  "critique_pass",
+] as const;
+export type OrchestrationBoundary = (typeof ORCHESTRATION_BOUNDARIES)[number];
+
 export const CASCADE_SOURCE_TIERS = ["fast", "balanced"] as const;
 export type CascadeSourceTier = (typeof CASCADE_SOURCE_TIERS)[number];
 
@@ -117,6 +141,152 @@ export const DifficultyEffortRuleSchema = z.object({
 });
 export type DifficultyEffortRule = z.infer<typeof DifficultyEffortRuleSchema>;
 
+export const CrossFamilyAffinityPolicySchema = z.object({
+  enabled: z.boolean().default(false),
+  allowCrossFamily: z.boolean().default(false),
+  balancedAffinityWeight: z.number().min(0).max(0.5).default(0.15),
+  qualityAffinityWeight: z.number().min(0).max(0.5).default(0.15),
+  speedAffinityWeight: z.number().min(0).max(0.5).default(0.05),
+  distinctFamilyBonus: z.number().min(0).max(0.08).default(0.08),
+});
+export type CrossFamilyAffinityPolicy = z.infer<typeof CrossFamilyAffinityPolicySchema>;
+
+export const CritiquePolicySchema = z.object({
+  enabled: z.boolean().default(false),
+  maxCritiqueRounds: z.number().int().min(0).max(2).default(1),
+  maxRecursionDepth: z.literal(0).default(0),
+  requireDistinctFamily: z.boolean().default(false),
+  timeoutMs: z.number().int().min(1_000).max(120_000).default(45_000),
+  maxCritiqueTokens: z.number().int().min(256).max(200_000).default(16_000),
+});
+export type CritiquePolicy = z.infer<typeof CritiquePolicySchema>;
+
+export const RollbackPolicySchema = z.object({
+  enabled: z.boolean().default(false),
+  preferStagingWorktree: z.boolean().default(true),
+  maxBackupBytes: z.number().int().min(1_048_576).max(268_435_456).default(32 * 1024 * 1024),
+  autoRollbackOnCrash: z.literal(false).default(false),
+});
+export type RollbackPolicy = z.infer<typeof RollbackPolicySchema>;
+
+export const TaskBudgetPolicySchema = z.object({
+  maxTotalModelCalls: z.number().int().min(1).max(100).default(12),
+  maxTotalTokens: z.number().int().min(1_000).max(10_000_000).default(400_000),
+  maxCritiqueTokens: z.number().int().min(256).max(200_000).default(16_000),
+  maxTotalCostUsd: z.number().positive().max(1_000).optional(),
+  taskDeadlineMs: z.number().int().min(10_000).max(86_400_000).default(30 * 60_000),
+});
+export type TaskBudgetPolicy = z.infer<typeof TaskBudgetPolicySchema>;
+
+export const OrchestrationPolicySchema = z.object({
+  mode: z.enum(ORCHESTRATION_MODES).default("cascade"),
+  crossFamilyAffinity: CrossFamilyAffinityPolicySchema.optional(),
+  critique: CritiquePolicySchema.optional(),
+  rollback: RollbackPolicySchema.optional(),
+  budget: TaskBudgetPolicySchema.optional(),
+  cachePrefixGuard: z.boolean().default(true),
+});
+export type OrchestrationPolicy = z.infer<typeof OrchestrationPolicySchema>;
+
+export interface ResolvedOrchestrationPolicy {
+  mode: OrchestrationMode;
+  crossFamilyAffinity: CrossFamilyAffinityPolicy;
+  critique: CritiquePolicy;
+  rollback: RollbackPolicy;
+  budget: TaskBudgetPolicy;
+  cachePrefixGuard: boolean;
+}
+
+export const DEFAULT_CROSS_FAMILY_AFFINITY_POLICY: CrossFamilyAffinityPolicy = {
+  enabled: false,
+  allowCrossFamily: false,
+  balancedAffinityWeight: 0.15,
+  qualityAffinityWeight: 0.15,
+  speedAffinityWeight: 0.05,
+  distinctFamilyBonus: 0.08,
+};
+
+export const DEFAULT_CRITIQUE_POLICY: CritiquePolicy = {
+  enabled: false,
+  maxCritiqueRounds: 1,
+  maxRecursionDepth: 0,
+  requireDistinctFamily: false,
+  timeoutMs: 45_000,
+  maxCritiqueTokens: 16_000,
+};
+
+export const DEFAULT_ROLLBACK_POLICY: RollbackPolicy = {
+  enabled: false,
+  preferStagingWorktree: true,
+  maxBackupBytes: 32 * 1024 * 1024,
+  autoRollbackOnCrash: false,
+};
+
+export const DEFAULT_TASK_BUDGET_POLICY: TaskBudgetPolicy = {
+  maxTotalModelCalls: 12,
+  maxTotalTokens: 400_000,
+  maxCritiqueTokens: 16_000,
+  taskDeadlineMs: 30 * 60_000,
+};
+
+export const DEFAULT_ORCHESTRATION_POLICY: ResolvedOrchestrationPolicy = {
+  mode: "cascade",
+  crossFamilyAffinity: DEFAULT_CROSS_FAMILY_AFFINITY_POLICY,
+  critique: DEFAULT_CRITIQUE_POLICY,
+  rollback: DEFAULT_ROLLBACK_POLICY,
+  budget: DEFAULT_TASK_BUDGET_POLICY,
+  cachePrefixGuard: true,
+};
+
+/**
+ * Resolves explicit runtime orchestration defaults when `orchestration` or any nested
+ * section is omitted (preserving safe disabled defaults on legacy KV policy snapshots).
+ */
+export function resolveOrchestrationPolicy(
+  policy?: Pick<HarnessPolicyBundle, "orchestration">,
+): ResolvedOrchestrationPolicy {
+  const raw = policy?.orchestration;
+  const parsed = raw ? OrchestrationPolicySchema.safeParse(raw) : null;
+  if (!parsed?.success) {
+    return {
+      mode: DEFAULT_ORCHESTRATION_POLICY.mode,
+      crossFamilyAffinity: { ...DEFAULT_CROSS_FAMILY_AFFINITY_POLICY },
+      critique: { ...DEFAULT_CRITIQUE_POLICY },
+      rollback: { ...DEFAULT_ROLLBACK_POLICY },
+      budget: { ...DEFAULT_TASK_BUDGET_POLICY },
+      cachePrefixGuard: DEFAULT_ORCHESTRATION_POLICY.cachePrefixGuard,
+    };
+  }
+  const crossParsed = parsed.data.crossFamilyAffinity
+    ? CrossFamilyAffinityPolicySchema.safeParse(parsed.data.crossFamilyAffinity)
+    : null;
+  const critiqueParsed = parsed.data.critique
+    ? CritiquePolicySchema.safeParse(parsed.data.critique)
+    : null;
+  const rollbackParsed = parsed.data.rollback
+    ? RollbackPolicySchema.safeParse(parsed.data.rollback)
+    : null;
+  const budgetParsed = parsed.data.budget
+    ? TaskBudgetPolicySchema.safeParse(parsed.data.budget)
+    : null;
+  return {
+    mode: parsed.data.mode,
+    crossFamilyAffinity: crossParsed?.success
+      ? { ...crossParsed.data }
+      : { ...DEFAULT_CROSS_FAMILY_AFFINITY_POLICY },
+    critique: critiqueParsed?.success
+      ? { ...critiqueParsed.data }
+      : { ...DEFAULT_CRITIQUE_POLICY },
+    rollback: rollbackParsed?.success
+      ? { ...rollbackParsed.data }
+      : { ...DEFAULT_ROLLBACK_POLICY },
+    budget: budgetParsed?.success
+      ? { ...budgetParsed.data }
+      : { ...DEFAULT_TASK_BUDGET_POLICY },
+    cachePrefixGuard: parsed.data.cachePrefixGuard,
+  };
+}
+
 export const HarnessPolicyBundleSchema = z.object({
   version: z.string().min(1).max(64),
   updatedAt: z.number().int().nonnegative(),
@@ -137,6 +307,7 @@ export const HarnessPolicyBundleSchema = z.object({
   engineGuardrails: z.array(EngineGuardrailSchema),
   verification: VerificationPolicySchema.optional(),
   layer0Rules: StructuredLayer0RuleSetSchema.optional(),
+  orchestration: OrchestrationPolicySchema.optional(),
 });
 export type HarnessPolicyBundle = z.infer<typeof HarnessPolicyBundleSchema>;
 

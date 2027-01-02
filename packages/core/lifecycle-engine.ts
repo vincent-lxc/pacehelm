@@ -1,13 +1,21 @@
 import path from "node:path";
 import {
   DEFAULT_LIFECYCLE_THRESHOLDS,
+  computeCacheHitRatio,
   redactSensitiveText,
   resolveCascadePolicy,
+  resolveOrchestrationPolicy,
+  type AcceptIsolatedOptions,
+  type AcceptIsolatedResult,
   type AutoFreshBannerMeta,
   type CascadeHopRecord,
   type CascadePolicy,
+  type CritiqueBindingField,
+  type CritiqueVerdict,
+  type EvidenceState,
   type ExecutionKind,
   type FailureKind,
+  type GitTrustMode,
   type HarnessCatalogModel,
   type HarnessTelemetryEvent,
   type HarnessThreadRuntimeContext,
@@ -16,15 +24,22 @@ import {
   type LifecyclePhase,
   type LifecycleThresholds,
   type ModelTier,
+  type ReadOnlyCritiqueInput,
+  type ReadOnlyCritiqueResult,
   type SessionLifecycleDecision,
   type SessionLifecycleToggles,
+  type TaskBudgetExceededReason,
+  type TaskBudgetLedger,
+  type TaskBudgetPolicy,
   type TaskDifficulty,
   type TaskDifficultyProbs,
   type ThreadLifecycleSnapshot,
   type TurnExecutionPolicy,
+  type VerificationDegradedReason,
   type VerificationReport,
   type VerificationTier,
   type WorkerResolvedRoute,
+  type WorkspaceRollbackReceipt,
 } from "../shared/contracts.ts";
 import type { ExecutionTraceSummary, RouteSelectionSource } from "../shared/execution-trace.ts";
 import {
@@ -33,6 +48,7 @@ import {
   selectCascadeEscalationPolicy,
   type CascadeEscalationPolicyResult,
 } from "../shared/policy-eval.ts";
+import { rankLogicalModels } from "../shared/route-scoring.ts";
 import { classifyThinkingBalance } from "../shared/thinking-eval.ts";
 import { buildCascadeHandoffPacket, formatCascadeHandoffBrief } from "./cascade-handoff.ts";
 import { type PreTurnJudgeInput, type PreTurnJudgeResult, SessionLifecycleJudgeClient } from "./judge-client.ts";
@@ -45,17 +61,21 @@ import {
 } from "./layer0-signals.ts";
 import {
   buildClarifyingProtocol,
+  buildCritiqueReworkPrompt,
   buildDirectSlashVerifyInstruction,
   buildExecutionBrief,
   buildPriorContextSummary,
+  buildReadOnlyCritiquePrompt,
   buildVerificationReworkPrompt,
   cleanConfirmedPlanText,
   cleanExchangeText,
   cleanTaskRequestText,
   extractAcceptanceCriteria,
   extractAttachmentTags,
+  parseReadOnlyCritiqueResponse,
   stripAbandonedExchanges,
   type BriefExchange,
+  type ParsedRawCritiqueResponse,
   type WorkspaceInteractionMode,
   type WorkspaceProjectState,
 } from "./readonly-policy.ts";
@@ -64,12 +84,12 @@ import { SessionLifecycleStore } from "./state-store.ts";
 import {
   captureExternalFileFingerprints,
   captureWorkspaceBaselineAsync,
+  computeVerificationEvidenceDigest,
   detectWorkerAwaitingUserInput,
   detectWorkspaceProjectState,
   runL1DeterministicChecks,
   runVerificationPipeline,
   type ExternalFileFingerprint,
-  type GitTrustMode,
   type WorkspaceBaseline,
 } from "./verification-engine.ts";
 
@@ -101,6 +121,290 @@ export interface ParentInterruptResult {
   snapshot: ThreadLifecycleSnapshot | null;
 }
 
+export interface AssertWithinBudgetInput {
+  ledger: TaskBudgetLedger;
+  policy: TaskBudgetPolicy;
+  nowMs: number;
+  delta?: {
+    modelCalls?: number;
+    tokens?: number;
+    critiqueTokens?: number;
+    costUsd?: number;
+  };
+}
+
+export interface AssertWithinBudgetResult {
+  ok: boolean;
+  exceededReason?: TaskBudgetExceededReason;
+  ledger: TaskBudgetLedger;
+}
+
+function sanitizeNonNegFinite(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+/**
+ * Pure cumulative task budget guard shared by Cascade and Critique paths.
+ * Returns the updated ledger and flags the first breached budget threshold.
+ */
+export function assertWithinBudget(input: AssertWithinBudgetInput): AssertWithinBudgetResult {
+  const { ledger, policy, nowMs, delta } = input;
+  const next: TaskBudgetLedger = {
+    totalModelCalls: sanitizeNonNegFinite(ledger.totalModelCalls) + sanitizeNonNegFinite(delta?.modelCalls),
+    totalTokens: sanitizeNonNegFinite(ledger.totalTokens) + sanitizeNonNegFinite(delta?.tokens),
+    critiqueTokens: sanitizeNonNegFinite(ledger.critiqueTokens) + sanitizeNonNegFinite(delta?.critiqueTokens),
+    totalCostUsd: sanitizeNonNegFinite(ledger.totalCostUsd) + sanitizeNonNegFinite(delta?.costUsd),
+    ...(ledger.deadlineAtMs !== undefined ? { deadlineAtMs: ledger.deadlineAtMs } : {}),
+  };
+
+  let exceededReason: TaskBudgetExceededReason | undefined;
+  if (next.deadlineAtMs !== undefined && nowMs > next.deadlineAtMs) {
+    exceededReason = "task_deadline_exceeded";
+  } else if (next.totalModelCalls > policy.maxTotalModelCalls) {
+    exceededReason = "max_total_model_calls";
+  } else if (next.critiqueTokens > policy.maxCritiqueTokens) {
+    exceededReason = "max_critique_tokens";
+  } else if (next.totalTokens > policy.maxTotalTokens) {
+    exceededReason = "max_total_tokens";
+  } else if (policy.maxTotalCostUsd !== undefined && next.totalCostUsd > policy.maxTotalCostUsd) {
+    exceededReason = "max_total_cost_usd";
+  }
+
+  if (exceededReason) {
+    next.exceededReason = exceededReason;
+    return { ok: false, exceededReason, ledger: next };
+  }
+  return { ok: true, ledger: next };
+}
+
+export const MALFORMED_CONFLICTING_CRITIQUE_VERDICT = "malformed_conflicting_critique_verdict" as const;
+
+export interface EvaluateCritiqueVerdictInput {
+  parsed: ParsedRawCritiqueResponse | null;
+  expected: {
+    attemptId: string;
+    evidenceDigest: string;
+    verificationGeneration: number;
+  };
+  criticProvider: string;
+  criticModel?: string;
+  criticFamily?: string;
+  rollbackEnabled: boolean;
+  failureReason?: VerificationDegradedReason;
+  evaluatedAt: number;
+}
+
+export type EvaluatedCritiqueOutcome =
+  | {
+      disposition: "awaiting_fix";
+      targetPhase: "awaiting_fix";
+      targetStatus: "awaiting_fix";
+      verdict: CritiqueVerdict;
+      rollbackTriggered: false;
+    }
+  | {
+      disposition: "degraded";
+      targetPhase: "awaiting_acceptance";
+      targetStatus: "awaiting_acceptance";
+      degradedReason: VerificationDegradedReason;
+      verdict?: CritiqueVerdict;
+      bindingMismatchFields?: readonly CritiqueBindingField[];
+      rollbackTriggered: false;
+    }
+  | {
+      disposition: "revise";
+      targetPhase: "executing_isolated";
+      targetStatus: "running";
+      verdict: CritiqueVerdict;
+      rollbackTriggered: false;
+    }
+  | {
+      disposition: "approve";
+      targetPhase: "awaiting_acceptance";
+      targetStatus: "awaiting_acceptance";
+      verdict: CritiqueVerdict;
+      rollbackTriggered: false;
+    };
+
+function findCritiqueBindingMismatches(
+  parsed: ParsedRawCritiqueResponse,
+  expected: EvaluateCritiqueVerdictInput["expected"],
+): CritiqueBindingField[] {
+  const mismatches: CritiqueBindingField[] = [];
+  if (parsed.attemptId !== expected.attemptId) mismatches.push("attemptId");
+  if (parsed.evidenceDigest !== expected.evidenceDigest) mismatches.push("evidenceDigest");
+  if (parsed.verificationGeneration !== expected.verificationGeneration) mismatches.push("verificationGeneration");
+  return mismatches;
+}
+
+/**
+ * Evaluates a Critique verdict under the strict two-step priority order:
+ * - Priority 1 (before binding-triple verification): `verdict === "reject_draft"` or
+ *   `requiresRollback === true` (including conflicting `approve && requiresRollback`,
+ *   regardless of `rollback.enabled`, even when binding fields mismatch) ALWAYS records
+ *   `malformed_conflicting_critique_verdict` (with mismatch audit context when present)
+ *   and transitions directly to `awaiting_fix` — never `awaiting_acceptance`/`degraded`.
+ * - Priority 2 (only non-reject/non-rollback): checks `(attemptId, evidenceDigest,
+ *   verificationGeneration)` triple; any mismatch is discarded as stale into `degraded`.
+ */
+export function evaluateCritiqueVerdict(input: EvaluateCritiqueVerdictInput): EvaluatedCritiqueOutcome {
+  const { parsed, expected, criticProvider, criticModel, criticFamily, failureReason, evaluatedAt } = input;
+
+  // Priority 1: MUST execute BEFORE binding-triple rejection.
+  if (parsed && (parsed.verdict === "reject_draft" || parsed.requiresRollback === true)) {
+    const mismatchFields = findCritiqueBindingMismatches(parsed, expected);
+    const verdict: CritiqueVerdict = {
+      verdict: parsed.verdict,
+      ...(parsed.requiresRollback ? { requiresRollback: true } : { requiresRollback: false }),
+      attemptId: parsed.attemptId ?? "",
+      evidenceDigest: parsed.evidenceDigest ?? "",
+      verificationGeneration: parsed.verificationGeneration ?? -1,
+      criticProvider,
+      ...(criticModel ? { criticModel } : {}),
+      ...(criticFamily ? { criticFamily } : {}),
+      summary: parsed.summary,
+      findings: parsed.findings,
+      diagnosticCode: MALFORMED_CONFLICTING_CRITIQUE_VERDICT,
+      ...(mismatchFields.length > 0 ? { bindingMismatchFields: mismatchFields } : {}),
+      evaluatedAt,
+    };
+    return {
+      disposition: "awaiting_fix",
+      targetPhase: "awaiting_fix",
+      targetStatus: "awaiting_fix",
+      verdict,
+      rollbackTriggered: false,
+    };
+  }
+
+  // Priority 2: non-reject, non-rollback paths only.
+  if (failureReason || !parsed) {
+    return {
+      disposition: "degraded",
+      targetPhase: "awaiting_acceptance",
+      targetStatus: "awaiting_acceptance",
+      degradedReason: failureReason ?? "critique_malformed",
+      rollbackTriggered: false,
+    };
+  }
+
+  const mismatchFields = findCritiqueBindingMismatches(parsed, expected);
+  if (mismatchFields.length > 0) {
+    return {
+      disposition: "degraded",
+      targetPhase: "awaiting_acceptance",
+      targetStatus: "awaiting_acceptance",
+      degradedReason: "critique_stale_binding",
+      bindingMismatchFields: mismatchFields,
+      rollbackTriggered: false,
+    };
+  }
+
+  const verdict: CritiqueVerdict = {
+    verdict: parsed.verdict,
+    requiresRollback: false,
+    attemptId: expected.attemptId,
+    evidenceDigest: expected.evidenceDigest,
+    verificationGeneration: expected.verificationGeneration,
+    criticProvider,
+    ...(criticModel ? { criticModel } : {}),
+    ...(criticFamily ? { criticFamily } : {}),
+    summary: parsed.summary,
+    findings: parsed.findings,
+    evaluatedAt,
+  };
+
+  if (parsed.verdict === "revise") {
+    return {
+      disposition: "revise",
+      targetPhase: "executing_isolated",
+      targetStatus: "running",
+      verdict,
+      rollbackTriggered: false,
+    };
+  }
+
+  return {
+    disposition: "approve",
+    targetPhase: "awaiting_acceptance",
+    targetStatus: "awaiting_acceptance",
+    verdict,
+    rollbackTriggered: false,
+  };
+}
+
+export interface CardAcceptanceEligibility {
+  eligible: boolean;
+  code?: "degraded_or_incomplete_evidence" | "critique_approval_required" | "workspace_frozen";
+  reason?: string;
+}
+
+/**
+ * Live acceptance gate inspecting current report verdict, evidenceState, frozen flag,
+ * and bound Critique approval rather than trusting stale `card.acceptanceMode`.
+ */
+export function evaluateCardAcceptanceEligibility(card: IsolatedTaskCardState): CardAcceptanceEligibility {
+  if (card.workspaceFrozen === true) {
+    return {
+      eligible: false,
+      code: "workspace_frozen",
+      reason: "Workspace is frozen pending explicit recovery.",
+    };
+  }
+  const cv = card.critiqueVerdict;
+  if (
+    cv &&
+    (cv.verdict === "reject_draft" ||
+      cv.requiresRollback === true ||
+      cv.diagnosticCode === MALFORMED_CONFLICTING_CRITIQUE_VERDICT)
+  ) {
+    return {
+      eligible: false,
+      code: "critique_approval_required",
+      reason: "Critique rejected draft or requested rollback; manual exception bypass is forbidden.",
+    };
+  }
+  const report = card.verificationReport;
+  if (!report || report.verdict !== "pass") {
+    return {
+      eligible: false,
+      code: "degraded_or_incomplete_evidence",
+      reason: "Verification report is missing, failed, or degraded.",
+    };
+  }
+  const effectiveEvidence: EvidenceState | undefined = report.evidenceState;
+  if (effectiveEvidence !== "complete") {
+    return {
+      eligible: false,
+      code: "degraded_or_incomplete_evidence",
+      reason: `Verification evidence is not complete (${effectiveEvidence ?? "missing"}).`,
+    };
+  }
+  if (card.orchestrationMode === "critique") {
+    const validBoundApprove =
+      Boolean(cv) &&
+      cv?.verdict === "approve" &&
+      cv.requiresRollback !== true &&
+      cv.diagnosticCode !== MALFORMED_CONFLICTING_CRITIQUE_VERDICT &&
+      typeof card.attemptId === "string" &&
+      card.attemptId.length > 0 &&
+      cv.attemptId === card.attemptId &&
+      typeof report.evidenceDigest === "string" &&
+      report.evidenceDigest.length > 0 &&
+      cv.evidenceDigest === report.evidenceDigest &&
+      typeof card.verificationGeneration === "number" &&
+      cv.verificationGeneration === card.verificationGeneration;
+    if (!validBoundApprove) {
+      return {
+        eligible: false,
+        code: "critique_approval_required",
+        reason: "Critique mode requires a valid bound approve verdict matching current evidence.",
+      };
+    }
+  }
+  return { eligible: true };
+}
+
 /** Returns true while an isolated worker task has not reached a terminal status. */
 export function isNonTerminalIsolatedStatus(
   status: IsolatedTaskStatus,
@@ -130,6 +434,7 @@ export interface LifecycleEngineDeps {
     prompt: string;
     timeoutMs: number;
   }) => Promise<{ text: string; provider: string; model?: string } | null>;
+  runReadOnlyCritique?: (input: ReadOnlyCritiqueInput) => Promise<ReadOnlyCritiqueResult | null>;
   filterCascadeCandidates?: (input: {
     botId: string;
     threadId: string;
@@ -449,6 +754,7 @@ export class SessionLifecycleEngine {
   private readonly pendingBaselineCaptures = new Map<string, Promise<void>>();
   private readonly verifyGen = new Map<string, number>();
   private readonly activeVerifyingThreads = new Set<string>();
+  private readonly activeCritiqueThreads = new Set<string>();
   private readonly beforeTurnLocks = new Map<string, Promise<void>>();
   private readonly skipClarifyInFlight = new Set<string>();
   private readonly skipClarifyOnceTokens = new Map<string, symbol>();
@@ -982,6 +1288,15 @@ export class SessionLifecycleEngine {
       decision.taskDifficultyP,
       decision.taskDifficultyProbs,
     );
+    const orchPolicy = resolveOrchestrationPolicy(this.deps.judge.getActivePolicy());
+    const attemptId = `att-${workerThreadId}-${params.now}`;
+    const initialBudgetLedger: TaskBudgetLedger = {
+      totalModelCalls: 1,
+      totalTokens: 0,
+      critiqueTokens: 0,
+      totalCostUsd: 0,
+      deadlineAtMs: params.now + orchPolicy.budget.taskDeadlineMs,
+    };
     const card: IsolatedTaskCardState = {
       mainThreadId: threadId,
       workerThreadId,
@@ -993,6 +1308,11 @@ export class SessionLifecycleEngine {
       recentSteps: [],
       verificationTier,
       verificationRound: 0,
+      attemptId,
+      orchestrationMode: orchPolicy.mode,
+      orchestrationBoundary: "isolated_worker",
+      critiqueRounds: 0,
+      taskBudgetLedger: initialBudgetLedger,
       ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria: [...acceptanceCriteria] } : {}),
       ...(routeModel ? { routeModel } : {}),
       ...(routeEffort ? { routeEffort } : {}),
@@ -1261,10 +1581,7 @@ export class SessionLifecycleEngine {
     const cacheRead = runtime?.cacheStats?.cachedInput;
     const totalIn = runtime?.cacheStats?.input;
     const totalOut = runtime?.cacheStats?.output;
-    const cacheHitRatio =
-      typeof cacheRead === "number" && typeof totalIn === "number" && totalIn > 0
-        ? Math.min(1, Math.max(0, cacheRead / totalIn))
-        : undefined;
+    const cacheHitRatio = computeCacheHitRatio(runtime?.cacheStats);
     const startAt = card.startedAt ?? params.snap.lastDecision?.at;
     const durationMs = typeof startAt === "number" && params.now >= startAt ? params.now - startAt : undefined;
     const reworkCount =
@@ -1513,8 +1830,43 @@ export class SessionLifecycleEngine {
       });
     }
 
-    if (report.verdict === "degraded") {
-      // L2 independent audit could not complete: retain worker for explicit human review without rework/cascade or pass inflation.
+    const ensureLedger = (c: IsolatedTaskCardState, baseNow: number): TaskBudgetLedger => {
+      if (c.taskBudgetLedger) return c.taskBudgetLedger;
+      return {
+        totalModelCalls: 0,
+        totalTokens: 0,
+        critiqueTokens: 0,
+        totalCostUsd: 0,
+        deadlineAtMs: (c.startedAt ?? baseNow) + resolveOrchestrationPolicy(this.deps.judge.getActivePolicy()).budget.taskDeadlineMs,
+      };
+    };
+
+    const hasIncompleteEvidence =
+      report.evidenceState === "incomplete" ||
+      (report.evidenceState === "unavailable" && (requireDiff || Boolean(cwd)));
+
+    if (report.verdict === "degraded" || hasIncompleteEvidence) {
+      // L2 audit degraded or evidence incomplete: retain worker for explicit manual exception review without auto-completion.
+      const effectiveReport: VerificationReport =
+        report.verdict === "degraded"
+          ? report
+          : {
+              ...report,
+              verdict: "degraded",
+              degradedReason: report.degradedReason ?? "evidence_incomplete",
+              evidenceDigest: computeVerificationEvidenceDigest({
+                tier: report.tier,
+                round: report.round,
+                verdict: "degraded",
+                evidenceState: report.evidenceState ?? "incomplete",
+                unverifiedScope: report.unverifiedScope,
+                changedFiles: [],
+                deletedFiles: [],
+                checks: report.checks,
+                summary: report.summary,
+                gaps: report.gaps,
+              }),
+            };
       const degradedSummary = (summaryText.trim() || currentCard.summary || "Isolated execution completed.").slice(0, 3_500);
       if (postNoticeOnPass) {
         const execMeta = this.resolveWorkerNoticeExecution(currentCard, workerThreadId, doneNow);
@@ -1525,23 +1877,27 @@ export class SessionLifecycleEngine {
           ...execMeta,
         });
       }
+      const attemptId = currentCard.attemptId ?? `att-${workerThreadId}-${currentCard.startedAt ?? doneNow}`;
       const degradedCard: IsolatedTaskCardState = {
         ...currentCard,
+        attemptId,
+        verificationGeneration: gen,
         status: "awaiting_acceptance",
-        verificationTier: "full_signoff",
-        verificationReport: report,
+        verificationTier: tier === "none" ? "full_signoff" : tier,
+        verificationReport: effectiveReport,
+        acceptanceMode: "manual_exception_required",
         summary: degradedSummary.slice(0, 400),
         updatedAt: doneNow,
       };
       const degradedDecision: SessionLifecycleDecision = {
         at: doneNow,
         layer: "layer0",
-        provider: report.auditorProvider,
+        provider: effectiveReport.auditorProvider,
         latencyMs: 0,
         intentClarity: "clear_actionable",
         clarityP: 1,
         topicShiftP: 0,
-        verificationTier: "full_signoff",
+        verificationTier: degradedCard.verificationTier,
         action: "audit_degraded",
       };
       const nextTurns = currentSnap.turnsSinceFreshOrCompact + (postNoticeOnPass ? 1 : 0);
@@ -1564,7 +1920,11 @@ export class SessionLifecycleEngine {
       this.closeCompletedWorker({
         botId,
         mainThreadId,
-        card: currentCard,
+        card: {
+          ...currentCard,
+          verificationGeneration: gen,
+          acceptanceMode: "standard",
+        },
         summary,
         workerThreadId,
         report,
@@ -1574,6 +1934,36 @@ export class SessionLifecycleEngine {
       });
       await this.maybeScheduleWarmCompact(botId, mainThreadId, true);
       return this.deps.store.getThread(mainThreadId);
+    }
+
+    const orch = resolveOrchestrationPolicy(this.deps.judge.getActivePolicy());
+    const shouldRunCritique =
+      orch.critique.enabled === true &&
+      (currentCard.orchestrationMode === "critique" || orch.mode === "critique");
+    const attemptId = currentCard.attemptId ?? `att-${workerThreadId}-${currentCard.startedAt ?? doneNow}`;
+
+    if (shouldRunCritique) {
+      return this.runCritiqueSubPhase({
+        botId,
+        mainThreadId,
+        workerThreadId,
+        currentSnap,
+        currentCard: {
+          ...currentCard,
+          attemptId,
+          orchestrationMode: "critique",
+          verificationGeneration: gen,
+          taskBudgetLedger: ensureLedger(currentCard, doneNow),
+        },
+        report,
+        summary,
+        userRequirements,
+        acceptanceCriteria,
+        executionKind,
+        gen,
+        postNoticeOnPass,
+        doneNow,
+      });
     }
 
     // Full Sign-Off: retain worker & planAnchor cleanly until user accepts or shifts topic.
@@ -1588,9 +1978,12 @@ export class SessionLifecycleEngine {
     }
     const awaitingCard: IsolatedTaskCardState = {
       ...currentCard,
+      attemptId,
+      verificationGeneration: gen,
       status: "awaiting_acceptance",
       verificationTier: "full_signoff",
       verificationReport: report,
+      acceptanceMode: "standard",
       summary: summary.slice(0, 400),
       updatedAt: doneNow,
     };
@@ -1626,6 +2019,500 @@ export class SessionLifecycleEngine {
       phase: "verifying",
       action: "await_acceptance",
       now: doneNow,
+    });
+    return awaitingSnap;
+  }
+
+  private buildRollbackDisabledReceipt(attemptId: string, rollbackEnabled: boolean, at: number): WorkspaceRollbackReceipt {
+    return {
+      attemptId,
+      status: "disabled",
+      reason: rollbackEnabled ? "workspace_isolation_not_configured" : "rollback_disabled",
+      at,
+    };
+  }
+
+  private settleCritiqueAwaitingFix(params: {
+    mainThreadId: string;
+    card: IsolatedTaskCardState;
+    report: VerificationReport;
+    ledger: TaskBudgetLedger;
+    verdict: CritiqueVerdict | null;
+    blockerSummary: string;
+    rollbackEnabled: boolean;
+    now: number;
+  }): ThreadLifecycleSnapshot {
+    const attemptId = params.card.attemptId ?? `att-${params.card.workerThreadId}-${params.now}`;
+    const fixedCard: IsolatedTaskCardState = {
+      ...params.card,
+      attemptId,
+      status: "awaiting_fix",
+      verificationTier: "full_signoff",
+      verificationReport: params.report,
+      orchestrationBoundary: "critique_pass",
+      critiqueVerdict: params.verdict,
+      taskBudgetLedger: params.ledger,
+      rollbackReceipt: this.buildRollbackDisabledReceipt(attemptId, params.rollbackEnabled, params.now),
+      blockerSummary: params.blockerSummary.slice(0, 600),
+      updatedAt: params.now,
+    };
+    this.deps.store.patchThread(params.mainThreadId, {
+      phase: "awaiting_fix",
+      isolatedTask: fixedCard,
+    });
+    return this.emitState(params.mainThreadId);
+  }
+
+  private settleCritiqueDegraded(params: {
+    botId: string;
+    mainThreadId: string;
+    workerThreadId: string;
+    currentSnap: ThreadLifecycleSnapshot;
+    card: IsolatedTaskCardState;
+    report: VerificationReport;
+    summary: string;
+    ledger: TaskBudgetLedger;
+    degradedReason: VerificationDegradedReason;
+    verdict?: CritiqueVerdict;
+    postNoticeOnPass: boolean;
+    now: number;
+  }): ThreadLifecycleSnapshot {
+    if (params.postNoticeOnPass) {
+      const execMeta = this.resolveWorkerNoticeExecution(params.card, params.workerThreadId, params.now);
+      this.deps.appendMainNotice(params.botId, params.mainThreadId, params.summary, {
+        kind: "text",
+        turnSucceeded: true,
+        workerThreadId: params.workerThreadId,
+        ...execMeta,
+      });
+    }
+    const degradedReport: VerificationReport = {
+      ...params.report,
+      verdict: "degraded",
+      degradedReason: params.degradedReason,
+      evidenceDigest: computeVerificationEvidenceDigest({
+        tier: params.report.tier,
+        round: params.report.round,
+        verdict: "degraded",
+        evidenceState: params.report.evidenceState ?? "complete",
+        unverifiedScope: params.report.unverifiedScope,
+        changedFiles: [],
+        deletedFiles: [],
+        checks: params.report.checks,
+        summary: params.report.summary,
+        gaps: params.report.gaps,
+      }),
+    };
+    const degradedCard: IsolatedTaskCardState = {
+      ...params.card,
+      status: "awaiting_acceptance",
+      verificationTier: "full_signoff",
+      verificationReport: degradedReport,
+      orchestrationBoundary: "critique_pass",
+      critiqueVerdict: params.verdict ?? null,
+      taskBudgetLedger: params.ledger,
+      acceptanceMode: "manual_exception_required",
+      summary: params.summary.slice(0, 400),
+      updatedAt: params.now,
+    };
+    const degradedDecision: SessionLifecycleDecision = {
+      at: params.now,
+      layer: "layer0",
+      provider: degradedReport.auditorProvider,
+      latencyMs: 0,
+      intentClarity: "clear_actionable",
+      clarityP: 1,
+      topicShiftP: 0,
+      verificationTier: "full_signoff",
+      action: "audit_degraded",
+    };
+    const nextTurns = params.currentSnap.turnsSinceFreshOrCompact + (params.postNoticeOnPass ? 1 : 0);
+    this.deps.store.patchThread(params.mainThreadId, {
+      phase: "awaiting_acceptance",
+      clarifyingRounds: 0,
+      isolatedTask: degradedCard,
+      turnsSinceFreshOrCompact: nextTurns,
+      ...(nextTurns >= 1 ? { awaitingFirstTurnAfterFresh: false } : {}),
+      lastDecision: degradedDecision,
+    });
+    this.deps.store.recordMetric("verifyAuditDegradedCount", 1);
+    this.deps.judge.emitDecisionInspector(params.mainThreadId, degradedDecision);
+    return this.emitState(params.mainThreadId);
+  }
+
+  private async runCritiqueSubPhase(params: {
+    botId: string;
+    mainThreadId: string;
+    workerThreadId: string;
+    currentSnap: ThreadLifecycleSnapshot;
+    currentCard: IsolatedTaskCardState;
+    report: VerificationReport;
+    summary: string;
+    userRequirements: readonly string[];
+    acceptanceCriteria: readonly string[];
+    executionKind: ExecutionKind;
+    gen: number;
+    postNoticeOnPass: boolean;
+    doneNow: number;
+  }): Promise<ThreadLifecycleSnapshot> {
+    const { botId, mainThreadId, workerThreadId, currentSnap, currentCard, report, summary, gen, postNoticeOnPass, doneNow } = params;
+    const activePolicy = this.deps.judge.getActivePolicy();
+    const orch = resolveOrchestrationPolicy(activePolicy);
+    const attemptId = currentCard.attemptId ?? `att-${workerThreadId}-${doneNow}`;
+    const evidenceDigest =
+      report.evidenceDigest ??
+      computeVerificationEvidenceDigest({
+        tier: report.tier,
+        round: report.round,
+        verdict: report.verdict,
+        evidenceState: report.evidenceState ?? "complete",
+        unverifiedScope: report.unverifiedScope,
+        changedFiles: [],
+        deletedFiles: [],
+        checks: report.checks,
+        summary: report.summary,
+        gaps: report.gaps,
+      });
+    const effectiveReport: VerificationReport = { ...report, evidenceDigest };
+    const effectiveBudgetPolicy: TaskBudgetPolicy = {
+      ...orch.budget,
+      maxCritiqueTokens: Math.min(orch.budget.maxCritiqueTokens, orch.critique.maxCritiqueTokens),
+    };
+    const baseLedger = currentCard.taskBudgetLedger ?? {
+      totalModelCalls: 0,
+      totalTokens: 0,
+      critiqueTokens: 0,
+      totalCostUsd: 0,
+      deadlineAtMs: (currentCard.startedAt ?? doneNow) + effectiveBudgetPolicy.taskDeadlineMs,
+    };
+
+    // Recursion depth is strictly locked to 0.
+    if (this.activeCritiqueThreads.has(mainThreadId)) {
+      return this.settleCritiqueDegraded({
+        botId,
+        mainThreadId,
+        workerThreadId,
+        currentSnap,
+        card: currentCard,
+        report: effectiveReport,
+        summary,
+        ledger: baseLedger,
+        degradedReason: "critique_error",
+        postNoticeOnPass,
+        now: doneNow,
+      });
+    }
+
+    const preBudget = assertWithinBudget({
+      ledger: baseLedger,
+      policy: effectiveBudgetPolicy,
+      nowMs: doneNow,
+      delta: { modelCalls: 1 },
+    });
+    if (!preBudget.ok) {
+      return this.settleCritiqueAwaitingFix({
+        mainThreadId,
+        card: currentCard,
+        report: effectiveReport,
+        ledger: preBudget.ledger,
+        verdict: null,
+        blockerSummary: `Critique aborted: task budget exceeded (${preBudget.exceededReason}).`,
+        rollbackEnabled: orch.rollback.enabled,
+        now: doneNow,
+      });
+    }
+
+    const runtime = this.deps.getThreadRuntime?.(botId, mainThreadId);
+    const producerModel = currentCard.routeModel ?? runtime?.model;
+    const producerCatalog = producerModel ? findCatalogModel(runtime?.catalogModels, producerModel) : undefined;
+    const producerFamily = producerCatalog?.modelFamily;
+
+    if (orch.critique.requireDistinctFamily) {
+      const catalog = runtime?.catalogModels ?? [];
+      const distinctRanked = rankLogicalModels({
+        models: catalog.map((m) => ({
+          model: {
+            canonicalModelId: m.id,
+            ...(m.modelFamily ? { modelFamily: m.modelFamily } : {}),
+            ...(m.tier ? { tier: m.tier } : {}),
+            ...(m.contextWindow !== undefined ? { contextWindow: m.contextWindow } : {}),
+          },
+        })),
+        excludeFamily: producerFamily ?? producerCatalog?.provider ?? "__none__",
+      });
+      if (!producerFamily || distinctRanked.ranked.length === 0) {
+        return this.settleCritiqueDegraded({
+          botId,
+          mainThreadId,
+          workerThreadId,
+          currentSnap,
+          card: currentCard,
+          report: effectiveReport,
+          summary,
+          ledger: baseLedger,
+          degradedReason: "critique_no_distinct_family",
+          postNoticeOnPass,
+          now: doneNow,
+        });
+      }
+    }
+
+    if (!this.deps.runReadOnlyCritique) {
+      return this.settleCritiqueDegraded({
+        botId,
+        mainThreadId,
+        workerThreadId,
+        currentSnap,
+        card: currentCard,
+        report: effectiveReport,
+        summary,
+        ledger: baseLedger,
+        degradedReason: "critique_unavailable",
+        postNoticeOnPass,
+        now: doneNow,
+      });
+    }
+
+    const critiquePrompt = buildReadOnlyCritiquePrompt({
+      attemptId,
+      evidenceDigest,
+      verificationGeneration: gen,
+      userRequirements: params.userRequirements,
+      acceptanceCriteria: params.acceptanceCriteria,
+      changedFiles: [],
+      fileExcerpts: [],
+      l1L2Checks: effectiveReport.checks,
+      l1L2Summary: effectiveReport.summary,
+      workerReplyText: summary,
+      executionKind: params.executionKind,
+    });
+
+    let critiqueResult: ReadOnlyCritiqueResult | null = null;
+    let failureReason: VerificationDegradedReason | undefined;
+    this.activeCritiqueThreads.add(mainThreadId);
+    try {
+      critiqueResult = await this.deps.runReadOnlyCritique({
+        botId,
+        threadId: mainThreadId,
+        prompt: critiquePrompt,
+        timeoutMs: orch.critique.timeoutMs,
+        attemptId,
+        evidenceDigest,
+        verificationGeneration: gen,
+        ...(producerFamily ? { producerFamily } : {}),
+        ...(producerModel ? { producerModel } : {}),
+        recursionDepth: 0,
+        readOnlyNoTools: true,
+        maxTokens: Math.max(0, effectiveBudgetPolicy.maxCritiqueTokens - baseLedger.critiqueTokens),
+      });
+      if (!critiqueResult?.text) {
+        failureReason = "critique_unavailable";
+      }
+    } catch (err) {
+      if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError" || /timeout|timed\s*out|abort/i.test(err.message))) {
+        failureReason = "critique_timeout";
+      } else {
+        failureReason = "critique_error";
+      }
+    } finally {
+      this.activeCritiqueThreads.delete(mainThreadId);
+    }
+
+    if (this.getVerifyGen(mainThreadId) !== gen) {
+      return this.deps.store.getThread(mainThreadId);
+    }
+
+    const afterNow = this.now();
+    const reportedTokens =
+      typeof critiqueResult?.usage?.totalTokens === "number" && Number.isFinite(critiqueResult.usage.totalTokens)
+        ? critiqueResult.usage.totalTokens
+        : sanitizeNonNegFinite(critiqueResult?.usage?.inputTokens) + sanitizeNonNegFinite(critiqueResult?.usage?.outputTokens);
+    const postBudget = assertWithinBudget({
+      ledger: baseLedger,
+      policy: effectiveBudgetPolicy,
+      nowMs: afterNow,
+      delta: {
+        modelCalls: 1,
+        tokens: reportedTokens,
+        critiqueTokens: reportedTokens,
+        costUsd: sanitizeNonNegFinite(critiqueResult?.usage?.costUsd),
+      },
+    });
+
+    const parsedRaw = critiqueResult?.text ? parseReadOnlyCritiqueResponse(critiqueResult.text) : null;
+    const outcome = evaluateCritiqueVerdict({
+      parsed: parsedRaw,
+      expected: {
+        attemptId,
+        evidenceDigest,
+        verificationGeneration: gen,
+      },
+      criticProvider: critiqueResult?.provider ?? "critique_fallback",
+      criticModel: critiqueResult?.model,
+      criticFamily: critiqueResult?.modelFamily,
+      rollbackEnabled: orch.rollback.enabled,
+      failureReason,
+      evaluatedAt: afterNow,
+    });
+
+    // Priority 1 rejection/rollback always wins over post-budget abort reporting.
+    if (outcome.disposition === "awaiting_fix") {
+      return this.settleCritiqueAwaitingFix({
+        mainThreadId,
+        card: currentCard,
+        report: effectiveReport,
+        ledger: postBudget.ledger,
+        verdict: outcome.verdict,
+        blockerSummary: outcome.verdict.summary,
+        rollbackEnabled: orch.rollback.enabled,
+        now: afterNow,
+      });
+    }
+
+    if (!postBudget.ok) {
+      return this.settleCritiqueAwaitingFix({
+        mainThreadId,
+        card: currentCard,
+        report: effectiveReport,
+        ledger: postBudget.ledger,
+        verdict: outcome.verdict ?? null,
+        blockerSummary: `Critique aborted: task budget exceeded (${postBudget.exceededReason}).`,
+        rollbackEnabled: orch.rollback.enabled,
+        now: afterNow,
+      });
+    }
+
+    if (outcome.disposition === "degraded") {
+      return this.settleCritiqueDegraded({
+        botId,
+        mainThreadId,
+        workerThreadId,
+        currentSnap,
+        card: currentCard,
+        report: effectiveReport,
+        summary,
+        ledger: postBudget.ledger,
+        degradedReason: outcome.degradedReason,
+        verdict: outcome.verdict,
+        postNoticeOnPass,
+        now: afterNow,
+      });
+    }
+
+    if (outcome.disposition === "revise") {
+      const nextCritiqueRound = (currentCard.critiqueRounds ?? 0) + 1;
+      if (nextCritiqueRound <= orch.critique.maxCritiqueRounds) {
+        const reworkPrompt = buildCritiqueReworkPrompt(outcome.verdict, params.acceptanceCriteria, params.executionKind);
+        const reworkCard: IsolatedTaskCardState = {
+          ...currentCard,
+          attemptId,
+          status: "running",
+          verificationTier: "full_signoff",
+          verificationReport: effectiveReport,
+          orchestrationBoundary: "critique_pass",
+          critiqueRounds: nextCritiqueRound,
+          critiqueVerdict: outcome.verdict,
+          taskBudgetLedger: postBudget.ledger,
+          blockerSummary: undefined,
+          updatedAt: afterNow,
+        };
+        const reworkDecision: SessionLifecycleDecision = {
+          at: afterNow,
+          layer: "layer0",
+          provider: outcome.verdict.criticProvider,
+          ...(outcome.verdict.criticModel ? { model: outcome.verdict.criticModel } : {}),
+          latencyMs: 0,
+          intentClarity: "clear_actionable",
+          clarityP: 1,
+          topicShiftP: 0,
+          verificationTier: "full_signoff",
+          action: "verify_rework",
+        };
+        this.deps.store.patchThread(mainThreadId, {
+          phase: "executing_isolated",
+          isolatedTask: reworkCard,
+          lastDecision: reworkDecision,
+        });
+        this.deps.store.recordMetric("verifyAutoReworkCount", 1);
+        this.deps.judge.emitDecisionInspector(mainThreadId, reworkDecision);
+        this.emitState(mainThreadId);
+        const sent = await this.deps.sendToWorker({
+          botId,
+          workerThreadId,
+          text: reworkPrompt,
+          policy: currentSnap.lastTurnPolicy,
+        });
+        if (sent) return this.deps.store.getThread(mainThreadId);
+      }
+      return this.settleCritiqueAwaitingFix({
+        mainThreadId,
+        card: { ...currentCard, critiqueRounds: nextCritiqueRound },
+        report: effectiveReport,
+        ledger: postBudget.ledger,
+        verdict: outcome.verdict,
+        blockerSummary: outcome.verdict.summary,
+        rollbackEnabled: orch.rollback.enabled,
+        now: afterNow,
+      });
+    }
+
+    // Critique approved with valid binding triple and L2 pass + complete evidence.
+    if (postNoticeOnPass) {
+      const execMeta = this.resolveWorkerNoticeExecution(currentCard, workerThreadId, afterNow);
+      this.deps.appendMainNotice(botId, mainThreadId, summary, {
+        kind: "text",
+        turnSucceeded: true,
+        workerThreadId,
+        ...execMeta,
+      });
+    }
+    const awaitingCard: IsolatedTaskCardState = {
+      ...currentCard,
+      attemptId,
+      verificationGeneration: gen,
+      status: "awaiting_acceptance",
+      verificationTier: "full_signoff",
+      verificationReport: effectiveReport,
+      orchestrationMode: "critique",
+      orchestrationBoundary: "critique_pass",
+      critiqueVerdict: outcome.verdict,
+      taskBudgetLedger: postBudget.ledger,
+      acceptanceMode: "standard",
+      summary: summary.slice(0, 400),
+      updatedAt: afterNow,
+    };
+    const awaitDecision: SessionLifecycleDecision = {
+      at: afterNow,
+      layer: "layer0",
+      provider: outcome.verdict.criticProvider,
+      ...(outcome.verdict.criticModel ? { model: outcome.verdict.criticModel } : {}),
+      latencyMs: 0,
+      intentClarity: "clear_actionable",
+      clarityP: 1,
+      topicShiftP: 0,
+      verificationTier: "full_signoff",
+      action: "await_acceptance",
+    };
+    const nextTurns = currentSnap.turnsSinceFreshOrCompact + (postNoticeOnPass ? 1 : 0);
+    this.deps.store.patchThread(mainThreadId, {
+      phase: "awaiting_acceptance",
+      clarifyingRounds: 0,
+      isolatedTask: awaitingCard,
+      turnsSinceFreshOrCompact: nextTurns,
+      ...(nextTurns >= 1 ? { awaitingFirstTurnAfterFresh: false } : {}),
+      lastDecision: awaitDecision,
+    });
+    this.deps.store.recordMetric("verifyFullSignoffPassCount", 1);
+    this.deps.judge.emitDecisionInspector(mainThreadId, awaitDecision);
+    const awaitingSnap = this.emitState(mainThreadId);
+    this.emitIsolatedTelemetry({
+      botId,
+      mainThreadId,
+      snap: awaitingSnap,
+      outcome: "verified_pass",
+      phase: "verifying",
+      action: "await_acceptance",
+      now: afterNow,
     });
     return awaitingSnap;
   }
@@ -2309,12 +3196,41 @@ export class SessionLifecycleEngine {
     }
 
     if (allowAutoRework) {
+      const orch = resolveOrchestrationPolicy(this.deps.judge.getActivePolicy());
+      const baseLedger: TaskBudgetLedger = currentCard.taskBudgetLedger ?? {
+        totalModelCalls: 0,
+        totalTokens: 0,
+        critiqueTokens: 0,
+        totalCostUsd: 0,
+        deadlineAtMs: (currentCard.startedAt ?? doneNow) + orch.budget.taskDeadlineMs,
+      };
+      const cascadeBudgetCheck = assertWithinBudget({
+        ledger: baseLedger,
+        policy: orch.budget,
+        nowMs: doneNow,
+        delta: { modelCalls: 1 },
+      });
+      if (!cascadeBudgetCheck.ok) {
+        const budgetFailedCard: IsolatedTaskCardState = {
+          ...currentCard,
+          status: "awaiting_fix",
+          verificationReport: report,
+          taskBudgetLedger: cascadeBudgetCheck.ledger,
+          blockerSummary: `Cascade aborted: task budget exceeded (${cascadeBudgetCheck.exceededReason}).`,
+          updatedAt: doneNow,
+        };
+        this.deps.store.patchThread(mainThreadId, {
+          phase: "awaiting_fix",
+          isolatedTask: budgetFailedCard,
+        });
+        return this.emitState(mainThreadId);
+      }
       const cascadeOutcome = await this.tryCascadeEscalation({
         botId,
         mainThreadId,
         workerThreadId,
         preCascadeSnap: currentSnap,
-        preCascadeCard: currentCard,
+        preCascadeCard: { ...currentCard, taskBudgetLedger: cascadeBudgetCheck.ledger },
         report,
         tier,
         acceptanceCriteria,
@@ -2418,6 +3334,22 @@ export class SessionLifecycleEngine {
     const workerId = snap.isolatedTask.workerThreadId;
 
     if (ACCEPT_SIGNOFF_RE.test(ctx.trimmed)) {
+      const eligibility = evaluateCardAcceptanceEligibility(snap.isolatedTask);
+      if (!eligibility.eligible) {
+        const stampedCard: IsolatedTaskCardState = {
+          ...snap.isolatedTask,
+          acceptanceMode: "manual_exception_required",
+          updatedAt: ctx.now,
+        };
+        this.deps.store.patchThread(ctx.threadId, { isolatedTask: stampedCard });
+        this.emitState(ctx.threadId);
+        return this.proceedExecutingIsolatedReadOnly({
+          threadId: ctx.threadId,
+          runtime: ctx.runtime,
+          autoRouteEnabled: toggles.autoRoute,
+          now: ctx.now,
+        });
+      }
       const closed = this.acceptIsolated(ctx.botId, ctx.threadId);
       const policy = selectTurnExecutionPolicy({
         policy: this.deps.judge.getActivePolicy(),
@@ -2634,6 +3566,30 @@ export class SessionLifecycleEngine {
       return { outcome: this.handleAwaitingAcceptanceReadOnly(ctx), snap: ctx.snap };
     }
     if (!ctx.isShortAnaphora && ctx.judged.topicShiftP >= ctx.thresholds.topicShiftMinConfidence) {
+      // Implicit topic shift MUST NOT auto-complete degraded, incomplete, frozen, or unapproved Critique cards.
+      const eligibility = evaluateCardAcceptanceEligibility(ctx.snap.isolatedTask);
+      if (!eligibility.eligible) {
+        this.deps.store.patchThread(ctx.threadId, {
+          isolatedTask: {
+            ...ctx.snap.isolatedTask,
+            acceptanceMode: "manual_exception_required",
+            updatedAt: ctx.now,
+          },
+        });
+        this.emitState(ctx.threadId);
+        return {
+          outcome: this.proceedReadOnlyGuard({
+            threadId: ctx.threadId,
+            phase: ctx.snap.phase,
+            judged: ctx.judged,
+            runtime: ctx.runtime,
+            autoRouteEnabled: ctx.toggles.autoRoute,
+            hasExistingProject: ctx.hasExistingProject,
+            now: ctx.now,
+          }),
+          snap: this.deps.store.getThread(ctx.threadId),
+        };
+      }
       // User clearly moved on to another task -> accept & close out the awaiting session quietly, then continue to auto_fresh.
       return { outcome: null, snap: this.acceptIsolated(ctx.botId, ctx.threadId) };
     }
@@ -2651,6 +3607,29 @@ export class SessionLifecycleEngine {
       resolveExecutionKind(ctx.judged) === "workspace_build" &&
       (ctx.judged.intentClarity === "ambiguous_needs_plan" || PLAN_INTENT_RE.test(ctx.trimmed));
     if (needsClarify) {
+      // Implicit transition into clarifying MUST NOT auto-complete degraded, incomplete, frozen, or unapproved Critique cards.
+      if (ctx.snap.isolatedTask) {
+        const eligibility = evaluateCardAcceptanceEligibility(ctx.snap.isolatedTask);
+        if (!eligibility.eligible) {
+          this.deps.store.patchThread(ctx.threadId, {
+            isolatedTask: {
+              ...ctx.snap.isolatedTask,
+              acceptanceMode: "manual_exception_required",
+              updatedAt: ctx.now,
+            },
+          });
+          this.emitState(ctx.threadId);
+          return this.proceedReadOnlyGuard({
+            threadId: ctx.threadId,
+            phase: ctx.snap.phase,
+            judged: ctx.judged,
+            runtime: ctx.runtime,
+            autoRouteEnabled: ctx.toggles.autoRoute,
+            hasExistingProject: ctx.hasExistingProject,
+            now: ctx.now,
+          });
+        }
+      }
       const acceptedSnap = this.acceptIsolated(ctx.botId, ctx.threadId);
       return this.enterClarifyingPhase({
         threadId: ctx.threadId,
@@ -3342,12 +4321,32 @@ export class SessionLifecycleEngine {
     const mainThreadId = parentSnap.threadId;
     const now = this.now();
     const wasStoppedByUser = stopped || card.status === "stopped";
+    let activeCard = card;
     if (execution) {
       this.workerLastExecution.set(workerThreadId, execution);
+      const addedTokens =
+        sanitizeNonNegFinite(execution.inputTokens) + sanitizeNonNegFinite(execution.outputTokens);
+      if (addedTokens > 0 || card.taskBudgetLedger) {
+        const baseLedger: TaskBudgetLedger = card.taskBudgetLedger ?? {
+          totalModelCalls: 0,
+          totalTokens: 0,
+          critiqueTokens: 0,
+          totalCostUsd: 0,
+        };
+        activeCard = {
+          ...card,
+          taskBudgetLedger: {
+            ...baseLedger,
+            totalModelCalls: sanitizeNonNegFinite(baseLedger.totalModelCalls) + 1,
+            totalTokens: sanitizeNonNegFinite(baseLedger.totalTokens) + addedTokens,
+          },
+        };
+        this.deps.store.setIsolatedTask(mainThreadId, activeCard);
+      }
     }
 
     if (!wasStoppedByUser && awaitingExternalWork) {
-      this.recordWorkerAwaitingExternal({ mainThreadId, workerThreadId, card, reason: awaitingExternalReason, now });
+      this.recordWorkerAwaitingExternal({ mainThreadId, workerThreadId, card: activeCard, reason: awaitingExternalReason, now });
       return;
     }
     this.awaitingExternalWorkers.delete(workerThreadId);
@@ -3357,7 +4356,7 @@ export class SessionLifecycleEngine {
         botId,
         mainThreadId,
         parentSnap,
-        card,
+        card: activeCard,
         wasStoppedByUser,
         errorText,
         replyText,
@@ -3373,7 +4372,7 @@ export class SessionLifecycleEngine {
         mainThreadId,
         workerThreadId,
         parentSnap,
-        card,
+        card: activeCard,
         replyText,
         reason: awaitingInput.reason,
         now,
@@ -3381,13 +4380,13 @@ export class SessionLifecycleEngine {
       return;
     }
 
-    const tier: VerificationTier = verifyEnabled ? (card.verificationTier ?? "checkpoint") : "none";
+    const tier: VerificationTier = verifyEnabled ? (activeCard.verificationTier ?? "checkpoint") : "none";
     if (tier === "none") {
       const summary = (replyText.trim() || "Isolated execution completed.").slice(0, 3_500);
       this.closeCompletedWorker({
         botId,
         mainThreadId,
-        card,
+        card: activeCard,
         summary,
         workerThreadId,
         report: null,
@@ -3399,14 +4398,14 @@ export class SessionLifecycleEngine {
       return;
     }
 
-    const cardKind = card.executionKind ?? "workspace_build";
+    const cardKind = activeCard.executionKind ?? "workspace_build";
     const hasWorkspaceSupport = Boolean(this.deps.getWorkspaceDir) && this.deps.workspaceMode !== "none";
     const trackedByCurrentProcess = this.trackedWorkers.has(workerThreadId);
     await this.runVerificationCycle({
       botId,
       mainThreadId,
       workerThreadId,
-      card,
+      card: activeCard,
       summaryText: replyText,
       requireDiff: hasWorkspaceSupport && trackedByCurrentProcess && cardKind === "workspace_build",
       allowAutoRework: true,
@@ -3530,19 +4529,87 @@ export class SessionLifecycleEngine {
     this.deps.store.patchThread(threadId, { turnsSinceFreshOrCompact: 0 });
   }
 
-  acceptIsolated(botId: string, mainThreadId: string): ThreadLifecycleSnapshot {
+  tryAcceptIsolated(
+    botId: string,
+    mainThreadId: string,
+    options?: AcceptIsolatedOptions,
+  ): AcceptIsolatedResult {
     const snap = this.deps.store.getThread(mainThreadId);
     const card = snap.isolatedTask;
-    this.bumpVerifyGen(mainThreadId);
-    if (!card) return snap;
+    if (!card) {
+      return { ok: true, snapshot: snap };
+    }
 
     const now = this.now();
+    const eligibility = evaluateCardAcceptanceEligibility(card);
+    let manualExceptionAudit: IsolatedTaskCardState["manualExceptionAudit"];
+
+    if (!eligibility.eligible) {
+      const stampedCard: IsolatedTaskCardState = {
+        ...card,
+        acceptanceMode: "manual_exception_required",
+        updatedAt: now,
+      };
+      this.deps.store.patchThread(mainThreadId, { isolatedTask: stampedCard });
+      const stampedSnap = this.emitState(mainThreadId);
+
+      if (eligibility.code === "workspace_frozen" || eligibility.code === "critique_approval_required") {
+        return {
+          ok: false,
+          status: 409,
+          code: eligibility.code,
+          error: eligibility.reason ?? "Acceptance blocked by live verification guard.",
+          snapshot: stampedSnap,
+        };
+      }
+      if (options?.exceptionConfirmationEnabled !== true) {
+        return {
+          ok: false,
+          status: 409,
+          code: "manual_exception_ui_not_enabled",
+          error: "Manual degraded exception confirmation is not enabled yet.",
+          snapshot: stampedSnap,
+        };
+      }
+      if (options?.acceptDegradedException !== true) {
+        return {
+          ok: false,
+          status: 409,
+          code: "manual_exception_confirmation_required",
+          error: "Explicit acceptDegradedException confirmation is required for degraded or incomplete evidence.",
+          snapshot: stampedSnap,
+        };
+      }
+      const actor = options.confirmedBy?.trim();
+      if (!actor) {
+        return {
+          ok: false,
+          status: 409,
+          code: "trusted_actor_required",
+          error: "A trusted server-verified actor is required to confirm a manual exception.",
+          snapshot: stampedSnap,
+        };
+      }
+      const cleanReason = options.reason?.trim() ? redactSensitiveText(options.reason.trim()).slice(0, 400) : undefined;
+      manualExceptionAudit = {
+        acceptedAt: now,
+        confirmedBy: actor,
+        ...(cleanReason ? { reason: cleanReason } : {}),
+        ...(card.verificationReport?.verdict ? { previousVerdict: card.verificationReport.verdict } : {}),
+        ...(card.verificationReport?.evidenceState ? { previousEvidenceState: card.verificationReport.evidenceState } : {}),
+      };
+    }
+
+    this.bumpVerifyGen(mainThreadId);
     this.clearWorkerBaselineState(card.workerThreadId);
     this.deps.deleteWorkerTask(botId, card.workerThreadId);
 
     const acceptedCard: IsolatedTaskCardState = {
       ...card,
       status: "completed",
+      ...(manualExceptionAudit
+        ? { acceptanceMode: "manual_exception_required" as const, manualExceptionAudit }
+        : { acceptanceMode: "standard" as const }),
       updatedAt: now,
     };
     const decision: SessionLifecycleDecision = {
@@ -3581,7 +4648,15 @@ export class SessionLifecycleEngine {
       now,
     });
     void this.maybeScheduleWarmCompact(botId, mainThreadId, true).catch(() => {});
-    return nextSnap;
+    return { ok: true, snapshot: nextSnap };
+  }
+
+  acceptIsolated(
+    botId: string,
+    mainThreadId: string,
+    options?: AcceptIsolatedOptions,
+  ): ThreadLifecycleSnapshot {
+    return this.tryAcceptIsolated(botId, mainThreadId, options).snapshot;
   }
 
   async reverifyIsolated(botId: string, mainThreadId: string): Promise<ThreadLifecycleSnapshot> {

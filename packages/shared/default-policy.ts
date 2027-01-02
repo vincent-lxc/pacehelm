@@ -1,4 +1,12 @@
-import { DEFAULT_CASCADE_POLICY, type HarnessPolicyBundle } from "./policy-schema.ts";
+import {
+  DEFAULT_CASCADE_POLICY,
+  DEFAULT_CRITIQUE_POLICY,
+  DEFAULT_CROSS_FAMILY_AFFINITY_POLICY,
+  DEFAULT_ORCHESTRATION_POLICY,
+  DEFAULT_ROLLBACK_POLICY,
+  DEFAULT_TASK_BUDGET_POLICY,
+  type HarnessPolicyBundle,
+} from "./policy-schema.ts";
 
 /**
  * Default dual-axis PaceHelm routing and verification policy across public AI provider tiers.
@@ -150,6 +158,14 @@ export const DEFAULT_HARNESS_POLICY: HarnessPolicyBundle = {
       ...DEFAULT_CASCADE_POLICY,
       eligibleSourceTiers: [...DEFAULT_CASCADE_POLICY.eligibleSourceTiers],
     },
+  },
+  orchestration: {
+    mode: DEFAULT_ORCHESTRATION_POLICY.mode,
+    crossFamilyAffinity: { ...DEFAULT_CROSS_FAMILY_AFFINITY_POLICY },
+    critique: { ...DEFAULT_CRITIQUE_POLICY },
+    rollback: { ...DEFAULT_ROLLBACK_POLICY },
+    budget: { ...DEFAULT_TASK_BUDGET_POLICY },
+    cachePrefixGuard: DEFAULT_ORCHESTRATION_POLICY.cachePrefixGuard,
   },
 };
 
