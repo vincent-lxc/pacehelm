@@ -7,6 +7,7 @@ import {
   type OpenPairInBrowserOptions,
   type OpenPairInBrowserResult,
 } from "./open-browser.ts";
+import { runAtifCli } from "./atif.ts";
 import { runRegradeCli } from "./regrade.ts";
 import {
   buildAllowedOrigins,
@@ -48,6 +49,8 @@ const HELP_TEXT = `pacehelm compare — Local AG-UI bridge for comparing Raw AI 
 Usage:
   npx @pacehelm/core compare [options]
   npx @pacehelm/core regrade --bundle <dir> [options]
+  npx @pacehelm/core regrade --atif <file> [options]
+  npx @pacehelm/core atif <export|import|validate> [options]
 
 Options:
   --port <number>            Loopback port on 127.0.0.1 (default: ${DEFAULT_COMPARE_PORT})
@@ -274,10 +277,14 @@ export async function runCompareCli(
   argv: readonly string[],
   io: CompareCliIo = DEFAULT_CLI_IO,
 ): Promise<{ exitCode: number; close?: () => Promise<void>; url?: string }> {
-  // Dispatch offline regrade strictly before touching bridge, network, browser, or credentials.
+  // Dispatch offline commands strictly before touching bridge, network, browser, or credentials.
   if (argv[0] === "regrade") {
     const regradeResult = await runRegradeCli(argv.slice(1), io);
     return { exitCode: regradeResult.exitCode };
+  }
+  if (argv[0] === "atif") {
+    const atifResult = await runAtifCli(argv.slice(1), io);
+    return { exitCode: atifResult.exitCode };
   }
 
   let parsed: CompareCliArgs;

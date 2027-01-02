@@ -1,4 +1,5 @@
 export * from "./acp-client.ts";
+export * from "./atif.ts";
 export * from "./bundle.ts";
 export * from "./cli.ts";
 export * from "./config.ts";

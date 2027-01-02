@@ -7,6 +7,13 @@ import {
   type ConfidenceInterval95,
 } from "../shared/routing-benchmark.ts";
 import {
+  MAX_ATIF_CLI_FILE_BYTES,
+  MAX_ATIF_CLI_LINE_BYTES,
+  readAtifAsBundleRecords,
+  type AtifPairMetadata,
+  type AtifSourceFormat,
+} from "./atif.ts";
+import {
   assertNotRepoOrBundlePath,
   assertSafeBundleDirForWrite,
   assertSafeNonSymlinkPath,
@@ -15,13 +22,16 @@ import {
   BundleManifestSchema,
   BundleScoresFileSchema,
   BundleTurnRecordSchema,
+  canonicalizeJson,
   compareCodeUnits,
   computeLaneMappingSha256,
   LaneMapFileSchema,
+  priceSingleCall,
   PricingTableSchema,
   readBoundedNonSymlinkFile,
   RubricWeightsSchema,
   sha256Hex,
+  validateScoresAgainstTurnsAndMap,
   type BlindJudgeCostMeta,
   type BlindScoreEntry,
   type BundleCallRecord,
@@ -29,16 +39,36 @@ import {
   type BundleScoresFile,
   type BundleTurnRecord,
   type LaneMapFile,
-  type PricingRateEntry,
   type PricingTable,
   type RubricWeights,
   type ScoreDimensions,
+  type UnpricedCallItem,
 } from "./bundle.ts";
-import { aggregateCacheUsage, type CacheUsageAggregate, type ProviderPricingStatus } from "./providers.ts";
+import { aggregateCacheUsage, type CacheUsageAggregate } from "./providers.ts";
+
+export type { UnpricedCallItem } from "./bundle.ts";
+
+export const TIE_FLOAT_EPSILON = 1e-12;
+
+export interface ExcludedRepeatedTrialTask {
+  taskId: string;
+  reason: "heterogeneous_version" | "heterogeneous_signature" | "heterogeneous_policy_version";
+  trialIds: string[];
+  pairIds: string[];
+}
+
+export interface RepeatedTrialPassAtKOptions {
+  manifestPacehelmVersion?: string;
+  pairMetadata?: ReadonlyMap<string, AtifPairMetadata>;
+}
 
 export interface RegradeCliArgs {
   command: "regrade" | "help";
   bundleDir?: string;
+  atifPath?: string;
+  defaultLane?: "raw" | "pacehelm";
+  maxFileBytes?: number;
+  maxLineBytes?: number;
   pricingPath?: string;
   tieBand?: number;
   weights?: RubricWeights;
@@ -51,15 +81,6 @@ export interface RegradeCliArgs {
 export interface RegradeCliIo {
   stdout: (line: string) => void;
   stderr: (line: string) => void;
-}
-
-export interface UnpricedCallItem {
-  callId: string;
-  lane: "raw" | "pacehelm";
-  role: BundleCallRecord["role"];
-  model: string | null;
-  reason: Exclude<ProviderPricingStatus, "priced" | "pending">;
-  missingRates: string[];
 }
 
 export interface RegradeLaneCostSummary {
@@ -95,6 +116,7 @@ export interface RegradeQualitySummary {
   ci95HalfWidth: number | null;
   bootstrapCi95: ConfidenceInterval95 | null;
   passAtK: number | null;
+  excludedRepeatedTrialTasks: ExcludedRepeatedTrialTask[];
   tieBand: number;
   rubricWeights: RubricWeights;
   dimensionsUsed: boolean;
@@ -109,6 +131,8 @@ export interface RegradeReport {
   inferenceCostUsd: 0;
   costBasis: "reference_estimate";
   bundleDir: string;
+  sourceFormat?: AtifSourceFormat;
+  lossyFields?: string[];
   integrity: {
     mode: "consistency_check_only";
     note: string;
@@ -127,14 +151,19 @@ const REGRADE_HELP_TEXT = `pacehelm regrade — Offline deterministic re-evaluat
 
 Usage:
   npx @pacehelm/core regrade --bundle <dir> [options]
+  npx @pacehelm/core regrade --atif <file> [options]
 
 Options:
   --bundle <dir>               Path to a finalized pacehelm-compare-bundle-v1 directory
+  --atif <file>                Path to an ATIF v2.0 NDJSON file (in-memory; no --attach-scores)
+  --default-lane <raw|pacehelm> Fallback lane for external lossy ATIF imports (default: raw)
+  --max-file-bytes <n>         Max ATIF input bytes (up to ${MAX_ATIF_CLI_FILE_BYTES})
+  --max-line-bytes <n>         Max ATIF single-line bytes (up to ${MAX_ATIF_CLI_LINE_BYTES})
   --pricing <pricing.json>     Override per-model reference pricing table
   --tie-band <0..5>            Strict pair tie band (|delta| < tieBand => tie; default from scores/manifest)
   --weights <c,s,k>            Override rubric weights (finite non-negative, sum to 1; requires dimensions)
   --out <report.json>          Write JSON report atomically instead of stdout
-  --attach-scores <file>       Attach blind scores.json (requires --lane-map)
+  --attach-scores <file>       Attach blind scores.json (requires --lane-map; --bundle only)
   --lane-map <file>            Canonical lane-map.json for Pass 1/2/3 unblinding
   --out-bundle <derived-dir>   Write derived bundle copy when attaching scores (keeps original immutable)
   -h, --help                   Show this help message
@@ -169,11 +198,43 @@ function parseWeights(raw: string): RubricWeights {
   });
 }
 
+function parseBoundedLimitFlag(raw: string, label: string, max: number): number {
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(value) || value < 1 || value > max || String(value) !== raw.trim()) {
+    throw new Error(`Invalid ${label} value "${raw}". Expected integer in [1, ${max}].`);
+  }
+  return value;
+}
+
 function applyRegradeFlag(args: readonly string[], index: number, state: RegradeCliArgs): number {
   const flag = args[index];
   const flagMap: Record<string, () => void> = {
     "--bundle": () => {
       state.bundleDir = requireRegradeFlagValue(args, index + 1, "--bundle");
+    },
+    "--atif": () => {
+      state.atifPath = requireRegradeFlagValue(args, index + 1, "--atif");
+    },
+    "--default-lane": () => {
+      const val = requireRegradeFlagValue(args, index + 1, "--default-lane");
+      if (val !== "raw" && val !== "pacehelm") {
+        throw new Error(`Invalid --default-lane "${val}". Expected raw or pacehelm.`);
+      }
+      state.defaultLane = val;
+    },
+    "--max-file-bytes": () => {
+      state.maxFileBytes = parseBoundedLimitFlag(
+        requireRegradeFlagValue(args, index + 1, "--max-file-bytes"),
+        "--max-file-bytes",
+        MAX_ATIF_CLI_FILE_BYTES,
+      );
+    },
+    "--max-line-bytes": () => {
+      state.maxLineBytes = parseBoundedLimitFlag(
+        requireRegradeFlagValue(args, index + 1, "--max-line-bytes"),
+        "--max-line-bytes",
+        MAX_ATIF_CLI_LINE_BYTES,
+      );
     },
     "--pricing": () => {
       state.pricingPath = requireRegradeFlagValue(args, index + 1, "--pricing");
@@ -215,8 +276,14 @@ export function parseRegradeCliArgs(argv: readonly string[]): RegradeCliArgs {
   while (idx < argv.length) {
     idx = applyRegradeFlag(argv, idx, state) + 1;
   }
-  if (!state.bundleDir) {
-    throw new Error('Missing required --bundle <dir>. Run "pacehelm regrade --help" for usage.');
+  if (state.bundleDir && state.atifPath) {
+    throw new Error("--bundle and --atif are mutually exclusive.");
+  }
+  if (!state.bundleDir && !state.atifPath) {
+    throw new Error('Missing required --bundle <dir> or --atif <file>. Run "pacehelm regrade --help" for usage.');
+  }
+  if (state.atifPath && (state.attachScoresPath || state.outBundleDir)) {
+    throw new Error("--attach-scores is only supported with --bundle.");
   }
   if (state.attachScoresPath && !state.laneMapPath) {
     throw new Error("--attach-scores requires --lane-map <lane-map.json>.");
@@ -277,66 +344,6 @@ export function loadAndVerifyBundle(bundleDir: string): LoadedBundle {
     throw new Error(`Bundle callsCount mismatch: expected ${manifest.callsCount}, got ${totalCalls}.`);
   }
   return { bundleDir: absDir, manifest, turnsBytes, turns };
-}
-
-function indexLaneMap(laneMap: LaneMapFile): Map<string, { laneX: "raw" | "pacehelm"; laneY: "raw" | "pacehelm" }> {
-  const index = new Map<string, { laneX: "raw" | "pacehelm"; laneY: "raw" | "pacehelm" }>();
-  for (const entry of laneMap.entries) {
-    const key = `${entry.pairId}\0${entry.pass}`;
-    if (index.has(key)) {
-      throw new Error(`Duplicate lane-map entry for pairId=${entry.pairId}, pass=${entry.pass}.`);
-    }
-    index.set(key, { laneX: entry.laneX, laneY: entry.laneY });
-  }
-  return index;
-}
-
-function validateScoresAgainstTurnsAndMap(
-  scores: BundleScoresFile,
-  laneMap: LaneMapFile,
-  turns: readonly BundleTurnRecord[],
-): Map<string, { laneX: "raw" | "pacehelm"; laneY: "raw" | "pacehelm" }> {
-  const mapSha = computeLaneMappingSha256(laneMap.entries);
-  if (mapSha !== scores.laneMappingSha256) {
-    throw new Error("lane-map.json canonical SHA-256 does not match scores.laneMappingSha256.");
-  }
-  const mapIndex = indexLaneMap(laneMap);
-  const turnKeys = new Set(
-    turns
-      .filter((t) => t.pairId !== undefined)
-      .map((t) => `${t.pairId}\0${t.lane}\0${t.turnIndex}`),
-  );
-  const seenEntries = new Set<string>();
-  const pairPassLanes = new Map<string, Set<"X" | "Y">>();
-
-  for (const entry of scores.entries) {
-    const mapKey = `${entry.pairId}\0${entry.pass}`;
-    const mapping = mapIndex.get(mapKey);
-    if (!mapping) {
-      throw new Error(`Missing lane-map entry for pairId=${entry.pairId}, pass=${entry.pass}.`);
-    }
-    const realLane = entry.anonymousLane === "X" ? mapping.laneX : mapping.laneY;
-    if (!turnKeys.has(`${entry.pairId}\0${realLane}\0${entry.turnIndex}`)) {
-      throw new Error(
-        `Score references unknown turn (pairId=${entry.pairId}, lane=${realLane}, turnIndex=${entry.turnIndex}).`,
-      );
-    }
-    const entryKey = `${entry.pairId}\0${entry.turnIndex}\0${entry.pass}\0${entry.anonymousLane}`;
-    if (seenEntries.has(entryKey)) {
-      throw new Error(`Duplicate score entry for ${entryKey}.`);
-    }
-    seenEntries.add(entryKey);
-    const groupKey = `${entry.pairId}\0${entry.turnIndex}\0${entry.pass}`;
-    const laneSet = pairPassLanes.get(groupKey) ?? new Set<"X" | "Y">();
-    laneSet.add(entry.anonymousLane);
-    pairPassLanes.set(groupKey, laneSet);
-  }
-  for (const [groupKey, laneSet] of pairPassLanes.entries()) {
-    if (!laneSet.has("X") || !laneSet.has("Y")) {
-      throw new Error(`Incomplete paired anonymous lanes for ${groupKey.replaceAll("\0", ":")}.`);
-    }
-  }
-  return mapIndex;
 }
 
 export interface AttachScoresOptions {
@@ -405,121 +412,6 @@ export function attachScoresToBundle(options: AttachScoresOptions): {
     scoresSha256,
     laneMappingSha256,
   };
-}
-
-function addComponentCost(
-  tokens: number,
-  rate: number | undefined,
-  label: string,
-  missingRates: string[],
-): number {
-  if (tokens <= 0) return 0;
-  if (rate === undefined) {
-    missingRates.push(label);
-    return 0;
-  }
-  return (tokens / 1_000_000) * rate;
-}
-
-function priceCacheWriteComponent(
-  usage: NonNullable<BundleCallRecord["usage"]>,
-  rates: PricingRateEntry,
-  missingRates: string[],
-): number {
-  const breakdown = usage.cacheWriteBreakdown;
-  if (!breakdown) {
-    return addComponentCost(
-      usage.cacheWriteInputTokens ?? 0,
-      rates.cacheWriteInputPerMillionUsd,
-      "cacheWriteInputPerMillionUsd",
-      missingRates,
-    );
-  }
-  const rate5m = rates.cacheWrite5mPerMillionUsd ?? rates.cacheWriteInputPerMillionUsd;
-  return (
-    addComponentCost(breakdown.ephemeral5mTokens ?? 0, rate5m, "cacheWrite5mPerMillionUsd", missingRates) +
-    addComponentCost(breakdown.ephemeral1hTokens ?? 0, rates.cacheWrite1hPerMillionUsd, "cacheWrite1hPerMillionUsd", missingRates)
-  );
-}
-
-function computeCompleteCallCost(
-  usage: NonNullable<BundleCallRecord["usage"]>,
-  rates: PricingRateEntry,
-): { cost: number; missingRates: string[] } {
-  const missingRates: string[] = [];
-  const cost =
-    addComponentCost(usage.uncachedInputTokens ?? 0, rates.uncachedInputPerMillionUsd, "uncachedInputPerMillionUsd", missingRates) +
-    addComponentCost(usage.cachedInputTokens ?? 0, rates.cachedInputPerMillionUsd, "cachedInputPerMillionUsd", missingRates) +
-    addComponentCost(usage.toolUsePromptTokens ?? 0, rates.toolUseInputPerMillionUsd, "toolUseInputPerMillionUsd", missingRates) +
-    addComponentCost(usage.canonicalOutputTokens ?? 0, rates.outputPerMillionUsd, "outputPerMillionUsd", missingRates) +
-    priceCacheWriteComponent(usage, rates, missingRates);
-  return { cost, missingRates };
-}
-
-function hasInvalidCacheWriteBreakdown(usage: NonNullable<BundleCallRecord["usage"]>): boolean {
-  const breakdown = usage.cacheWriteBreakdown;
-  if (!breakdown) return false;
-  const hasAnyField =
-    breakdown.ephemeral5mTokens !== undefined || breakdown.ephemeral1hTokens !== undefined;
-  if (!hasAnyField || usage.cacheWriteInputTokens === undefined) return true;
-  const e5m = breakdown.ephemeral5mTokens ?? 0;
-  const e1h = breakdown.ephemeral1hTokens ?? 0;
-  const sum = e5m + e1h;
-  return !Number.isSafeInteger(sum) || sum !== usage.cacheWriteInputTokens;
-}
-
-function priceSingleCall(
-  call: BundleCallRecord,
-  lane: "raw" | "pacehelm",
-  pricingTable: PricingTable | null,
-): { costUsd: number | null; unpriced?: UnpricedCallItem } {
-  const usage = call.usage;
-  if (
-    call.usageStatus === "anomaly" ||
-    usage?.usageSemantics === "unknown" ||
-    usage?.usageAnomaly ||
-    (usage && hasInvalidCacheWriteBreakdown(usage))
-  ) {
-    return {
-      costUsd: null,
-      unpriced: { callId: call.callId, lane, role: call.role, model: call.model, reason: "anomaly", missingRates: [] },
-    };
-  }
-  if (!usage || call.usageStatus === "missing" || call.usageStatus === "partial") {
-    return {
-      costUsd: null,
-      unpriced: {
-        callId: call.callId,
-        lane,
-        role: call.role,
-        model: call.model,
-        reason: "incomplete_usage",
-        missingRates: [],
-      },
-    };
-  }
-  const rates = call.model && pricingTable ? pricingTable[call.model] : undefined;
-  if (!rates) {
-    return {
-      costUsd: null,
-      unpriced: {
-        callId: call.callId,
-        lane,
-        role: call.role,
-        model: call.model,
-        reason: "unpriced_model",
-        missingRates: ["model_entry"],
-      },
-    };
-  }
-  const { cost, missingRates } = computeCompleteCallCost(usage, rates);
-  if (missingRates.length > 0) {
-    return {
-      costUsd: null,
-      unpriced: { callId: call.callId, lane, role: call.role, model: call.model, reason: "unpriced_model", missingRates },
-    };
-  }
-  return { costUsd: cost };
 }
 
 function resolveAuxJudgeCost(auxJudgeCalls: number, auxJudgePriced: number, auxJudgeCost: number): number | null {
@@ -679,7 +571,13 @@ function resolveTurnScores(params: {
 }): { raw: number; pacehelm: number; pass3Triggered: boolean } {
   const p1 = params.byPass.get(1);
   const p2 = params.byPass.get(2);
+  const p3 = params.byPass.get(3);
   if (p1 && !p2) {
+    if (p3 !== undefined || params.byPass.size !== 1) {
+      throw new Error(
+        `Malformed scoring passes for turn ${params.label}: Pass 1 present without Pass 2 alongside unexpected pass(es).`,
+      );
+    }
     return {
       raw: effectiveEntryOverall(p1.raw, params.weights, params.useDims),
       pacehelm: effectiveEntryOverall(p1.pacehelm, params.weights, params.useDims),
@@ -698,7 +596,6 @@ function resolveTurnScores(params: {
     useDims: params.useDims,
   });
   if (triggerPass3) {
-    const p3 = params.byPass.get(3);
     if (!p3) {
       throw new Error(`Missing required Pass 3 tiebreak for discordant turn ${params.label}.`);
     }
@@ -743,29 +640,133 @@ function resolveTurnScores(params: {
   };
 }
 
-function computeRepeatedTrialPassAtK(
+function normalizeZero(value: number): number {
+  return Math.abs(value) <= TIE_FLOAT_EPSILON ? 0 : value;
+}
+
+function buildLaneSignature(
+  turns: readonly BundleTurnRecord[],
+  lane: "raw" | "pacehelm",
+): Array<[string, string, string]> {
+  return turns
+    .filter((t) => t.lane === lane)
+    .sort((a, b) => a.turnIndex - b.turnIndex)
+    .map((t) => [t.providerId, t.requestedModel, t.effectiveModel]);
+}
+
+interface RepeatedTrialEntry {
+  pairId: string;
+  trialId: string;
+  win: boolean;
+  signatureJson: string;
+  pacehelmVersion: string | null;
+  policyVersion: string | null;
+}
+
+function collectPairTrialEntries(
   turns: readonly BundleTurnRecord[],
   pairOutcomeMap: ReadonlyMap<string, PairOutcomeKind>,
-): number | null {
-  const taskTrials = new Map<string, Array<{ trialId: string; win: boolean }>>();
-  const seenPair = new Set<string>();
+  options?: RepeatedTrialPassAtKOptions,
+): Map<string, RepeatedTrialEntry[]> {
+  const byPair = new Map<string, BundleTurnRecord[]>();
   for (const turn of turns) {
-    if (!turn.pairId || !turn.taskId || !turn.trialId || seenPair.has(turn.pairId)) continue;
-    const outcome = pairOutcomeMap.get(turn.pairId);
-    if (!outcome) continue;
-    seenPair.add(turn.pairId);
-    const list = taskTrials.get(turn.taskId) ?? [];
-    list.push({ trialId: turn.trialId, win: outcome === "win" });
-    taskTrials.set(turn.taskId, list);
+    if (!turn.pairId) continue;
+    const list = byPair.get(turn.pairId) ?? [];
+    list.push(turn);
+    byPair.set(turn.pairId, list);
   }
-  const eligible = [...taskTrials.values()].filter((items) => new Set(items.map((i) => i.trialId)).size >= 2);
-  if (eligible.length === 0) return null;
+  const seenTaskTrialToPair = new Map<string, string>();
+  const taskTrials = new Map<string, RepeatedTrialEntry[]>();
+  for (const [pairId, pairTurns] of [...byPair.entries()].sort((a, b) => compareCodeUnits(a[0], b[0]))) {
+    const taskIds = new Set(pairTurns.map((t) => t.taskId).filter((v): v is string => v !== undefined));
+    const trialIds = new Set(pairTurns.map((t) => t.trialId).filter((v): v is string => v !== undefined));
+    if (taskIds.size > 1 || trialIds.size > 1) {
+      throw new Error(`Conflicting taskId/trialId values within pairId=${pairId}.`);
+    }
+    const taskId = [...taskIds][0];
+    const trialId = [...trialIds][0];
+    if (!taskId || !trialId) continue;
+    const dupKey = `${taskId}\0${trialId}`;
+    const existingPair = seenTaskTrialToPair.get(dupKey);
+    if (existingPair && existingPair !== pairId) {
+      throw new Error(
+        `Duplicate (taskId, trialId) across distinct pairIds: (${taskId}, ${trialId}) in ${existingPair} and ${pairId}.`,
+      );
+    }
+    seenTaskTrialToPair.set(dupKey, pairId);
+    const outcome = pairOutcomeMap.get(pairId);
+    if (!outcome) continue;
+    const meta = options?.pairMetadata?.get(pairId);
+    const entry: RepeatedTrialEntry = {
+      pairId,
+      trialId,
+      win: outcome === "win",
+      signatureJson: canonicalizeJson({
+        raw: buildLaneSignature(pairTurns, "raw"),
+        pacehelm: buildLaneSignature(pairTurns, "pacehelm"),
+      }),
+      pacehelmVersion: meta?.pacehelmVersion ?? options?.manifestPacehelmVersion ?? null,
+      policyVersion: meta?.policyVersion ?? null,
+    };
+    const list = taskTrials.get(taskId) ?? [];
+    list.push(entry);
+    taskTrials.set(taskId, list);
+  }
+  return taskTrials;
+}
+
+function classifyTaskHomogeneity(
+  taskId: string,
+  items: readonly RepeatedTrialEntry[],
+): ExcludedRepeatedTrialTask | null {
+  const trialIds = items.map((i) => i.trialId);
+  const pairIds = items.map((i) => i.pairId);
+  if (new Set(items.map((i) => i.pacehelmVersion)).size > 1) {
+    return { taskId, reason: "heterogeneous_version", trialIds, pairIds };
+  }
+  if (new Set(items.map((i) => i.policyVersion)).size > 1) {
+    return { taskId, reason: "heterogeneous_policy_version", trialIds, pairIds };
+  }
+  if (new Set(items.map((i) => i.signatureJson)).size > 1) {
+    return { taskId, reason: "heterogeneous_signature", trialIds, pairIds };
+  }
+  return null;
+}
+
+/**
+ * Computes repeated-trial pass@k using per-(pairId, lane) ordered model sequences.
+ * Heterogeneous versions or signatures are excluded with structured reasons rather than throwing;
+ * duplicate (taskId, trialId) is rejected only across distinct pairIds.
+ */
+export function computeRepeatedTrialPassAtK(
+  turns: readonly BundleTurnRecord[],
+  pairOutcomeMap: ReadonlyMap<string, PairOutcomeKind>,
+  options?: RepeatedTrialPassAtKOptions,
+): { passAtK: number | null; excludedRepeatedTrialTasks: ExcludedRepeatedTrialTask[] } {
+  const taskTrials = collectPairTrialEntries(turns, pairOutcomeMap, options);
+  const excludedRepeatedTrialTasks: ExcludedRepeatedTrialTask[] = [];
+  const eligible: RepeatedTrialEntry[][] = [];
+  for (const [taskId, items] of [...taskTrials.entries()].sort((a, b) => compareCodeUnits(a[0], b[0]))) {
+    if (new Set(items.map((i) => i.trialId)).size < 2) continue;
+    const exclusion = classifyTaskHomogeneity(taskId, items);
+    if (exclusion) {
+      excludedRepeatedTrialTasks.push(exclusion);
+      continue;
+    }
+    eligible.push(items);
+  }
+  if (eligible.length === 0) {
+    return { passAtK: null, excludedRepeatedTrialTasks };
+  }
   const values = eligible.map((items) => estimatePassAtK(items.length, items.filter((i) => i.win).length, 2));
-  return values.reduce((sum, v) => sum + v, 0) / values.length;
+  return {
+    passAtK: values.reduce((sum, v) => sum + v, 0) / values.length,
+    excludedRepeatedTrialTasks,
+  };
 }
 
 function classifyPairOutcome(delta: number, tieBand: number): PairOutcomeKind {
-  if (delta === 0 || Math.abs(delta) < tieBand) return "tie";
+  if (Math.abs(delta) <= TIE_FLOAT_EPSILON || Math.abs(delta) < tieBand) return "tie";
   return delta > 0 ? "win" : "loss";
 }
 
@@ -807,7 +808,7 @@ function summarizePairOutcomes(
   for (const [pairId, items] of [...pairBuckets.entries()].sort((a, b) => compareCodeUnits(a[0], b[0]))) {
     const rawMean = items.reduce((s, i) => s + i.raw, 0) / items.length;
     const pacehelmMean = items.reduce((s, i) => s + i.pacehelm, 0) / items.length;
-    const delta = pacehelmMean - rawMean;
+    const delta = normalizeZero(pacehelmMean - rawMean);
     const outcome = classifyPairOutcome(delta, tieBand);
     if (outcome === "win") wins += 1;
     else if (outcome === "loss") losses += 1;
@@ -833,6 +834,8 @@ function evaluateScores(params: {
   turns: readonly BundleTurnRecord[];
   overrideWeights?: RubricWeights;
   overrideTieBand?: number;
+  manifestPacehelmVersion?: string;
+  pairMetadata?: ReadonlyMap<string, AtifPairMetadata>;
 }): RegradeQualitySummary {
   const mapIndex = validateScoresAgainstTurnsAndMap(params.scores, params.laneMap, params.turns);
   const allHaveDims = params.scores.entries.every((entry) => entry.dimensions !== undefined);
@@ -865,6 +868,10 @@ function evaluateScores(params: {
     pairBuckets,
     tieBand,
   );
+  const repeated = computeRepeatedTrialPassAtK(params.turns, pairOutcomeMap, {
+    manifestPacehelmVersion: params.manifestPacehelmVersion,
+    pairMetadata: params.pairMetadata,
+  });
   const deltas = pairOutcomes.map((p) => p.delta);
   const pairCount = pairOutcomes.length;
   return {
@@ -875,10 +882,11 @@ function evaluateScores(params: {
     losses,
     winRate: pairCount > 0 ? wins / pairCount : 0,
     nonLossRate: pairCount > 0 ? (wins + ties) / pairCount : 0,
-    pairMeanDelta: pairCount > 0 ? deltas.reduce((s, d) => s + d, 0) / pairCount : 0,
+    pairMeanDelta: pairCount > 0 ? normalizeZero(deltas.reduce((s, d) => s + d, 0) / pairCount) : 0,
     ci95HalfWidth: computeCi95HalfWidth(deltas),
     bootstrapCi95: computeBootstrapCi95(deltas),
-    passAtK: computeRepeatedTrialPassAtK(params.turns, pairOutcomeMap),
+    passAtK: repeated.passAtK,
+    excludedRepeatedTrialTasks: repeated.excludedRepeatedTrialTasks,
     tieBand,
     rubricWeights,
     dimensionsUsed: allHaveDims,
@@ -897,6 +905,66 @@ export interface RegradeBundleOptions {
   tieBand?: number;
   weights?: RubricWeights;
   laneMapPath?: string;
+}
+
+export interface RegradeAtifOptions {
+  atifPath: string;
+  pricingTable?: PricingTable | null;
+  tieBand?: number;
+  weights?: RubricWeights;
+  defaultLane?: "raw" | "pacehelm";
+  maxFileBytes?: number;
+  maxLineBytes?: number;
+}
+
+function buildRegradeReportFromLoaded(params: {
+  sourceLabel: string;
+  manifest: BundleManifest;
+  turns: readonly BundleTurnRecord[];
+  pricingTable: PricingTable | null;
+  scores: BundleScoresFile | null;
+  laneMap: LaneMapFile | null;
+  scoresSha256: string | null;
+  laneMappingSha256: string | null;
+  overrideWeights?: RubricWeights;
+  overrideTieBand?: number;
+  pairMetadata?: ReadonlyMap<string, AtifPairMetadata>;
+  sourceFormat?: AtifSourceFormat;
+  lossyFields?: string[];
+}): RegradeReport {
+  const quality =
+    params.scores && params.laneMap
+      ? evaluateScores({
+          scores: params.scores,
+          laneMap: params.laneMap,
+          turns: params.turns,
+          overrideWeights: params.overrideWeights,
+          overrideTieBand: params.overrideTieBand,
+          manifestPacehelmVersion: params.manifest.pacehelmVersion,
+          pairMetadata: params.pairMetadata,
+        })
+      : null;
+
+  return {
+    schemaVersion: "pacehelm-regrade-report-v1",
+    inferenceCostUsd: 0,
+    costBasis: "reference_estimate",
+    bundleDir: params.sourceLabel,
+    ...(params.sourceFormat !== undefined ? { sourceFormat: params.sourceFormat } : {}),
+    ...(params.lossyFields !== undefined ? { lossyFields: params.lossyFields } : {}),
+    integrity: {
+      mode: "consistency_check_only",
+      note: "SHA-256 consistency verification only; no external cryptographic trust anchor.",
+      turnsSha256: params.manifest.turnsSha256,
+      scoresSha256: params.scoresSha256,
+      laneMappingSha256: params.laneMappingSha256,
+    },
+    lanes: {
+      raw: summarizeLaneCosts(params.turns, "raw", params.pricingTable),
+      pacehelm: summarizeLaneCosts(params.turns, "pacehelm", params.pricingTable),
+    },
+    quality,
+  };
 }
 
 /** Deterministically regrades a verified compare bundle offline at $0 inference cost. */
@@ -926,35 +994,43 @@ export function regradeCompareBundle(options: RegradeBundleOptions): RegradeRepo
     }
   }
 
-  const quality =
-    scores && laneMap
-      ? evaluateScores({
-          scores,
-          laneMap,
-          turns: loaded.turns,
-          overrideWeights: options.weights,
-          overrideTieBand: options.tieBand,
-        })
-      : null;
+  return buildRegradeReportFromLoaded({
+    sourceLabel: loaded.bundleDir,
+    manifest: loaded.manifest,
+    turns: loaded.turns,
+    pricingTable,
+    scores,
+    laneMap,
+    scoresSha256,
+    laneMappingSha256,
+    overrideWeights: options.weights,
+    overrideTieBand: options.tieBand,
+  });
+}
 
-  return {
-    schemaVersion: "pacehelm-regrade-report-v1",
-    inferenceCostUsd: 0,
-    costBasis: "reference_estimate",
-    bundleDir: loaded.bundleDir,
-    integrity: {
-      mode: "consistency_check_only",
-      note: "SHA-256 consistency verification only; no external cryptographic trust anchor.",
-      turnsSha256: loaded.manifest.turnsSha256,
-      scoresSha256,
-      laneMappingSha256,
-    },
-    lanes: {
-      raw: summarizeLaneCosts(loaded.turns, "raw", pricingTable),
-      pacehelm: summarizeLaneCosts(loaded.turns, "pacehelm", pricingTable),
-    },
-    quality,
-  };
+/** Deterministically regrades an ATIF v2.0 NDJSON file directly in memory (zero temp files). */
+export function regradeAtifFile(options: RegradeAtifOptions): RegradeReport {
+  const loaded = readAtifAsBundleRecords(options.atifPath, {
+    defaultLane: options.defaultLane,
+    maxFileBytes: options.maxFileBytes,
+    maxLineBytes: options.maxLineBytes,
+  });
+  const pricingTable = options.pricingTable ?? loaded.manifest.pricingTable;
+  return buildRegradeReportFromLoaded({
+    sourceLabel: loaded.sourcePath,
+    manifest: loaded.manifest,
+    turns: loaded.turns,
+    pricingTable,
+    scores: loaded.scores,
+    laneMap: loaded.laneMap,
+    scoresSha256: loaded.manifest.scoresSha256 ?? null,
+    laneMappingSha256: loaded.manifest.laneMappingSha256 ?? null,
+    overrideWeights: options.weights,
+    overrideTieBand: options.tieBand,
+    pairMetadata: loaded.pairMetadata,
+    sourceFormat: loaded.sourceFormat,
+    lossyFields: loaded.lossyFields,
+  });
 }
 
 const DEFAULT_REGRADE_CLI_IO: RegradeCliIo = {
@@ -987,7 +1063,7 @@ function validateRegradeOutPath(parsed: RegradeCliArgs): string | undefined {
   }
   assertNotRepoOrBundlePath(path.dirname(absOut), "report output path");
   const realOut = tryRealpath(absOut);
-  const protectedDirs = [parsed.bundleDir!, parsed.outBundleDir].filter(
+  const protectedDirs = [parsed.bundleDir, parsed.outBundleDir].filter(
     (dir): dir is string => typeof dir === "string" && dir.length > 0,
   );
   for (const dir of protectedDirs) {
@@ -997,9 +1073,12 @@ function validateRegradeOutPath(parsed: RegradeCliArgs): string | undefined {
       throw new Error("Refusing to write --out report inside a bundle directory.");
     }
   }
-  const protectedInputs = [parsed.pricingPath, parsed.attachScoresPath, parsed.laneMapPath].filter(
-    (p): p is string => typeof p === "string" && p.length > 0,
-  );
+  const protectedInputs = [
+    parsed.atifPath,
+    parsed.pricingPath,
+    parsed.attachScoresPath,
+    parsed.laneMapPath,
+  ].filter((p): p is string => typeof p === "string" && p.length > 0);
   for (const inputPath of protectedInputs) {
     const absInput = path.resolve(inputPath);
     if (absOut === absInput || realOut === tryRealpath(absInput)) {
@@ -1026,26 +1105,39 @@ function executeRegradeCli(
   }
   try {
     const absOut = validateRegradeOutPath(parsed);
-    let targetBundleDir = parsed.bundleDir!;
-    if (parsed.attachScoresPath && parsed.laneMapPath) {
-      const attached = attachScoresToBundle({
-        bundleDir: targetBundleDir,
-        scoresPath: parsed.attachScoresPath,
-        laneMapPath: parsed.laneMapPath,
-        outBundleDir: parsed.outBundleDir,
-      });
-      targetBundleDir = attached.targetBundleDir;
-    }
     const pricingTable = parsed.pricingPath
       ? PricingTableSchema.parse(readJsonFileStrict(parsed.pricingPath).parsed)
       : undefined;
-    const report = regradeCompareBundle({
-      bundleDir: targetBundleDir,
-      pricingTable,
-      tieBand: parsed.tieBand,
-      weights: parsed.weights,
-      laneMapPath: parsed.attachScoresPath ? undefined : parsed.laneMapPath,
-    });
+    let report: RegradeReport;
+    if (parsed.atifPath) {
+      report = regradeAtifFile({
+        atifPath: parsed.atifPath,
+        pricingTable,
+        tieBand: parsed.tieBand,
+        weights: parsed.weights,
+        defaultLane: parsed.defaultLane,
+        maxFileBytes: parsed.maxFileBytes,
+        maxLineBytes: parsed.maxLineBytes,
+      });
+    } else {
+      let targetBundleDir = parsed.bundleDir!;
+      if (parsed.attachScoresPath && parsed.laneMapPath) {
+        const attached = attachScoresToBundle({
+          bundleDir: targetBundleDir,
+          scoresPath: parsed.attachScoresPath,
+          laneMapPath: parsed.laneMapPath,
+          outBundleDir: parsed.outBundleDir,
+        });
+        targetBundleDir = attached.targetBundleDir;
+      }
+      report = regradeCompareBundle({
+        bundleDir: targetBundleDir,
+        pricingTable,
+        tieBand: parsed.tieBand,
+        weights: parsed.weights,
+        laneMapPath: parsed.attachScoresPath ? undefined : parsed.laneMapPath,
+      });
+    }
     const output = `${JSON.stringify(report, null, 2)}\n`;
     if (absOut) {
       atomicWriteFileSync(absOut, output, 0o600);

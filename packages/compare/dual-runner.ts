@@ -145,6 +145,40 @@ function buildFallbackCallRecord(params: {
   };
 }
 
+/**
+ * Merges attempts captured via onCallAttempt with result.attempts (deduplicating by callId),
+ * falling back to a single synthesized record only when neither source produced attempts.
+ */
+export function collectProviderAttempts(params: {
+  captured: readonly BundleCallRecord[];
+  resultAttempts?: readonly ProviderCallAttempt[];
+  roleOverride?: BundleCallRecord["role"];
+  fallback: {
+    role: BundleCallRecord["role"];
+    model: string | null;
+    status: BundleCallRecord["status"];
+    latencyMs: number;
+    usage: BundleCallRecord["usage"];
+  };
+}): BundleCallRecord[] {
+  const merged: BundleCallRecord[] = [];
+  const seen = new Set<string>();
+  for (const item of params.captured) {
+    if (seen.has(item.callId)) continue;
+    seen.add(item.callId);
+    merged.push(item);
+  }
+  for (const attempt of params.resultAttempts ?? []) {
+    if (seen.has(attempt.callId)) continue;
+    seen.add(attempt.callId);
+    merged.push(toBundleCallRecord(attempt, params.roleOverride));
+  }
+  if (merged.length === 0) {
+    merged.push(buildFallbackCallRecord(params.fallback));
+  }
+  return merged;
+}
+
 function emptyThreadState(): ThreadDualState {
   return {
     rawHistory: [],
@@ -568,23 +602,25 @@ export class DualCompareRunner {
       const latencyMs = Date.now() - judgeStart;
       ctx.telemetry.judgeLatencyMs = latencyMs;
       const validJson = extractValidJudgeJsonText(res.text);
-      if (capturedAttempts.length === 0) {
-        capturedAttempts.push(
-          buildFallbackCallRecord({
-            role: "aux_judge",
-            model: res.responseModel ?? res.modelLabel ?? judgeModel,
-            status: validJson ? "ok" : "invalid_output",
-            latencyMs,
-            usage: res.providerUsage,
-          }),
-        );
-      } else if (!validJson) {
-        const last = capturedAttempts.at(-1);
+      const judgeAttempts = collectProviderAttempts({
+        captured: capturedAttempts,
+        resultAttempts: res.attempts,
+        roleOverride: "aux_judge",
+        fallback: {
+          role: "aux_judge",
+          model: res.responseModel ?? res.modelLabel ?? judgeModel,
+          status: validJson ? "ok" : "invalid_output",
+          latencyMs,
+          usage: res.providerUsage,
+        },
+      });
+      if (!validJson) {
+        const last = judgeAttempts.at(-1);
         if (last?.status === "ok") {
           last.status = "invalid_output";
         }
       }
-      ctx.judgeCalls.push(...capturedAttempts);
+      ctx.judgeCalls.push(...judgeAttempts);
       if (validJson) {
         this.httpJudgeConsecutiveFailures.delete(breakerKey);
         this.httpJudgeCooldownUntil.delete(breakerKey);
@@ -780,17 +816,17 @@ export class DualCompareRunner {
     }
     redactor.flush();
 
-    if (primaryCalls.length === 0) {
-      primaryCalls.push(
-        buildFallbackCallRecord({
-          role: "primary",
-          model: result.responseModel ?? result.modelLabel ?? requestedModel,
-          status: "ok",
-          latencyMs: result.durationMs,
-          usage: result.providerUsage,
-        }),
-      );
-    }
+    const collectedPrimaryCalls = collectProviderAttempts({
+      captured: primaryCalls,
+      resultAttempts: result.attempts,
+      fallback: {
+        role: "primary",
+        model: result.responseModel ?? result.modelLabel ?? requestedModel,
+        status: "ok",
+        latencyMs: result.durationMs,
+        usage: result.providerUsage,
+      },
+    });
 
     onEvent({ type: "TEXT_MESSAGE_END", messageId });
     const safeText = redactBridgeSecrets(result.text, secrets);
@@ -843,7 +879,7 @@ export class DualCompareRunner {
       certainty: null,
       durationMs: result.durationMs,
       errorCode: null,
-      calls: primaryCalls,
+      calls: collectedPrimaryCalls,
       safeUserPrompt,
       safeReplyText: safeText,
     });
@@ -1006,17 +1042,17 @@ export class DualCompareRunner {
     }
     redactor.flush();
 
-    if (primaryCalls.length === 0) {
-      primaryCalls.push(
-        buildFallbackCallRecord({
-          role: "primary",
-          model: result.responseModel ?? result.modelLabel ?? effectiveModel ?? effectiveRequest,
-          status: "ok",
-          latencyMs: result.durationMs,
-          usage: result.providerUsage,
-        }),
-      );
-    }
+    const collectedPrimaryCalls = collectProviderAttempts({
+      captured: primaryCalls,
+      resultAttempts: result.attempts,
+      fallback: {
+        role: "primary",
+        model: result.responseModel ?? result.modelLabel ?? effectiveModel ?? effectiveRequest,
+        status: "ok",
+        latencyMs: result.durationMs,
+        usage: result.providerUsage,
+      },
+    });
 
     onEvent({ type: "TEXT_MESSAGE_END", messageId });
     const safeText = redactBridgeSecrets(result.text, secrets);
@@ -1061,7 +1097,7 @@ export class DualCompareRunner {
       certainty: telemetry.certainty,
       durationMs: result.durationMs,
       errorCode: null,
-      calls: [...judgeCalls, ...primaryCalls],
+      calls: [...judgeCalls, ...collectedPrimaryCalls],
       safeUserPrompt,
       safeReplyText: safeText,
     });

@@ -254,8 +254,18 @@ export async function startCompareBridgeServer(
   });
   let acceptingRequests = true;
   const activeRuns = new Set<Promise<void>>();
+  const activeHandlers = new Set<Promise<void>>();
   let activePort = requestedPort;
   let allowedOrigins: Set<string> = new Set();
+
+  function trackActiveHandler(fn: () => Promise<void>): Promise<void> {
+    const p = fn();
+    activeHandlers.add(p);
+    void p.finally(() => {
+      activeHandlers.delete(p);
+    });
+    return p;
+  }
 
   const server = http.createServer((req, res) => {
     void handleRequest(req, res).catch(() => {
@@ -285,6 +295,10 @@ export async function startCompareBridgeServer(
         return;
       }
       writeJson(res, 400, { error: "Invalid JSON request body." }, corsHeaders);
+      return;
+    }
+    if (!acceptingRequests) {
+      writeJson(res, 503, { error: "Bridge server is shutting down." }, corsHeaders);
       return;
     }
 
@@ -496,6 +510,10 @@ export async function startCompareBridgeServer(
       writeJson(res, 400, { error: "Invalid JSON request body." }, corsHeaders);
       return;
     }
+    if (!acceptingRequests) {
+      writeJson(res, 503, { error: "Bridge server is shutting down." }, corsHeaders);
+      return;
+    }
     const parsed = ThreadActionSchema.safeParse(body);
     if (!parsed.success) {
       writeJson(res, 400, { error: "Invalid threadId." }, corsHeaders);
@@ -533,23 +551,23 @@ export async function startCompareBridgeServer(
       return true;
     }
     if (pathname === "/ag-ui/run") {
-      await handleAuthenticatedSse(req, res, undefined, corsHeaders);
+      await trackActiveHandler(() => handleAuthenticatedSse(req, res, undefined, corsHeaders));
       return true;
     }
     if (pathname === "/ag-ui/raw") {
-      await handleAuthenticatedSse(req, res, "raw", corsHeaders);
+      await trackActiveHandler(() => handleAuthenticatedSse(req, res, "raw", corsHeaders));
       return true;
     }
     if (pathname === "/ag-ui/pacehelm") {
-      await handleAuthenticatedSse(req, res, "pacehelm", corsHeaders);
+      await trackActiveHandler(() => handleAuthenticatedSse(req, res, "pacehelm", corsHeaders));
       return true;
     }
     if (pathname === "/ag-ui/providers/rescan") {
-      await handleRescanRoute(res, corsHeaders);
+      await trackActiveHandler(() => handleRescanRoute(res, corsHeaders));
       return true;
     }
     if (pathname === "/ag-ui/undo" || pathname === "/ag-ui/reset") {
-      await handleThreadActionRoute(req, res, pathname, corsHeaders);
+      await trackActiveHandler(() => handleThreadActionRoute(req, res, pathname, corsHeaders));
       return true;
     }
     return false;
@@ -623,7 +641,7 @@ export async function startCompareBridgeServer(
       const serverClosed = new Promise<void>((resolve) => {
         server.close(() => resolve());
       });
-      await Promise.allSettled(activeRuns);
+      await Promise.allSettled([...activeHandlers, ...activeRuns]);
       server.closeIdleConnections?.();
       await serverClosed;
       try {
